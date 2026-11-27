@@ -231,11 +231,28 @@ private[streaming] final class StreamingShuffleRawBufferPool(
 
   private val maxBuffers = math.min(
     Int.MaxValue.toLong, math.max(1L, maxMemoryBytes / bufferSize)).toInt
+  private val reclaimers = ConcurrentHashMap.newKeySet[() => Boolean]()
   // A permit represents an allocation slot not yet materialized. Once allocated, the slot moves
   // between borrowers and the available deque until the pool closes or rejects an oversized buf.
   private val unallocated = new Semaphore(maxBuffers)
   private val available = new LinkedBlockingDeque[ByteBuf]()
   @volatile private var closed = false
+
+  def registerReclaimer(reclaimer: () => Boolean): Unit = {
+    reclaimers.add(reclaimer)
+  }
+
+  def unregisterReclaimer(reclaimer: () => Boolean): Unit = {
+    reclaimers.remove(reclaimer)
+  }
+
+  def reclaimOne(): Boolean = {
+    val it = reclaimers.iterator()
+    while (it.hasNext) {
+      if (it.next()()) return true
+    }
+    false
+  }
 
   def tryBorrow(): ByteBuf = {
     val cached = available.pollLast()

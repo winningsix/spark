@@ -48,7 +48,8 @@ import org.apache.spark.security.CryptoStreamUtils
 import org.apache.spark.serializer.{JavaSerializer, Serializer, SerializerManager}
 import org.apache.spark.shuffle.{BlockingShuffleManager, PipelinedShuffleManager}
 import org.apache.spark.shuffle.{ShuffleBlockResolver, ShuffleManager}
-import org.apache.spark.shuffle.streaming.{MultiShuffleManager, StreamingShuffleManager}
+import org.apache.spark.shuffle.streaming.{MultiShuffleManager, StreamingShuffleManager,
+  StreamingTaskPermitPool}
 import org.apache.spark.storage._
 import org.apache.spark.udf.worker.UDFWorkerSpecification
 import org.apache.spark.udf.worker.core.{UDFDispatcherFactory, UDFDispatcherManager,
@@ -294,6 +295,7 @@ class SparkEnv (
       udfDispatcherManager.foreach(_.close())
       mapOutputTracker.stop()
       _streamingShuffleOutputTracker.foreach(_.stop())
+      streamingTaskPermitPool.foreach(_.close())
       if (_blockingShuffleManager != null) {
         _blockingShuffleManager.stop()
       }
@@ -458,6 +460,15 @@ class SparkEnv (
 
   private[spark] def streamingShuffleOutputTracker: Option[StreamingShuffleOutputTracker] =
     _streamingShuffleOutputTracker
+
+  private[spark] lazy val streamingTaskPermitPool: Option[StreamingTaskPermitPool] = {
+    if (!SparkContext.isDriver(executorId) &&
+        conf.getBoolean("spark.shuffle.streaming.sharedTaskPermits.enabled", false)) {
+      Some(new StreamingTaskPermitPool(math.max(1, conf.get(EXECUTOR_CORES))))
+    } else {
+      None
+    }
+  }
 
   /**
    * Initialize the StreamingShuffleOutputTracker if the configured shuffle manager requires one

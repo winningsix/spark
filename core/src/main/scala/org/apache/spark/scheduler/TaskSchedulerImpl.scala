@@ -561,7 +561,8 @@ private[spark] class TaskSchedulerImpl(
       availableResources: Array[ExecutorResourcesAmounts],
       tasks: IndexedSeq[ArrayBuffer[TaskDescription]],
       soleActivePureProducer: Boolean,
-      readerReserveCpus: BigDecimal = BigDecimal(0))
+      readerReserveCpus: BigDecimal = BigDecimal(0),
+      loanOffer: Boolean = false)
     : (Boolean, Option[TaskLocality]) = {
     if (!pipelinedScheduling.preTaskReaderTaskSetReady(taskSet)) return (true, None)
     var noDelayScheduleRejects = true
@@ -581,9 +582,14 @@ private[spark] class TaskSchedulerImpl(
       val taskSetRpID = taskSet.taskSet.resourceProfileId
 
       // check whether the task can be scheduled to the executor base on resource profile.
-      if (pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i)) &&
+      val admissionAllowed = if (loanOffer) {
+        pipelinedAdmission.loanLaunchAllowed(taskSet, execId, availableCpus(i))
+      } else {
+        pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i))
+      }
+      if (admissionAllowed &&
           pipelinedScheduling.elasticProducerLaunchAllowed(taskSet, soleActivePureProducer) &&
-          (readerReserveCpus <= 0 || availableCpus.sum - taskCpus >= readerReserveCpus) &&
+          (loanOffer || readerReserveCpus <= 0 || availableCpus.sum - taskCpus >= readerReserveCpus) &&
           sc.resourceProfileManager
         .canBeScheduled(taskSetRpID, shuffledOffers(i).resourceProfileId)) {
         val taskResAssignmentsOpt = resourcesMeetTaskRequirements(taskSet, taskCpus,
@@ -679,6 +685,66 @@ private[spark] class TaskSchedulerImpl(
     } else {
       l2
     }
+  }
+
+  /**
+   * Validate parked donor tasks reported by `executorId` and return how many valid parked donors
+   * belong to admitted pipelined groups plus the union of stage IDs eligible to borrow their slots.
+   */
+  private[spark] def parkedLoanAllowance(
+      executorId: String,
+      taskIds: Seq[Long]): (Int, Set[Int]) = synchronized {
+    if (!pipelinedAdmission.enabled || executorsPendingDecommission.contains(executorId)) {
+      return (0, Set.empty)
+    }
+    var count = 0
+    val stages = scala.collection.mutable.HashSet.empty[Int]
+    taskIds.distinct.foreach { taskId =>
+      if (taskIdToExecutorId.get(taskId).contains(executorId)) {
+        val manager = taskIdToTaskSetManager.get(taskId)
+        if (manager != null && manager.isActiveForScheduling &&
+            pipelinedAdmission.admitted(manager.stageId)) {
+          val groupStages = pipelinedAdmission.loanStages(manager.stageId)
+          if (groupStages.nonEmpty) {
+            count += 1
+            stages ++= groupStages
+          }
+        }
+      }
+    }
+    (count, stages.toSet)
+  }
+
+  /** Offer slots temporarily vacated by parked tasks strictly to producers in `allowedStageIds`. */
+  private[spark] def resourceOffersForLoan(
+      offers: IndexedSeq[WorkerOffer],
+      allowedStageIds: Set[Int]): Seq[Seq[TaskDescription]] = synchronized {
+    if (offers.isEmpty || allowedStageIds.isEmpty || !pipelinedAdmission.enabled) {
+      return Seq.empty
+    }
+    val tasks = offers.map(o => new ArrayBuffer[TaskDescription](o.cores.toInt.max(1)))
+    val availableResources = offers.map(_.resources).toArray
+    val availableCpus = offers.map(_.cores).toArray
+    val sortedTaskSets = rootPool.getSortedTaskSetQueue.filter { ts =>
+      ts.isActiveForScheduling && allowedStageIds.contains(ts.stageId) &&
+        !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier
+    }
+    for (taskSet <- sortedTaskSets) {
+      for (currentMaxLocality <- taskSet.myLocalityLevels) {
+        var launched = false
+        do {
+          val (_, minLocality) = resourceOfferSingleTaskSet(
+            taskSet, currentMaxLocality, offers, availableCpus,
+            availableResources, tasks, soleActivePureProducer = false,
+            readerReserveCpus = BigDecimal(0), loanOffer = true)
+          launched = minLocality.isDefined
+        } while (launched)
+      }
+    }
+    if (tasks.nonEmpty && tasks.exists(_.nonEmpty)) {
+      hasLaunchedTask = true
+    }
+    tasks.map(_.toSeq)
   }
 
   /**

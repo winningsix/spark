@@ -170,6 +170,15 @@ private[spark] class CoarseGrainedExecutorBackend(
       try {
         executor = new Executor(executorId, hostname, env, getUserClassPath, isLocal = false,
           resources = _resources)
+        if (env.conf.getBoolean("spark.shuffle.streaming.parkedOffers.enabled", false)) {
+          env.streamingTaskPermitPool.foreach { pool =>
+            pool.setParkedReporter(new org.apache.spark.shuffle.streaming
+              .StreamingParkedTaskReporter(
+                tasks => driver.foreach(_.send(
+                  org.apache.spark.shuffle.streaming.ParkedShuffleTasks(executorId, tasks))),
+                () => pool.hasIdleQuota))
+          }
+        }
         driver.get.send(LaunchedExecutor(executorId))
       } catch {
         case NonFatal(e) =>

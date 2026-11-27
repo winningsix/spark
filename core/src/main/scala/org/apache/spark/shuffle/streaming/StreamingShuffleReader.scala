@@ -70,7 +70,14 @@ class StreamingShuffleReaderIteratorFactory {
             immediate
           } else {
             val waitStartNanos = System.nanoTime()
-            val awaited = StreamingCpuGate.blocking(messageQueue.poll(10, TimeUnit.MILLISECONDS))
+            val poolOpt = Option(SparkEnv.get).flatMap(_.streamingTaskPermitPool)
+            val awaited = poolOpt match {
+              case Some(pool) =>
+                pool.transportWait(StreamingCpuGate.blocking(
+                  messageQueue.poll(10, TimeUnit.MILLISECONDS)))
+              case None =>
+                StreamingCpuGate.blocking(messageQueue.poll(10, TimeUnit.MILLISECONDS))
+            }
             recordQueueWaitNanos(System.nanoTime() - waitStartNanos)
             awaited
           }

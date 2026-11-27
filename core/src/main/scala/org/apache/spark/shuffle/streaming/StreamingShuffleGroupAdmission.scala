@@ -416,6 +416,21 @@ private[spark] class StreamingShuffleGroupAdmission(
     }
   }
 
+  def loanLaunchAllowed(
+      manager: TaskSetManager,
+      executorId: String,
+      freeCpus: BigDecimal): Boolean = {
+    if (!enabled) return false
+    val cpus = taskCpus(manager)
+    byStage.get(manager.stageId) match {
+      case Some(g) =>
+        val reader = g.stage(manager.stageId).reader
+        g.admitted && !g.failed && !reader && g.producerMayStart &&
+          receiveExecutors(executorId) && freeCpus >= cpus
+      case None => false
+    }
+  }
+
   def launchAllowed(manager: TaskSetManager, executorId: String, freeCpus: BigDecimal): Boolean = {
     if (!enabled) return true
     val cpus = taskCpus(manager)

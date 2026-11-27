@@ -349,6 +349,18 @@ class StreamingShuffleWriter[K, V](
     }
   }
 
+  private val rawBufferPressureSpill =
+    conf.getBoolean("spark.shuffle.streaming.rawBufferPressureSpill.enabled", false)
+  private val permitPool = Option(SparkEnv.get).flatMap(_.streamingTaskPermitPool)
+  private val rawBufferReclaimer: () => Boolean = () => {
+    shards != null && shards.iterator.exists(_.spillOnePendingData())
+  }
+
+  private def withTransportWait[T](body: => T): T = permitPool match {
+    case Some(pool) => pool.transportWait(StreamingCpuGate.blocking(body))
+    case None => StreamingCpuGate.blocking(body)
+  }
+
   private def releasePooledInputBuffers(): Unit = {
     val buffers = new java.util.ArrayList[ByteBuf]()
     bufferPool.drainTo(buffers)
@@ -367,6 +379,7 @@ class StreamingShuffleWriter[K, V](
       case Some(shared) =>
         shared.register(
           streamingShuffleHandle.shuffleId, shuffleWriterId, transportServerHandler)
+        if (rawBufferPressureSpill) shared.rawBufferPool.registerReclaimer(rawBufferReclaimer)
         shared.server
       case None =>
         val role = conf.get(EXECUTOR_ID).map { id =>
@@ -562,7 +575,8 @@ class StreamingShuffleWriter[K, V](
     // shard keeps one completion chain so message admission, sequence assignment, replay-history
     // insertion, and termination remain ordered even though different shards compress in
     // parallel. Raw-buffer permits bound the amount of work that can be queued here.
-    private val asyncCompression = compressionCodec.isDefined && sharedExecutorServer.isDefined
+    private val asyncCompression = compressionCodec.isDefined && sharedExecutorServer.isDefined &&
+      !conf.getBoolean("spark.shuffle.streaming.writer.compressInProducer", false)
     private var admissionTail: CompletableFuture[Unit] = CompletableFuture.completedFuture(())
     private val unadmittedBuffers = new mutable.ArrayBuffer[TimestampedBuffer]()
     private val deferredReplayBuffers = new mutable.ArrayBuffer[ByteBuf]()
@@ -2044,6 +2058,9 @@ class StreamingShuffleWriter[K, V](
    */
   private[streaming] def cleanupResources(): Unit = {
     if (!cleanupStarted.compareAndSet(false, true)) return
+    if (rawBufferPressureSpill) {
+      sharedExecutorServer.foreach(_.rawBufferPool.unregisterReclaimer(rawBufferReclaimer))
+    }
     // Return task-owned accounting before TaskMemoryManager clears its task ledger. Replay
     // buffers that survive this callback now keep their own executor reservations until release.
     Utils.tryLogNonFatalError {
@@ -2236,6 +2253,7 @@ class StreamingShuffleWriter[K, V](
   }
 
   private def newBuffer(): TimestampedBuffer = {
+    permitPool.foreach(_.checkpoint())
     // Back-pressure is accounted per network buffer (BUFFER_SIZE permits each), not by exact
     // byte size, so this bounds in-flight memory only on a best-effort basis: a single
     // serialized row larger than BUFFER_SIZE (rows are not split across buffers, see write())
@@ -2243,7 +2261,7 @@ class StreamingShuffleWriter[K, V](
     if (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MICROSECONDS)) {
       drainOwnedBuffers()
       shards.foreach(_.send())
-      while (!StreamingCpuGate.blocking(
+      while (!withTransportWait(
           allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS))) {
         val spilled = shards.iterator.map(_.spillOnePendingData()).exists(identity)
         if (!spilled) {
@@ -2264,11 +2282,15 @@ class StreamingShuffleWriter[K, V](
           while (buffer == null) {
             // Retiring a queued frame may return its raw owner to this writer's local deque.
             // Prefer that immediately reusable buffer before waiting on a global pool slot.
-            shards.iterator.exists(_.spillOnePendingData())
+            val ownSpilled = shards.iterator.exists(_.spillOnePendingData())
             buffer = bufferPool.pollLast()
             if (buffer == null) buffer = shared.rawBufferPool.tryBorrow()
+            if (buffer == null && !ownSpilled && rawBufferPressureSpill) {
+              shared.rawBufferPool.reclaimOne()
+              buffer = shared.rawBufferPool.tryBorrow()
+            }
             if (buffer == null) {
-              buffer = StreamingCpuGate.blocking(shared.rawBufferPool.awaitBorrow(10L))
+              buffer = withTransportWait(shared.rawBufferPool.awaitBorrow(10L))
             }
             if (buffer == null) throwErrorIfExists()
           }
@@ -2390,7 +2412,7 @@ class StreamingShuffleWriter[K, V](
           // executor CPU while the downstream readers are doing the useful work needed to
           // produce these acknowledgements. Keep the wait interruptible so task cancellation
           // and failures retain their existing prompt escape path.
-          Thread.sleep(10L)
+          withTransportWait(Thread.sleep(10L))
         }
         logDebug(log"Received all termination acks for shuffle writer ${MDC(
           LogKeys.SHUFFLE_WRITER_ID, shuffleWriterId)}. Closing server channel.")

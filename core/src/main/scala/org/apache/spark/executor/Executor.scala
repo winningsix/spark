@@ -909,16 +909,22 @@ private[spark] class Executor(
           rName -> new ResourceInformation(rName, addressesAmounts.keys.toSeq.sorted.toArray)
         }
         var value: Any = Utils.tryWithSafeFinally {
-          StreamingCpuGate.enter(fullTask = taskDescription.cpus >= BigDecimal(1))
-          val res = task.run(
-            taskAttemptId = taskId,
-            attemptNumber = taskDescription.attemptNumber,
-            metricsSystem = env.metricsSystem,
-            cpus = taskDescription.cpus,
-            resources = resources,
-            plugins = plugins)
-          threwException = false
-          res
+          def runTask(): Any = {
+            StreamingCpuGate.enter(fullTask = taskDescription.cpus >= BigDecimal(1))
+            val res = task.run(
+              taskAttemptId = taskId,
+              attemptNumber = taskDescription.attemptNumber,
+              metricsSystem = env.metricsSystem,
+              cpus = taskDescription.cpus,
+              resources = resources,
+              plugins = plugins)
+            threwException = false
+            res
+          }
+          env.streamingTaskPermitPool match {
+            case Some(pool) => pool.run(taskId)(runTask())
+            case None => runTask()
+          }
         } {
           StreamingCpuGate.exit()
           val releasedLocks = env.blockManager.releaseAllLocksForTask(taskId)
