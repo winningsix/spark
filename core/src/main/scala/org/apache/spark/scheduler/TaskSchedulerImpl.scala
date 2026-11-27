@@ -40,6 +40,8 @@ import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.rpc.RpcEndpoint
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.TaskLocality.TaskLocality
+import org.apache.spark.shuffle.streaming.{PipelinedGroupAdmission, StreamingShuffleGroupAdmission,
+  StreamingShuffleSchedulingPolicy, StreamingShuffleTaskResources}
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{AccumulatorV2, Clock, SystemClock, ThreadUtils, Utils}
 
@@ -239,6 +241,21 @@ private[spark] class TaskSchedulerImpl(
   // default scheduler is FIFO
   val schedulingMode: SchedulingMode = conf.get(SCHEDULER_MODE)
 
+  private[scheduler] lazy val pipelinedAdmission =
+    new StreamingShuffleGroupAdmission(conf,
+      manager => StreamingShuffleTaskResources.taskCpus(conf, manager.taskSet,
+        ResourceProfile.getTaskCpusOrDefaultForProfile(
+          sc.resourceProfileManager.resourceProfileFromId(
+            manager.taskSet.resourceProfileId), conf)),
+      (manager, executorId) => manager.runningTasksSet.count { id =>
+        manager.taskInfos(id).executorId == executorId
+      })
+
+  private lazy val pipelinedScheduling = new StreamingShuffleSchedulingPolicy(
+    conf, abortTimer, () => backend.reviveOffers(), Some(pipelinedAdmission))
+
+  private var pipelinedAdmissionTimerStarted = false
+
   val rootPool: Pool = new Pool("", schedulingMode, 0, 0)
 
   // This is a var so that we can reset it for testing purposes.
@@ -265,6 +282,7 @@ private[spark] class TaskSchedulerImpl(
 
   def initialize(backend: SchedulerBackend): Unit = {
     this.backend = backend
+    pipelinedScheduling.initialize()
     schedulableBuilder = {
       schedulingMode match {
         case SchedulingMode.FIFO =>
@@ -296,6 +314,27 @@ private[spark] class TaskSchedulerImpl(
     waitBackendReady()
   }
 
+  override def registerPipelinedGroups(
+      groups: Seq[PipelinedGroupAdmission]): Unit = synchronized {
+    pipelinedAdmission.register(groups)
+    if (!pipelinedAdmissionTimerStarted) {
+      pipelinedAdmissionTimerStarted = true
+      abortTimer.scheduleAtFixedRate(new Runnable {
+        override def run(): Unit = {
+          TaskSchedulerImpl.this.synchronized {
+            pipelinedAdmission.expire(clock.getTimeMillis())
+          }
+          backend.reviveOffers()
+        }
+      }, 1, 1, TimeUnit.SECONDS)
+    }
+  }
+
+  override def releasePipelinedGroups(jobId: Int): Unit = {
+    synchronized { pipelinedAdmission.releaseJob(jobId) }
+    backend.reviveOffers()
+  }
+
   override def submitTasks(taskSet: TaskSet): Unit = {
     val tasks = taskSet.tasks
     logInfo(log"Adding task set " + taskSet.logId +
@@ -321,6 +360,7 @@ private[spark] class TaskSchedulerImpl(
       }
       stageTaskSets(taskSet.stageAttemptId) = manager
       schedulableBuilder.addTaskSetManager(manager, manager.taskSet.properties)
+      pipelinedAdmission.submitted(manager)
 
       if (!isLocal && !hasReceivedTask) {
         starvationTimer.scheduleAtFixedRate(new TimerTask() {
@@ -380,6 +420,7 @@ private[spark] class TaskSchedulerImpl(
       interruptThread: Boolean,
       reason: String): Unit = synchronized {
     logInfo(log"Canceling stage ${MDC(LogKeys.STAGE_ID, stageId)}")
+    pipelinedAdmission.cancelStage(stageId)
     // Kill all running tasks for the stage.
     logInfo(log"Killing all running tasks in stage ${MDC(LogKeys.STAGE_ID, stageId)}: " +
       log"${MDC(LogKeys.REASON, reason)}")
@@ -395,6 +436,7 @@ private[spark] class TaskSchedulerImpl(
             backend.killTask(tid, execId, interruptThread, s"Stage cancelled: $reason")
           }
         }
+        pipelinedScheduling.releaseStage(stageId, tsm.taskSet.stageAttemptId)
         tsm.suspend()
         logInfo(log"Stage ${MDC(LogKeys.STAGE_ID, stageId)}." +
           log"${MDC(LogKeys.STAGE_ATTEMPT_ID, tsm.taskSet.stageAttemptId)} was cancelled")
@@ -434,6 +476,8 @@ private[spark] class TaskSchedulerImpl(
         taskSetsByStageIdAndAttempt -= manager.taskSet.stageId
       }
     }
+    pipelinedAdmission.finishStage(manager)
+    pipelinedScheduling.releaseStage(manager.taskSet.stageId, manager.taskSet.stageAttemptId)
     noRejectsSinceLastReset -= manager.taskSet
     manager.parent.removeSchedulable(manager)
     logInfo(log"Removed TaskSet " + manager.taskSet.logId +
@@ -461,15 +505,19 @@ private[spark] class TaskSchedulerImpl(
       shuffledOffers: Seq[WorkerOffer],
       availableCpus: Array[BigDecimal],
       availableResources: Array[ExecutorResourcesAmounts],
-      tasks: IndexedSeq[ArrayBuffer[TaskDescription]])
+      tasks: IndexedSeq[ArrayBuffer[TaskDescription]],
+      soleActivePureProducer: Boolean)
     : (Boolean, Option[TaskLocality]) = {
+    if (!pipelinedScheduling.preTaskReaderTaskSetReady(taskSet)) return (true, None)
     var noDelayScheduleRejects = true
     var minLaunchedLocality: Option[TaskLocality] = None
     // Resolve the task cpus once per (task set, locality) round; the per-offer probes below
     // would otherwise re-derive it for every slot.
     val taskSetProf = sc.resourceProfileManager
       .resourceProfileFromId(taskSet.taskSet.resourceProfileId)
-    val taskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(taskSetProf, conf)
+    val profileTaskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(taskSetProf, conf)
+    val taskCpus = StreamingShuffleTaskResources.taskCpus(
+      conf, taskSet.taskSet, profileTaskCpus)
     // nodes and executors that are excluded for the entire application have already been
     // filtered out by this point
     for (i <- shuffledOffers.indices) {
@@ -478,14 +526,26 @@ private[spark] class TaskSchedulerImpl(
       val taskSetRpID = taskSet.taskSet.resourceProfileId
 
       // check whether the task can be scheduled to the executor base on resource profile.
-      if (sc.resourceProfileManager
+      if (pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i)) &&
+          pipelinedScheduling.elasticProducerLaunchAllowed(taskSet, soleActivePureProducer) &&
+          sc.resourceProfileManager
         .canBeScheduled(taskSetRpID, shuffledOffers(i).resourceProfileId)) {
         val taskResAssignmentsOpt = resourcesMeetTaskRequirements(taskSet, taskCpus,
           availableCpus(i), availableResources(i))
         taskResAssignmentsOpt.foreach { taskResAssignments =>
           try {
             val (taskDescOption, didReject, index) =
-              taskSet.resourceOffer(execId, host, maxLocality, taskCpus, taskResAssignments)
+              taskSet.resourceOffer(
+                execId,
+                host,
+                maxLocality,
+                taskCpus,
+                taskResAssignments,
+                taskIndex => pipelinedScheduling.preTaskReaderIndexAllowed(
+                  taskSet, execId, taskIndex))
+            if (taskDescOption.isDefined && index >= 0) {
+              pipelinedScheduling.readerTaskLaunched(taskSet, execId, index)
+            }
             noDelayScheduleRejects &= !didReject
             for (task <- taskDescOption) {
               val (locality, resources) = if (task != null) {
@@ -618,7 +678,25 @@ private[spark] class TaskSchedulerImpl(
     val availableResources = shuffledOffers.map(_.resources).toArray
     val availableCpus = shuffledOffers.map(o => o.cores).toArray
     val resourceProfileIds = shuffledOffers.map(o => o.resourceProfileId).toArray
+    pipelinedAdmission.syncPoolAccounting()
     val sortedTaskSets = rootPool.getSortedTaskSetQueue
+    if (pipelinedAdmission.enabled) {
+      val receiveExecutors = SparkEnv.get.streamingShuffleOutputTracker.collect {
+        case tracker: org.apache.spark.StreamingShuffleOutputTrackerMaster =>
+          tracker.receiveCoordinator.executorIds.toSet
+      }.getOrElse(Set.empty[String]) -- executorsPendingDecommission.keySet
+      pipelinedAdmission.prepare(sortedTaskSets.toSeq, shuffledOffers, availableCpus,
+        receiveExecutors, clock.getTimeMillis())
+    }
+    val offerPlan = pipelinedScheduling.prepareOffers(sortedTaskSets.toSeq, {
+      executorIdToRunningTaskIds.keysIterator.filter { executorId =>
+        !executorsPendingDecommission.contains(executorId) &&
+          !healthTrackerOpt.exists { tracker =>
+            tracker.isExecutorExcluded(executorId) ||
+              tracker.isNodeExcluded(executorIdToHost(executorId))
+          }
+      }.map(executorId => executorId -> executorIdToHost(executorId)).toMap
+    })
     for (taskSet <- sortedTaskSets) {
       logDebug("parentName: %s, name: %s, runningTasks: %s".format(
         taskSet.parent.name, taskSet.name, taskSet.runningTasks))
@@ -630,7 +708,7 @@ private[spark] class TaskSchedulerImpl(
     // Take each TaskSet in our scheduling order, and then offer it to each node in increasing order
     // of locality levels so that it gets a chance to launch local tasks on all of them.
     // NOTE: the preferredLocality order: PROCESS_LOCAL, NODE_LOCAL, NO_PREF, RACK_LOCAL, ANY
-    for (taskSet <- sortedTaskSets) {
+    for (taskSet <- offerPlan.taskSets) {
       // we only need to calculate available slots if using barrier scheduling, otherwise the
       // value is -1
       val numBarrierSlotsAvailable = if (taskSet.isBarrier) {
@@ -653,12 +731,15 @@ private[spark] class TaskSchedulerImpl(
         var launchedAnyTask = false
         var noDelaySchedulingRejects = true
         var globalMinLocality: Option[TaskLocality] = None
+        // Compute this once per task set and offer pass. Ready readers were moved ahead of their
+        // producers above, so their freshly-launched runningTasks are already visible here.
+        val useSoleProducerWindow = offerPlan.useSoleProducerWindow(taskSet)
         for (currentMaxLocality <- taskSet.myLocalityLevels) {
           var launchedTaskAtCurrentMaxLocality = false
           do {
             val (noDelayScheduleReject, minLocality) = resourceOfferSingleTaskSet(
               taskSet, currentMaxLocality, shuffledOffers, availableCpus,
-              availableResources, tasks)
+              availableResources, tasks, useSoleProducerWindow)
             launchedTaskAtCurrentMaxLocality = minLocality.isDefined
             launchedAnyTask |= launchedTaskAtCurrentMaxLocality
             noDelaySchedulingRejects &= noDelayScheduleReject
@@ -823,6 +904,7 @@ private[spark] class TaskSchedulerImpl(
     if (tasks.nonEmpty) {
       hasLaunchedTask = true
     }
+    pipelinedAdmission.syncPoolAccounting()
     return tasks.map(_.toSeq)
   }
 
@@ -1016,6 +1098,10 @@ private[spark] class TaskSchedulerImpl(
   }
 
   override def stop(exitCode: Int = 0): Unit = {
+    synchronized {
+      pipelinedAdmission.close()
+      pipelinedScheduling.close()
+    }
     Utils.tryLogNonFatalError {
       speculationScheduler.shutdown()
     }
@@ -1057,6 +1143,7 @@ private[spark] class TaskSchedulerImpl(
     synchronized {
       // Don't bother noting decommissioning for executors that we don't know about
       if (executorIdToHost.contains(executorId)) {
+        pipelinedAdmission.removeExecutor(executorId)
         executorsPendingDecommission(executorId) =
           ExecutorDecommissionState(clock.getTimeMillis(), decommissionInfo.workerHost)
       }
@@ -1078,6 +1165,8 @@ private[spark] class TaskSchedulerImpl(
     var failedExecutor: Option[String] = None
 
     synchronized {
+      pipelinedAdmission.removeExecutor(executorId)
+      pipelinedScheduling.removeExecutor(executorId)
       if (executorIdToRunningTaskIds.contains(executorId)) {
         val host = executorIdToHost(executorId)
         logExecutorLoss(executorId, host, reason)

@@ -424,22 +424,18 @@ class QueryExecution(
       case q: QueryStageExec => hasShuffle(q.plan)
       case other => other.children.exists(hasShuffle)
     }
-    if (!sparkSession.sparkContext.isLocal &&
-        sparkSession.sessionState.conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
-      executedPlan match {
-        case p: exchange.PipelinedShuffleResultExec => withExecutedPlan(p.child)
-        case _ => this
-      }
-    } else if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled ||
-        !PipelinedShuffleEligibility.enabled(executedPlan, sparkSession.sessionState.conf) ||
-        !hasShuffle(executedPlan)) {
-      this
-    } else {
-      val session = SparkSession.getOrCloneSessionWithConfigsOff(
-        sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED))
-      new QueryExecution(session, commandExecuted, mode = mode,
-        shuffleCleanupModeOpt = shuffleCleanupModeOpt,
-        refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
+    executedPlan match {
+      case p: exchange.PipelinedShuffleResultExec => withExecutedPlan(p.child)
+      case _ if !PipelinedShuffleEligibility.enabled(
+          executedPlan, sparkSession.sessionState.conf) || !hasShuffle(executedPlan) =>
+        this
+      case _ =>
+        val session = SparkSession.getOrCloneSessionWithConfigsOff(
+          sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED,
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED))
+        new QueryExecution(session, commandExecuted, mode = mode,
+          shuffleCleanupModeOpt = shuffleCleanupModeOpt,
+          refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
     }
   }
 
@@ -923,9 +919,9 @@ object QueryExecution {
       } else {
         Seq(ReuseExchangeAndSubquery, DistributedPipelinedShuffle)
       }) ++
-      // Opt-in (SPARK-57399): runs last so it observes the final reuse decision (a reused
-      // exchange means fan-out, which it refuses to make pipelined).
-      // No-op unless spark.sql.shuffle.localPipelined.enabled=true and AQE is off.
+      // Opt-in (SPARK-57399): runs last so it observes the final reuse decision and can preserve
+      // it when the configured transport supports fan-out or sequential replay.
+      // No-op unless the local or distributed batch opt-in is enabled and AQE is off.
       Seq(EnablePipelinedShuffle)
   }
 

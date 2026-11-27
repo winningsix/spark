@@ -18,13 +18,18 @@
 package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import java.util.zip.CRC32C
 
-import io.netty.buffer.{ByteBuf, Unpooled}
-import io.netty.channel.{Channel, ChannelConfig, ChannelFuture}
+import scala.jdk.CollectionConverters._
+
+import io.netty.buffer.{AbstractByteBufAllocator, ByteBuf, CompositeByteBuf, Unpooled,
+  UnpooledByteBufAllocator}
+import io.netty.channel.{Channel, ChannelConfig, ChannelFuture, ChannelOption}
 import io.netty.util.concurrent.GenericFutureListener
-import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.when
+import org.mockito.ArgumentMatchers.{any, eq => eqTo}
+import org.mockito.Mockito.{never, verify, when}
 import org.scalatest.concurrent.Eventually.eventually
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should.Matchers
@@ -33,16 +38,19 @@ import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
-import org.apache.spark.internal.config.{
-  SHUFFLE_MANAGER_INCREMENTAL,
-  STREAMING_SHUFFLE_CHECKSUM_ENABLED,
-  STREAMING_SHUFFLE_NETWORK_BUFFER_MAX_WAIT_TIME_MS,
+import org.apache.spark.internal.config.{SHUFFLE_COMPRESS, SHUFFLE_MANAGER_INCREMENTAL,
+  STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_MAX_WAIT_TIME_MS,
   STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE,
-  STREAMING_SHUFFLE_WRITER_CONNECTION_TIMEOUT_MS}
+  STREAMING_SHUFFLE_WRITER_CONNECTION_TIMEOUT_MS,
+  STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS,
+  STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY,
+  STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.TransportClient
-import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, TerminationControlMessage}
+import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, DataMessage,
+  StreamingShuffleMessage, StreamingShuffleMessageType, TerminationAckMessage,
+  TerminationControlMessage}
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
 import org.apache.spark.util.ErrorNotifier
 
@@ -77,6 +85,829 @@ class StreamingShuffleWriterSuite
       localProperties = properties,
       metricsSystem = mock[MetricsSystem],
       cpuAmount = 1)
+  }
+
+  test("shared control sockets retain transport buffer settings") {
+    withSpark(new SparkContext("local", "shared-control-sockets", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val server = new StreamingShuffleExecutorServer()
+      val writer = newWriter(sc, context, sharedServer = Some(server))
+      try {
+        val writerClient = bindMockClient(writer, 0)(_ => ())
+        verify(writerClient.getChannel.config, never()).setOption(
+          eqTo(ChannelOption.SO_RCVBUF), any[Integer])
+
+        val readerClient = mock[TransportClient]
+        val channel = mock[Channel]
+        val config = mock[ChannelConfig]
+        when(readerClient.getChannel).thenReturn(channel)
+        when(channel.config).thenReturn(config)
+        val reader = new StreamingShuffleClientHandler(
+          0, 0, new java.util.concurrent.LinkedBlockingQueue[StreamingShuffleMessage](),
+          0, 1024L, null, new ErrorNotifier())
+        reader.prepareMultiplexedInitialCredit(readerClient, configureSocket = true)
+        verify(config, never()).setOption(eqTo(ChannelOption.SO_SNDBUF), any[Integer])
+      } finally {
+        context.markTaskCompleted(None)
+        server.close()
+      }
+    }
+  }
+
+  test("executor replay reservation follows the last outbound reference across task cleanup") {
+    val conf = newConf().set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, 0L)
+    withSpark(new SparkContext("local", "executor-replay-ownership", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val server = new StreamingShuffleExecutorServer()
+      val writer = newWriter(sc, context, sharedServer = Some(server))
+      val manager = SparkEnv.get.memoryManager
+      val retained = new AtomicReference[ByteBuf]()
+      try {
+        val client = bindMockClient(writer, 0) { sent =>
+          assert(retained.compareAndSet(null, sent.retain()))
+        }
+        writer.transportServerHandler.handleMessage(
+          client, new CreditControlMessage(0, 0, 0, -(1 << 20)))
+        val data = writer.TimestampedBuffer(Unpooled.directBuffer(128))
+        data.serializationStream.get.writeKey(1).writeValue(2).flush()
+        writer.shards(0).send(data)
+        eventually(Timeout(10.seconds)) {
+          assert(retained.get() != null)
+          assert(manager.executionMemoryUsed > 0L)
+        }
+        new TaskMemoryManager(manager, 42L).cleanUpAllAllocatedMemory()
+        val reserved = manager.executionMemoryUsed
+        assert(reserved > 0L)
+        context.markTaskFailed(new RuntimeException("injected producer failure"))
+        context.markTaskCompleted(None)
+        // Cleanup drops replay and producer owners, but the transport still owns its slice.
+        assert(manager.executionMemoryUsed == reserved)
+        retained.getAndSet(null).release()
+        eventually(Timeout(10.seconds)) {
+          assert(manager.executionMemoryUsed == 0L)
+        }
+      } finally {
+        context.markTaskCompleted(None)
+        Option(retained.getAndSet(null)).foreach(_.release())
+        server.close()
+      }
+    }
+  }
+
+  test("exhausted executor budget spills replay even when the per-writer cap is disabled") {
+    val conf = newConf().set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, 0L)
+    withSpark(new SparkContext("local", "executor-replay-spill", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val server = new StreamingShuffleExecutorServer()
+      val writer = newWriter(sc, context, sharedServer = Some(server))
+      val manager = SparkEnv.get.memoryManager
+      // The default execution pool starts at half the managed heap, and executor retention
+      // can reserve half that pool. Hold that allowance to model other completed producers.
+      val reservation = manager.tryAcquireExecutionMemoryForExecutor(
+        manager.maxOnHeapStorageMemory / 4, manager.tungstenMemoryMode).get
+      val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](128)(3))
+      val message = new DataMessage(0, 0, 128, buffer, 0L)
+      buffer.release()
+      try {
+        // No reader is connected, so the payload must be retained for a later reader or spilled.
+        writer.shards(0).send(message)
+        assert(buffer.refCnt() == 0)
+        assert(manager.executionMemoryUsed == reservation.size)
+      } finally {
+        context.markTaskCompleted(None)
+        reservation.close()
+        server.close()
+      }
+      assert(manager.executionMemoryUsed == 0L)
+    }
+  }
+
+  test("relaxed writer returns task memory before deferred transport cleanup") {
+    val conf = newConf().set(STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+    withSpark(new SparkContext("local", "relaxed-writer-task-memory", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val server = new StreamingShuffleExecutorServer()
+      val writer = newWriter(sc, context, sharedServer = Some(server))
+      val terminal = new AtomicLong(-1L)
+      val client = bindMockClient(writer, 0) { sent =>
+        terminal.set(sent.getLong(sent.readerIndex() + 4))
+      }
+      try {
+        writer.write(Iterator.empty)
+        context.markTaskCompleted(None)
+        // TaskRunner clears the task ledger after completion listeners, while the terminal ACK
+        // may arrive later. The delayed cleanup must not attempt to free this task's memory again.
+        assert(context.taskMemoryManager.cleanUpAllAllocatedMemory() == 0L)
+        eventually(Timeout(10.seconds)) {
+          assert(terminal.get() >= 0L)
+        }
+        val ack = new TerminationAckMessage(0, 0, 0)
+        ack.setSeqNum(terminal.get())
+        writer.transportServerHandler.handleMessage(client, ack)
+        assert(writer.errorNotifier.getError().isEmpty)
+      } finally {
+        context.markTaskCompleted(None)
+        server.close()
+      }
+    }
+  }
+
+  test("cumulative route credit repairs are bounded and idempotent") {
+    withSpark(new SparkContext("local", "cumulative-credit-repair", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      var wakeups = 0
+      var replayRequest = Option.empty[Long]
+      val handler = new StreamingShuffleServerHandler(
+        (_, _) => (),
+        shuffleId = 0,
+        numReaders = 1,
+        context = context,
+        errorNotifier = new ErrorNotifier(),
+        onCreditAvailable = (_, _) => wakeups += 1,
+        onReplayRequested = (_, _, sequence) => replayRequest = Some(sequence))
+      val client = mock[TransportClient]
+      try {
+        handler.handleMessage(client, new CreditControlMessage(0, 0, 0, -100))
+        handler.availableDataCredit(0, client) shouldBe 100L
+
+        handler.consumeDataCredit(0, client, 40L)
+        handler.availableDataCredit(0, client) shouldBe 60L
+        val released40 = new CreditControlMessage(0, 0, 0, 0)
+        released40.setSeqNum(40L)
+        handler.handleMessage(client, released40)
+        handler.availableDataCredit(0, client) shouldBe 100L
+
+        // A repeated or older absolute watermark wakes a stranded dispatcher without granting
+        // the same bytes twice or exceeding the original receive window.
+        handler.consumeDataCredit(0, client, 30L)
+        handler.handleMessage(client, released40)
+        handler.availableDataCredit(0, client) shouldBe 70L
+        val released70 = new CreditControlMessage(0, 0, 0, 0)
+        released70.setSeqNum(70L)
+        handler.handleMessage(client, released70)
+        handler.availableDataCredit(0, client) shouldBe 100L
+        wakeups shouldBe 4
+
+        // Local submission can consume the complete route window even when no frame becomes
+        // reader-visible. A sequence repair must restore one bounded window or the requested
+        // replay remains queued forever behind the lost frame's zero-credit state.
+        handler.consumeDataCredit(0, client, 100L)
+        handler.availableDataCredit(0, client) shouldBe 0L
+        val replay = new CreditControlMessage(0, 0, 0, Int.MinValue)
+        replay.setSeqNum(17L)
+        handler.handleMessage(client, replay)
+        replayRequest shouldBe Some(17L)
+        handler.availableDataCredit(0, client) shouldBe 100L
+
+        handler.handleMessage(client, replay)
+        handler.availableDataCredit(0, client) shouldBe 100L
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  Seq(0L, 1L).foreach { replayLimit =>
+    test(s"uncompressed raw owner retires before task cleanup (replayLimit=$replayLimit)") {
+      val conf = newConf().set(SHUFFLE_COMPRESS, false)
+        .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, replayLimit)
+      withSpark(new SparkContext("local", "raw-buffer-retirement", conf)) { sc =>
+        val context = createTaskContext(sc.conf, 0)
+        val writer = newWriter(sc, context)
+        val raw = Unpooled.directBuffer(sc.conf.get(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE))
+        try {
+          val client = bindMockClient(writer, 0)(_ => ())
+          writer.transportServerHandler.handleMessage(
+            client, new CreditControlMessage(0, 0, 0, 1))
+          val data = writer.TimestampedBuffer(raw)
+          data.serializationStream.get.writeKey(1).writeValue(2).flush()
+          writer.shards(0).send(data)
+          eventually(Timeout(10.seconds)) {
+            // The owner must retire after both replay and transport release, without waiting
+            // for task completion. Depending on remaining transient slices it is pooled or freed.
+            assert(raw.refCnt() == 0 || writer.bufferPool.asScala.exists(_ eq raw))
+          }
+        } finally {
+          context.markTaskCompleted(None)
+        }
+      }
+    }
+  }
+
+  Seq(0L, 1L).foreach { replayLimit =>
+    test(s"compressed input returns its buffer permits once (replayLimit=$replayLimit)") {
+      val conf = newConf().set(SHUFFLE_COMPRESS, true)
+        .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, replayLimit)
+      withSpark(new SparkContext("local", "compressed-buffer-permits", conf)) { sc =>
+        val context = createTaskContext(sc.conf, 0)
+        val writer = newWriter(sc, context)
+        // Observe the real admission counter, including the early compression release and
+        // the later transport/spill completion, without allocating gigabytes to overflow it.
+        def writerField[T](name: String): T = {
+          val field = writer.getClass.getDeclaredFields.find { field =>
+            field.getName == name || field.getName.endsWith("$$" + name)
+          }.get
+          field.setAccessible(true)
+          field.get(writer).asInstanceOf[T]
+        }
+        val permits = writerField[Semaphore]("allocatedBufferBytesSemaphore")
+        val pending = writerField[AtomicLong]("pendingSends")
+        val initialPermits = permits.availablePermits()
+        val bufferSize = sc.conf.get(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE)
+        val sends = new AtomicInteger()
+        try {
+          val client = bindMockClient(writer, 0)(_ => { sends.incrementAndGet(); () })
+          writer.transportServerHandler.handleMessage(
+            client, new CreditControlMessage(0, 0, 0, 1))
+          // Model newBuffer's reservation and supply a compressible serialized payload.
+          permits.acquire(bufferSize)
+          val data = writer.TimestampedBuffer(Unpooled.directBuffer(bufferSize))
+          (0 until 256).foreach { _ =>
+            data.serializationStream.get.writeKey(1).writeValue(2)
+          }
+          data.serializationStream.get.flush()
+          writer.shards(0).send(data)
+          eventually(Timeout(10.seconds)) {
+            sends.get() should be > 0
+            pending.get() shouldBe 0L
+          }
+          permits.availablePermits() shouldBe initialPermits
+          writer.errorNotifier.getError() shouldBe empty
+        } finally {
+          context.markTaskCompleted(None)
+        }
+      }
+    }
+  }
+
+  test("cross-route transport capacity does not park outbound submitters") {
+    val notifier = new ErrorNotifier()
+    val batcher = new StreamingShuffleTransportBatcher(
+      UnpooledByteBufAllocator.DEFAULT,
+      maxBytes = 1,
+      maxWaitTimeMs = 0L,
+      maxInFlightBytes = 1L << 20,
+      notifier)
+    val firstOwner = new Object()
+    val secondOwner = new Object()
+    val firstClient = mock[TransportClient]
+    val secondClient = mock[TransportClient]
+    val firstFuture = mock[ChannelFuture]
+    val secondFuture = mock[ChannelFuture]
+    val firstListener = new AtomicReference[GenericFutureListener[ChannelFuture]]()
+    val secondListener = new AtomicReference[GenericFutureListener[ChannelFuture]]()
+    val secondSends = new AtomicInteger()
+    val completions = new AtomicInteger()
+    when(firstFuture.isSuccess).thenReturn(true)
+    when(secondFuture.isSuccess).thenReturn(true)
+    when(firstFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
+      .thenAnswer { invocation =>
+        firstListener.set(invocation.getArgument[GenericFutureListener[ChannelFuture]](0))
+        firstFuture
+      }
+    when(secondFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
+      .thenAnswer { invocation =>
+        secondListener.set(invocation.getArgument[GenericFutureListener[ChannelFuture]](0))
+        secondFuture
+      }
+    when(firstClient.send(any[ByteBuf])).thenReturn(firstFuture)
+    when(secondClient.send(any[ByteBuf])).thenAnswer { _ =>
+      secondSends.incrementAndGet()
+      secondFuture
+    }
+
+    val firstBody = Unpooled.buffer(16).writeLong(1L)
+    val secondBody = Unpooled.buffer(16).writeLong(2L)
+    val submitter = new Thread(() =>
+      batcher.submit(secondClient, secondBody, () => { completions.incrementAndGet(); () },
+        secondOwner, notifier))
+    try {
+      batcher.submit(firstClient, firstBody, () => { completions.incrementAndGet(); () },
+        firstOwner, notifier)
+      eventually(Timeout(10.seconds)) { firstListener.get() should not be null }
+
+      submitter.start()
+      submitter.join(10000)
+      assert(!submitter.isAlive,
+        s"second submitter parked:\n${submitter.getStackTrace.mkString("\n")}")
+      secondSends.get() shouldBe 1
+      secondListener.get() should not be null
+      batcher.hasQueued(secondOwner) shouldBe false
+
+      firstBody.release()
+      firstListener.get().operationComplete(firstFuture)
+      secondBody.release()
+      secondListener.get().operationComplete(secondFuture)
+      eventually(Timeout(10.seconds)) { completions.get() shouldBe 2 }
+    } finally {
+      if (submitter.isAlive) {
+        submitter.interrupt()
+        submitter.join(10000)
+      }
+      if (firstBody.refCnt() > 0) firstBody.release(firstBody.refCnt())
+      if (secondBody.refCnt() > 0) secondBody.release(secondBody.refCnt())
+      batcher.discard()
+    }
+  }
+
+  for (independentPeers <- Seq(true, false)) {
+    val description = if (independentPeers) "does not serialize independent peers" else {
+      "preserves same-peer order under concurrent submissions"
+    }
+    test(s"cross-route batch publication $description") {
+      val notifier = new ErrorNotifier()
+      val batcher = new StreamingShuffleTransportBatcher(
+        UnpooledByteBufAllocator.DEFAULT, 1, 0L, notifier)
+      val firstClient = mock[TransportClient]
+      val secondClient = if (independentPeers) mock[TransportClient] else firstClient
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val secondAttempted = new CountDownLatch(1)
+      val secondSent = new CountDownLatch(1)
+      val sent = new ConcurrentLinkedQueue[Long]()
+      val completions = new AtomicInteger()
+      val future = mock[ChannelFuture]
+      when(future.isSuccess).thenReturn(true)
+      when(future.addListener(any[GenericFutureListener[ChannelFuture]]))
+        .thenAnswer { invocation =>
+          invocation.getArgument[GenericFutureListener[ChannelFuture]](0).operationComplete(future)
+          future
+        }
+      def send(body: ByteBuf): ChannelFuture = {
+        val value = body.getLong(0)
+        if (value == 1L) {
+          entered.countDown()
+          assert(release.await(10, TimeUnit.SECONDS))
+        }
+        sent.add(value)
+        body.release()
+        if (value == 2L) secondSent.countDown()
+        future
+      }
+      when(firstClient.send(any[ByteBuf])).thenAnswer { invocation =>
+        send(invocation.getArgument[ByteBuf](0))
+      }
+      if (independentPeers) {
+        when(secondClient.send(any[ByteBuf])).thenAnswer { invocation =>
+          send(invocation.getArgument[ByteBuf](0))
+        }
+      }
+      val firstBody = Unpooled.buffer(8).writeLong(1L)
+      val secondBody = Unpooled.buffer(8).writeLong(2L)
+      val first = new Thread(() => batcher.submit(
+        firstClient, firstBody, () => { completions.incrementAndGet(); () }))
+      val second = new Thread(() => {
+        secondAttempted.countDown()
+        batcher.submit(secondClient, secondBody, () => { completions.incrementAndGet(); () })
+      })
+      try {
+        first.start()
+        assert(entered.await(10, TimeUnit.SECONDS))
+        second.start()
+        assert(secondAttempted.await(10, TimeUnit.SECONDS))
+        if (independentPeers) {
+          assert(secondSent.await(2, TimeUnit.SECONDS),
+            "An independent peer waited for the first peer's publication")
+        } else {
+          assert(!secondSent.await(200, TimeUnit.MILLISECONDS))
+        }
+      } finally {
+        release.countDown()
+        first.join(10000)
+        second.join(10000)
+        batcher.discard()
+        if (firstBody.refCnt() > 0) firstBody.release(firstBody.refCnt())
+        if (secondBody.refCnt() > 0) secondBody.release(secondBody.refCnt())
+      }
+      assert(!first.isAlive && !second.isAlive)
+      sent.asScala.toSeq shouldBe (if (independentPeers) Seq(2L, 1L) else Seq(1L, 2L))
+      completions.get() shouldBe 2
+      notifier.throwErrorIfExists()
+    }
+  }
+
+  test("cross-route batching consolidates its payload prefix only once") {
+    val notifier = new ErrorNotifier()
+    val allocations = new ConcurrentLinkedQueue[Int]()
+    val allocator = new AbstractByteBufAllocator(true) {
+      override def isDirectBufferPooled: Boolean = false
+      override protected def newDirectBuffer(initialCapacity: Int, maxCapacity: Int): ByteBuf = {
+        allocations.add(initialCapacity)
+        Unpooled.directBuffer(initialCapacity, maxCapacity)
+      }
+      override protected def newHeapBuffer(initialCapacity: Int, maxCapacity: Int): ByteBuf = {
+        allocations.add(initialCapacity)
+        Unpooled.buffer(initialCapacity, maxCapacity)
+      }
+    }
+    val batcher = new StreamingShuffleTransportBatcher(
+      allocator, 1024, 0L, notifier)
+    val client = mock[TransportClient]
+    val future = mock[ChannelFuture]
+    val listener = new AtomicReference[GenericFutureListener[ChannelFuture]]()
+    val sent = new AtomicReference[ByteBuf]()
+    val completions = new AtomicInteger()
+    when(future.isSuccess).thenReturn(true)
+    when(future.addListener(any[GenericFutureListener[ChannelFuture]]))
+      .thenAnswer { invocation =>
+        listener.set(invocation.getArgument[GenericFutureListener[ChannelFuture]](0))
+        future
+      }
+    when(client.send(any[ByteBuf])).thenAnswer { invocation =>
+      sent.set(invocation.getArgument[ByteBuf](0))
+      future
+    }
+    val components = (0 until 8).map(i => Unpooled.directBuffer(8).writeLong(i.toLong))
+    val bodies = components.grouped(4).map { parts =>
+      val body = Unpooled.compositeBuffer(parts.size)
+      parts.foreach(part => body.addComponent(true, part))
+      body
+    }.toSeq
+    try {
+      bodies.foreach { body =>
+        batcher.submit(client, body, () => { completions.incrementAndGet(); () })
+      }
+      batcher.flush(client)
+      val outbound = sent.get().asInstanceOf[CompositeByteBuf]
+      outbound.readableBytes() shouldBe 64
+      (0 until 8).map(i => outbound.getLong(i * 8)) shouldBe (0L until 8L)
+      outbound.numComponents() shouldBe bodies.size
+      // Incremental consolidation would copy prefixes of 24, 40 and 56 bytes. The same final
+      // layout needs only the last copy; its trailing component remains transport-owned.
+      allocations.asScala.toSeq shouldBe Seq(56)
+      components.dropRight(1).foreach(_.refCnt() shouldBe 0)
+      components.last.refCnt() shouldBe 1
+      completions.get() shouldBe 0
+      outbound.release()
+      listener.get().operationComplete(future)
+      components.foreach(_.refCnt() shouldBe 0)
+      completions.get() shouldBe bodies.size
+      notifier.throwErrorIfExists()
+    } finally {
+      batcher.discard()
+      Option(sent.get()).filter(_.refCnt() > 0).foreach(_.release())
+      bodies.filter(_.refCnt() > 0).foreach(_.release())
+    }
+  }
+
+  for (numBodies <- Seq(1, 2)) {
+    test(s"cross-route synchronous failure releases $numBodies bodies exactly once") {
+      val notifier = new ErrorNotifier()
+      val batcher = new StreamingShuffleTransportBatcher(
+        UnpooledByteBufAllocator.DEFAULT, 1024, 0L, notifier)
+      val client = mock[TransportClient]
+      val channel = mock[Channel]
+      val failure = new IllegalStateException("send failed")
+      when(client.getChannel).thenReturn(channel)
+      when(channel.isActive).thenReturn(true)
+      when(client.send(any[ByteBuf])).thenThrow(failure)
+      val bodies = (0 until numBodies).map(i => Unpooled.buffer(8).writeLong(i.toLong))
+      val completions = new AtomicInteger()
+      try {
+        bodies.foreach(body => batcher.submit(
+          client, body, () => { completions.incrementAndGet(); () }))
+        batcher.flush(client)
+        bodies.foreach(_.refCnt() shouldBe 0)
+        completions.get() shouldBe numBodies
+        notifier.getError() shouldBe Some(failure)
+      } finally {
+        batcher.discard()
+        bodies.filter(_.refCnt() > 0).foreach(_.release())
+      }
+    }
+  }
+
+  test("same-lane submissions preserve call order without completion fencing") {
+    val notifier = new ErrorNotifier()
+    val batcher = new StreamingShuffleTransportBatcher(
+      UnpooledByteBufAllocator.DEFAULT,
+      maxBytes = 1,
+      maxWaitTimeMs = 0L,
+      maxInFlightBytes = 2L << 20,
+      notifier)
+    val owner = new Object()
+    val client = mock[TransportClient]
+    val firstFuture = mock[ChannelFuture]
+    val secondFuture = mock[ChannelFuture]
+    val firstListener = new AtomicReference[GenericFutureListener[ChannelFuture]]()
+    val secondListener = new AtomicReference[GenericFutureListener[ChannelFuture]]()
+    val sends = new ConcurrentLinkedQueue[Int]()
+    when(firstFuture.isSuccess).thenReturn(true)
+    when(secondFuture.isSuccess).thenReturn(true)
+    when(firstFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
+      .thenAnswer { invocation =>
+        firstListener.set(invocation.getArgument[GenericFutureListener[ChannelFuture]](0))
+        firstFuture
+      }
+    when(secondFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
+      .thenAnswer { invocation =>
+        secondListener.set(invocation.getArgument[GenericFutureListener[ChannelFuture]](0))
+        secondFuture
+      }
+    when(client.send(any[ByteBuf])).thenAnswer { _ =>
+      if (sends.isEmpty) {
+        sends.add(1)
+        firstFuture
+      } else {
+        sends.add(2)
+        secondFuture
+      }
+    }
+
+    val firstBody = Unpooled.buffer(16).writeLong(1L)
+    val secondBody = Unpooled.buffer(16).writeLong(2L)
+    try {
+      batcher.submit(client, firstBody, () => (), owner, notifier)
+      batcher.submit(client, secondBody, () => (), owner, notifier)
+      sends.asScala.toSeq shouldBe Seq(1, 2)
+      firstListener.get() should not be null
+      secondListener.get() should not be null
+      batcher.hasQueued(owner) shouldBe false
+
+      firstBody.release()
+      firstListener.get().operationComplete(firstFuture)
+      secondBody.release()
+      secondListener.get().operationComplete(secondFuture)
+    } finally {
+      if (firstBody.refCnt() > 0) firstBody.release(firstBody.refCnt())
+      if (secondBody.refCnt() > 0) secondBody.release(secondBody.refCnt())
+      batcher.discard()
+    }
+  }
+
+  test("timed buffer detachment cannot overtake the close admission fence") {
+    withSpark(new SparkContext("local", "timed-close-fence", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context)
+      val frames = new ConcurrentLinkedQueue[StreamingShuffleMessageType]()
+      bindMockClient(writer, 0) { sent =>
+        val view = sent.duplicate()
+        while (view.isReadable) {
+          frames.add(StreamingShuffleMessageType.decode(view.getInt(view.readerIndex())))
+          view.skipBytes(StreamingShuffleUtils.frameLength(view))
+        }
+      }
+      val shard = writer.shards(0)
+      val started = new CountDownLatch(1)
+      val timer = new Thread(() => {
+        started.countDown()
+        shard.send()
+      })
+      try {
+        val data = writer.TimestampedBuffer(Unpooled.directBuffer(128))
+        data.serializationStream.get.writeKey(1).writeValue(2).flush()
+        shard.putBuffer(data)
+        shard.synchronized {
+          timer.start()
+          assert(started.await(10, TimeUnit.SECONDS))
+          eventually(Timeout(10.seconds)) {
+            assert(timer.getState == Thread.State.BLOCKED)
+          }
+          shard.close()
+        }
+        timer.join(10000)
+        assert(!timer.isAlive)
+        eventually(Timeout(10.seconds)) {
+          frames.asScala.toSeq shouldBe Seq(
+            StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW,
+            StreamingShuffleMessageType.TERMINATION_CONTROL_MESSAGE)
+        }
+      } finally {
+        timer.join(10000)
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("replay does not charge queued data a second time") {
+    val conf = newConf().set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS, 50L)
+    withSpark(new SparkContext("local", "replay-credit-accounting", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context)
+      val sequences = new ConcurrentLinkedQueue[Long]()
+      val sentBytes = new java.util.concurrent.atomic.AtomicLong()
+      val client = bindMockClient(writer, 0) { sent =>
+        val view = sent.duplicate()
+        while (view.isReadable) {
+          val size = StreamingShuffleUtils.frameLength(view)
+          if (StreamingShuffleMessageType.decode(view.getInt(view.readerIndex())) ==
+              StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW) {
+            sentBytes.addAndGet(size)
+          }
+          sequences.add(view.getLong(view.readerIndex() + 4))
+          view.skipBytes(size)
+        }
+      }
+      def send(value: Int): Unit = {
+        val data = writer.TimestampedBuffer(Unpooled.directBuffer(128))
+        data.serializationStream.get.writeKey(value).writeValue(value).flush()
+        writer.shards(0).send(data)
+      }
+      try {
+        writer.transportServerHandler.handleMessage(
+          client, new CreditControlMessage(0, 0, 0, -(1 << 20)))
+        send(0)
+        eventually(Timeout(10.seconds)) {
+          sequences.asScala.toVector shouldBe Vector(0L)
+        }
+        writer.shards(0).synchronized {
+          (1 to 3).foreach(send)
+          // The repair overtakes data already queued for dispatch. Those original actions must
+          // release their resources without charging bytes that replay has already delivered.
+          writer.shards(0).replayFromObserved(client, 0L)
+          writer.shards(0).close()
+        }
+        eventually(Timeout(10.seconds)) {
+          sequences.asScala.toVector shouldBe Vector(0L, 1L, 2L, 3L, 4L)
+          writer.transportServerHandler.availableDataCredit(0, client) shouldBe
+            ((1 << 20).toLong - sentBytes.get())
+        }
+        writer.errorNotifier.getError() shouldBe empty
+      } finally {
+        val ack = new TerminationAckMessage(0, 0, 0)
+        ack.setSeqNum(4L)
+        writer.transportServerHandler.handleMessage(client, ack)
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("repeated idle repair does not rewind an active replay") {
+    val conf = newConf().set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS, 50L)
+    withSpark(new SparkContext("local", "active-replay-progress", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context)
+      val sequences = new ConcurrentLinkedQueue[Long]()
+      val repairing = new AtomicBoolean(false)
+      val duplicateRepairs = new AtomicInteger()
+      val clientRef = new AtomicReference[TransportClient]()
+      val client = bindMockClient(writer, 0) { sent =>
+        val view = sent.duplicate()
+        while (view.isReadable) {
+          sequences.add(view.getLong(view.readerIndex() + 4))
+          view.skipBytes(StreamingShuffleUtils.frameLength(view))
+        }
+        // An idle request can arrive after replay advanced its submission cursor but before
+        // those frames reached the reader. Repeated requests must not restart the same prefix.
+        if (repairing.get() && duplicateRepairs.incrementAndGet() <= 8) {
+          writer.shards(0).replayFromObserved(clientRef.get(), -1L)
+        }
+      }
+      clientRef.set(client)
+      try {
+        writer.shards(0).synchronized {
+          writer.transportServerHandler.handleMessage(
+            client, new CreditControlMessage(0, 0, 0, -(1 << 20)))
+          (0 until 3).foreach { value =>
+            val data = writer.TimestampedBuffer(Unpooled.directBuffer(128))
+            data.serializationStream.get.writeKey(value).writeValue(value).flush()
+            writer.shards(0).send(data)
+          }
+          writer.shards(0).close()
+        }
+        eventually(Timeout(10.seconds)) {
+          sequences.asScala.toVector shouldBe Vector(0L, 1L, 2L, 3L)
+        }
+        sequences.clear()
+        repairing.set(true)
+        eventually(Timeout(10.seconds)) {
+          if (!sequences.asScala.exists(_ == 3L)) {
+            writer.shards(0).replayFromObserved(client, -1L)
+          }
+          sequences.asScala should contain(3L)
+        }
+        sequences.asScala.toVector shouldBe Vector(0L, 1L, 2L, 3L)
+        writer.errorNotifier.getError() shouldBe empty
+      } finally {
+        val ack = new TerminationAckMessage(0, 0, 0)
+        ack.setSeqNum(3L)
+        writer.transportServerHandler.handleMessage(client, ack)
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  Seq(false, true).foreach { coalesced =>
+    test(s"idle sequence repair replays a locally submitted terminal (coalesced=$coalesced)") {
+      withSpark(new SparkContext("local", "reader-visible-sequence-repair", newConf())) { sc =>
+        val context = createTaskContext(sc.conf, 0)
+        try {
+          val writer = newWriter(sc, context)
+          val writes = new ConcurrentLinkedQueue[Vector[(StreamingShuffleMessageType, Long)]]()
+          val client = bindMockClient(writer, 0) { sent =>
+            val view = sent.duplicate()
+            val frames = Vector.newBuilder[(StreamingShuffleMessageType, Long)]
+            while (view.isReadable) {
+              val offset = view.readerIndex()
+              frames += StreamingShuffleMessageType.decode(view.getInt(offset)) ->
+                view.getLong(offset + 4)
+              view.skipBytes(StreamingShuffleUtils.frameLength(view))
+            }
+            writes.add(frames.result())
+          }
+          val dataFrame = StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW -> 0L
+          val terminalFrame = StreamingShuffleMessageType.TERMINATION_CONTROL_MESSAGE -> 1L
+          val data = writer.TimestampedBuffer(Unpooled.directBuffer(128))
+          data.serializationStream.get.writeKey(1).writeValue(1).flush()
+          writer.shards(0).synchronized {
+            writer.transportServerHandler.handleMessage(
+              client, new CreditControlMessage(0, 0, 0, 1))
+            writer.shards(0).send(data)
+            // Hold off the initial replay walk until both frames can share one transport body.
+            if (coalesced) writer.shards(0).close()
+          }
+          if (!coalesced) {
+            eventually(Timeout(10.seconds)) {
+              writes.asScala.toVector shouldBe Vector(Vector(dataFrame))
+            }
+            writer.shards(0).close()
+          }
+          val initial = if (coalesced) {
+            Vector(Vector(dataFrame, terminalFrame))
+          } else {
+            Vector(Vector(dataFrame), Vector(terminalFrame))
+          }
+          eventually(Timeout(10.seconds)) { writes.asScala.toVector shouldBe initial }
+
+          // The writer submitted sequence 1, while the reader only observed data sequence 0.
+          writer.shards(0).replayFromObserved(client, 0L)
+          eventually(Timeout(10.seconds)) {
+            writes.asScala.toVector shouldBe (initial :+ Vector(terminalFrame))
+          }
+        } finally {
+          context.markTaskCompleted(None)
+        }
+      }
+    }
+  }
+
+  test("sequence repair reopens a physical lane acknowledged by an earlier reader") {
+    withSpark(new SparkContext("local", "reused-reader-lane-repair", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        val sends = new java.util.concurrent.atomic.AtomicInteger()
+        val client = bindMockClient(writer, 0) { _ => sends.incrementAndGet() }
+        writer.transportServerHandler.handleMessage(
+          client, new CreditControlMessage(0, 0, 0, 1))
+        writer.shards(0).close()
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 1 }
+
+        val firstAck = new TerminationAckMessage(0, 0, 0)
+        firstAck.setSeqNum(0L)
+        writer.transportServerHandler.handleMessage(client, firstAck)
+        writer.shards(0).allRegisteredClientsAcked shouldBe true
+
+        writer.shards(0).replayFromObserved(client, -1L)
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 2 }
+        writer.shards(0).allRegisteredClientsAcked shouldBe false
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("writer linger waits for a replacement reader to acknowledge termination") {
+    val conf = newConf()
+      .set(STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+      .set(STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS, 50L)
+    withSpark(new SparkContext("local", "replacement-reader-linger", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        val sends = new java.util.concurrent.atomic.AtomicInteger()
+        val first = bindMockClient(writer, 0) { _ => sends.incrementAndGet() }
+        writer.transportServerHandler.handleMessage(
+          first, new CreditControlMessage(0, 0, 0, 1))
+        writer.write(Iterator.empty)
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 1 }
+
+        val firstAck = new TerminationAckMessage(0, 0, 0)
+        firstAck.setSeqNum(0L)
+        writer.transportServerHandler.handleMessage(first, firstAck)
+        context.markTaskCompleted(None)
+
+        // Register a replacement before the first route's quiet period expires. Its missing ACK
+        // must postpone cleanup beyond the original fixed deadline.
+        val replacement = bindMockClient(writer, 0) { _ => sends.incrementAndGet() }
+        writer.transportServerHandler.handleMessage(
+          replacement, new CreditControlMessage(0, 0, 0, 1))
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 2 }
+        Thread.sleep(150L)
+
+        writer.shards(0).replayFromObserved(replacement, -1L)
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 3 }
+
+        val replacementAck = new TerminationAckMessage(0, 0, 0)
+        replacementAck.setSeqNum(0L)
+        writer.transportServerHandler.handleMessage(replacement, replacementAck)
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
   }
 
   test("getWriter returns a StreamingShuffleWriter") {
@@ -127,14 +958,17 @@ class StreamingShuffleWriterSuite
   private def newWriter(
       sc: SparkContext,
       context: TaskContext,
-      errorNotifier: ErrorNotifier = new ErrorNotifier()): StreamingShuffleWriter[Int, Int] = {
+      errorNotifier: ErrorNotifier = new ErrorNotifier(),
+      sharedServer: Option[StreamingShuffleExecutorServer] = None)
+      : StreamingShuffleWriter[Int, Int] = {
     SparkEnv.get.streamingShuffleOutputTracker.get
       .asInstanceOf[StreamingShuffleOutputTrackerMaster]
       .registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
     val rdd = sc.parallelize(1 to 4).map(x => (x, x))
     val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
     val handle = new StreamingShuffleHandle(0, dep)
-    new StreamingShuffleWriter[Int, Int](handle, 0, context, errorNotifier = errorNotifier)
+    new StreamingShuffleWriter[Int, Int](
+      handle, 0, context, sharedExecutorServer = sharedServer, errorNotifier = errorNotifier)
   }
 
   // A mock TransportClient whose send(ByteBuf) invokes `onSend` and then completes the write
@@ -143,7 +977,8 @@ class StreamingShuffleWriterSuite
   // send directly to this mock instead of over the network.
   private def bindMockClient(
       writer: StreamingShuffleWriter[Int, Int],
-      shardId: Int)(onSend: ByteBuf => Unit): Unit = {
+      shardId: Int,
+      completeWrites: Boolean = true)(onSend: ByteBuf => Unit): TransportClient = {
     val client = mock[TransportClient]
     val channel = mock[Channel]
     val channelConfig = mock[ChannelConfig]
@@ -153,8 +988,10 @@ class StreamingShuffleWriterSuite
     when(succeededFuture.isSuccess).thenReturn(true)
     when(succeededFuture.addListener(any[GenericFutureListener[ChannelFuture]]))
       .thenAnswer { invocation =>
-        invocation.getArgument[GenericFutureListener[ChannelFuture]](0)
-          .operationComplete(succeededFuture)
+        if (completeWrites) {
+          invocation.getArgument[GenericFutureListener[ChannelFuture]](0)
+            .operationComplete(succeededFuture)
+        }
         succeededFuture
       }
     when(client.send(any[ByteBuf])).thenAnswer { invocation =>
@@ -167,9 +1004,44 @@ class StreamingShuffleWriterSuite
       succeededFuture
     }
     writer.transportServerHandler.futureClients(shardId).complete(client)
+    client
   }
 
-  test("a synchronous send failure is surfaced through the ErrorNotifier") {
+  test("termination repair closes stale replay and write-completion fences") {
+    withSpark(new SparkContext("local", "ordered-terminal-repair", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val writer = newWriter(sc, context)
+        val sends = new java.util.concurrent.atomic.AtomicInteger()
+        val client = bindMockClient(writer, 0, completeWrites = false) {
+          _ => sends.incrementAndGet()
+        }
+        writer.transportServerHandler.handleMessage(
+          client, new CreditControlMessage(0, 0, 0, 1))
+
+        writer.shards(0).send(new TerminationControlMessage(0, 0))
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 1 }
+
+        // Model a replay callback that installed its fence but lost the corresponding action.
+        // The repair must use the shard queue to preserve ordering and clear that stale fence.
+        writer.shards(0).beginReplay(client)
+        writer.shards(0).retryUnackedTermination() shouldBe 1
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 2 }
+
+        // Finishing the replay action must clear its retry fence even without a write callback.
+        eventually(Timeout(10.seconds)) {
+          writer.shards(0).retryUnackedTermination() shouldBe 1
+        }
+        eventually(Timeout(10.seconds)) { sends.get() shouldBe 3 }
+        writer.shards(0).markTerminationAck(client)
+        writer.shards(0).retryUnackedTermination() shouldBe 0
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("a synchronous transport failure is surfaced through the ErrorNotifier") {
     withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
       val context = createTaskContext(sc.conf, 0)
       val errorNotifier = new ErrorNotifier()
@@ -185,12 +1057,11 @@ class StreamingShuffleWriterSuite
         when(client.send(any[ByteBuf])).thenThrow(new RuntimeException("send failed"))
         writer.transportServerHandler.futureClients(0).complete(client)
 
-        intercept[RuntimeException] {
-          writer.shards(0).send(new TerminationControlMessage(0, 0))
+        writer.shards(0).send(new TerminationControlMessage(0, 0))
+        eventually(Timeout(10.seconds)) {
+          writer.errorNotifier.getError() shouldBe defined
+          writer.errorNotifier.getError().get.getMessage should include("send failed")
         }
-        // The failure is recorded synchronously on this thread (the future is already complete).
-        writer.errorNotifier.getError() shouldBe defined
-        writer.errorNotifier.getError().get.getMessage should include("send failed")
       } finally {
         context.markTaskCompleted(None)
       }
@@ -229,8 +1100,10 @@ class StreamingShuffleWriterSuite
 
         writer.shards(0).send(new TerminationControlMessage(0, 0))
 
-        writer.errorNotifier.getError() shouldBe defined
-        writer.errorNotifier.getError().get.getMessage should include("write failed")
+        eventually(Timeout(10.seconds)) {
+          writer.errorNotifier.getError() shouldBe defined
+          writer.errorNotifier.getError().get.getMessage should include("write failed")
+        }
       } finally {
         context.markTaskCompleted(None)
       }
@@ -300,6 +1173,30 @@ class StreamingShuffleWriterSuite
     }
   }
 
+  test("raw buffer retirement removes the exact owner, not an equal cleared sibling") {
+    val pool = new java.util.concurrent.LinkedBlockingDeque[ByteBuf]()
+    val first = Unpooled.directBuffer(16)
+    val sibling = Unpooled.directBuffer(16)
+    try {
+      first should equal(sibling)
+      pool.offerLast(first)
+      pool.offerLast(sibling)
+      StreamingShuffleRawBufferPool.removeByIdentity(pool, first) shouldBe true
+      (pool.pollLast() eq sibling) shouldBe true
+      pool shouldBe empty
+
+      // A concurrent drain may already have transferred the original buffer to another writer.
+      // Its former owner must not remove an equal sibling and release that transferred buffer.
+      pool.offerLast(sibling)
+      StreamingShuffleRawBufferPool.removeByIdentity(pool, first) shouldBe false
+      (pool.pollLast() eq sibling) shouldBe true
+      first.refCnt() shouldBe 1
+    } finally {
+      first.release()
+      sibling.release()
+    }
+  }
+
   test("cleanupResources releases queued pooled buffers") {
     withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
       val context = createTaskContext(sc.conf, 0)
@@ -319,8 +1216,30 @@ class StreamingShuffleWriterSuite
     }
   }
 
+  test("a retained raw buffer is not returned to the writer pool") {
+    withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context)
+      val buffer = Unpooled.directBuffer(
+        sc.conf.get(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE))
+      val retained = buffer.retainedDuplicate()
+      try {
+        writer.shards(0).releaseRawBuffer(buffer)
+        writer.bufferPool shouldBe empty
+        retained.refCnt() shouldBe 1
+      } finally {
+        retained.release()
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
   test("checksum is computed and embedded in the DataMessage sent on the wire") {
-    val conf = newConf().set(STREAMING_SHUFFLE_CHECKSUM_ENABLED, true)
+    // Keep the wire bytes identical to the uncompressed record bytes whose checksum is stored in
+    // DataMessage. Compression/decompression correctness is covered by the end-to-end suite.
+    val conf = newConf()
+      .set(STREAMING_SHUFFLE_CHECKSUM_ENABLED, true)
+      .set(SHUFFLE_COMPRESS, false)
     withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", conf)) { sc =>
       val context = createTaskContext(sc.conf, 0)
       try {
@@ -333,12 +1252,17 @@ class StreamingShuffleWriterSuite
 
         // Serialize a record through the writer's own buffer/checksum path and send it.
         val tsBuffer = writer.TimestampedBuffer(Unpooled.directBuffer(1024))
-        tsBuffer.serializationStream.writeKey(1.asInstanceOf[Any])
-        tsBuffer.serializationStream.writeValue(2.asInstanceOf[Any])
-        tsBuffer.serializationStream.flush()
+        val serializationStream = tsBuffer.serializationStream.get
+        (0 until 1000).foreach { value =>
+          serializationStream.writeKey(value.asInstanceOf[Any])
+          serializationStream.writeValue((value * 2).asInstanceOf[Any])
+        }
+        serializationStream.flush()
         writer.shards(0).send(tsBuffer)
 
-        sentBuffers.size() should be(1)
+        eventually(Timeout(10.seconds)) {
+          sentBuffers.size() should be(1)
+        }
         val decoded = StreamingShuffleMessage.decode(sentBuffers.get(0))
         decoded shouldBe a[DataMessage]
         val dataMessage = decoded.asInstanceOf[DataMessage]

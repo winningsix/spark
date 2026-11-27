@@ -21,8 +21,9 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
+import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 
 /**
  * Opt-in channel shuffle rewrite under AQE. Candidates have no stats-sensitive consumer above
@@ -38,23 +39,28 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
 object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
 
   override def apply(plan: SparkPlan): SparkPlan = {
-    // Shared environment gate (opt-in flag, single-executor local mode, channel manager active),
+    // Shared environment gate (opt-in flag and manager-specific deployment requirements),
     // identical to the non-AQE rule's -- see PipelinedShuffleEligibility for why it is a
     // correctness gate that must not drift between the two rules.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
-    flipEligibleExchanges(plan)
+    if (conf.pipelinedShuffleFullPlanAQEEnabled) {
+      // AQE normally discovers equivalent exchanges when it creates materialized query stages.
+      // Pipelined exchanges deliberately do not become query stages, so waiting for that cache
+      // would duplicate their producers. Preserve the same exchange-reuse decision first, then
+      // let the distributed transport attach every logical consumer to the shared producer.
+      // This changes only exchange wrappers and transport flags; join algorithms and build sides
+      // are untouched.
+      EnablePipelinedShuffle.apply(ReuseExchangeAndSubquery(plan))
+    } else {
+      flipEligibleExchanges(plan)
+    }
   }
 
   /**
    * The plan-shape core of the rule, factored out of [[apply]]'s environment guards (opt-in flag,
-   * local mode, channel manager) so it can be unit-tested on a hand-built plan directly. Collects
-   * the eligible exchanges and returns the plan with each flipped to `pipelined = true`.
-   *
-   * The pipelined field participates in canonicalization, so already-flipped exchanges do not
-   * pair with unflipped twins in the duplicate scan. Reuse normally collapses twins before this
-   * rule runs; if a shared pipelined producer escapes the scan, the scheduler's fan-out check
-   * rejects it rather than producing wrong results.
+   * manager deployment requirements) so it can be unit-tested on a hand-built plan directly.
+   * Collects eligible exchanges and returns the plan with each flipped to `pipelined = true`.
    */
   private[adaptive] def flipEligibleExchanges(plan: SparkPlan): SparkPlan = {
     val shared =

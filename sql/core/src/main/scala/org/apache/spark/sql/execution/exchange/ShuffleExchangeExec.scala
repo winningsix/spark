@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.exchange
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Supplier
 
+import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
 
 import org.apache.spark._
@@ -207,11 +208,24 @@ case class ShuffleExchangeExec(
   override def nodeName: String = "Exchange"
 
   // Batch and streaming RTM rules mark existing exchanges. A case-class copy drops TreeNode tags,
-  // including the link to the logical plan, so preserve them when enabling pipelined shuffle.
+  // including the link to the logical plan, so preserve them and transport metadata here.
   private[sql] def withPipelinedShuffle: ShuffleExchangeExec = {
     val marked = copy(pipelined = true)
     marked.copyTagsFrom(this)
+    marked.copyPipelinedTransportStateFrom(this)
     marked
+  }
+
+  // A replay-capable transport can share an exchange with a separately prepared subquery.
+  // Preserve the upstream channel's distinct canonical form: it cannot replay a transient
+  // exchange across the subquery and outer query's separate jobs.
+  override protected def doCanonicalize(): SparkPlan = {
+    val canonical = super.doCanonicalize().asInstanceOf[ShuffleExchangeExec]
+    if (Option(SparkEnv.get).exists(_.pipelinedShuffleManager.supportsSequentialReplay)) {
+      canonical.copy(pipelined = false)
+    } else {
+      canonical
+    }
   }
 
   // The default arg string is positional, so printing `pipelined` unconditionally would add a bare
@@ -230,6 +244,31 @@ case class ShuffleExchangeExec(
     new UnsafeRowSerializer(child.output.size, longMetric("dataSize"))
 
   @transient lazy val inputRDD: RDD[InternalRow] = child.execute()
+
+  // ReusedExchangeExec is a SparkPlan leaf that invokes this same exchange RDD again. The
+  // distributed pipelined transport therefore needs one independently replayed reader route per
+  // plan occurrence, even though the RDD dependency graph contains only one shared reader RDD.
+  @transient private var pipelinedReaderRouteMultiplicity: Int = 1
+  @transient private var pipelinedExchangeReuseKey: Int = id
+  @transient private var pipelinedSequentialReplayCount: Int = 0
+
+  private[exchange] def pipelinedReuseKey: Int = pipelinedExchangeReuseKey
+
+  private[exchange] def setPipelinedReaderRouteMultiplicity(multiplicity: Int): Unit = {
+    require(multiplicity > 0, s"Reader route multiplicity must be positive: $multiplicity")
+    pipelinedReaderRouteMultiplicity = multiplicity
+  }
+
+  private[exchange] def addPipelinedSequentialReplays(count: Int): Unit = {
+    require(count > 0, s"Sequential replay count must be positive: $count")
+    pipelinedSequentialReplayCount += count
+  }
+
+  private[exchange] def copyPipelinedTransportStateFrom(other: ShuffleExchangeExec): Unit = {
+    pipelinedReaderRouteMultiplicity = other.pipelinedReaderRouteMultiplicity
+    pipelinedExchangeReuseKey = other.pipelinedExchangeReuseKey
+    pipelinedSequentialReplayCount = other.pipelinedSequentialReplayCount
+  }
 
   // 'mapOutputStatisticsFuture' is only needed when enable AQE.
   @transient
@@ -280,6 +319,14 @@ case class ShuffleExchangeExec(
         writeMetrics,
         pipelined)
       allocatedShuffleId = Some(dep.shuffleId)
+      dep match {
+        case pipelinedDep: PipelinedShuffleDependency[_, _, _] =>
+          pipelinedDep.setReaderRouteMultiplicity(pipelinedReaderRouteMultiplicity)
+          if (pipelinedSequentialReplayCount > 0) {
+            pipelinedDep.addReplayLeases(pipelinedSequentialReplayCount)
+          }
+        case _ =>
+      }
       metrics("numPartitions").set(dep.partitioner.numPartitions)
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
       SQLMetrics.postDriverMetricUpdates(
@@ -294,8 +341,11 @@ case class ShuffleExchangeExec(
     new ShuffledRowRDD(shuffleDependency, readMetrics)
   }
 
-  override protected def withNewChildInternal(newChild: SparkPlan): ShuffleExchangeExec =
-    copy(child = newChild)
+  override protected def withNewChildInternal(newChild: SparkPlan): ShuffleExchangeExec = {
+    val copied = copy(child = newChild)
+    copied.copyPipelinedTransportStateFrom(this)
+    copied
+  }
 }
 
 object ShuffleExchangeExec {
@@ -394,6 +444,17 @@ object ShuffleExchangeExec {
         // produces partition IDs, so we use PartitionIdPassthrough to pass them through directly.
         new PartitionIdPassthrough(n)
       case RangePartitioning(sortingExpressions, numPartitions) =>
+        // RangePartitioner runs a sampling job before the exchange's real job. A pipelined
+        // dependency in the input therefore has two sequential consumers and must retain one
+        // bounded replay generation rather than being treated as an ordinary single-use stream.
+        // The ordinary RangePartitioner may run a third, data-dependent job to re-sample skewed
+        // partitions. A live stream cannot know before its producer starts which reducer shards
+        // will need that optional route. Use the already-uniform per-partition reservoir sample
+        // (weighted by the partition row count) for pipelined inputs, making the contract exactly
+        // sampling + final consumption. Regular shuffle inputs keep the standard re-sampling path.
+        val hasReplayablePipelinedInput =
+          SparkEnv.get.pipelinedShuffleManager.supportsSequentialReplay &&
+            markPipelinedDependenciesReplayable(rdd)
         // Extract only fields used for sorting to avoid collecting large fields that does not
         // affect sorting result when deciding partition bounds in RangePartitioner
         val rddForSampling = rdd.mapPartitionsInternal { iter =>
@@ -413,7 +474,8 @@ object ShuffleExchangeExec {
           numPartitions,
           rddForSampling,
           ascending = true,
-          samplePointsPerPartitionHint = SQLConf.get.rangeExchangeSampleSizePerPartition)
+          samplePointsPerPartitionHint = SQLConf.get.rangeExchangeSampleSizePerPartition,
+          resampleImbalancedPartitions = !hasReplayablePipelinedInput)
       case SinglePartition => new ConstantPartitioner
       case k: KeyedPartitioning =>
         // `partitionKeys` is the physical layout its producer declared: partition `i` holds key
@@ -631,6 +693,25 @@ object ShuffleExchangeExec {
       }
 
     dependency
+  }
+
+  private def markPipelinedDependenciesReplayable(rdd: RDD[_]): Boolean = {
+    val visited = mutable.HashSet.empty[RDD[_]]
+    val pending = mutable.ArrayDeque[RDD[_]](rdd)
+    var found = false
+    while (pending.nonEmpty) {
+      val current = pending.removeHead()
+      if (visited.add(current)) {
+        current.dependencies.foreach {
+          case dependency: PipelinedShuffleDependency[_, _, _] =>
+            dependency.markReplayLeaseAvailable()
+            found = true
+          case dependency =>
+            pending.append(dependency.rdd)
+        }
+      }
+    }
+    found
   }
 
   /** Create the SQL shuffle metrics reporter shared by both shuffle transports. */

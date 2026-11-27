@@ -53,6 +53,7 @@ import org.apache.spark.rpc.RpcTimeoutException
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.local.LocalSchedulerBackend
 import org.apache.spark.shuffle.{FetchFailedException, MetadataFetchFailedException}
+import org.apache.spark.shuffle.streaming.{PipelinedGroupAdmission, StreamingShuffleStagePlanning}
 import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, BlockManagerMaster}
 import org.apache.spark.util.{AccumulatorContext, AccumulatorV2, CallSite, Clock, LongAccumulator, SystemClock, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -189,6 +190,37 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
 
   import DAGSchedulerSuite._
 
+  test("repeated union task affinity groups matching input partitions per executor") {
+    val parents = (0 until 3).map { parent =>
+      sc.parallelize((0 until 5).map(index => (parent, index)), 5)
+    }
+    val union = sc.union(parents)
+    val executors = Seq(
+      ExecutorCacheTaskLocation("host-a", "1"),
+      ExecutorCacheTaskLocation("host-b", "2"))
+
+    val plan = StreamingShuffleStagePlanning.planUnionTaskAffinity(
+      union.partitions.indices, union.partitions, executors).get
+
+    assert(plan.orderedPartitionIds === Seq(
+      0, 1, 5, 6, 10, 11,
+      2, 3, 7, 8, 12, 13,
+      4, 9, 14))
+    assert(plan.preferredLocations(0) === Seq(executors(0)))
+    assert(plan.preferredLocations(5) === Seq(executors(0)))
+    assert(plan.preferredLocations(10) === Seq(executors(0)))
+    assert(plan.preferredLocations(1) === Seq(executors(1)))
+    assert(plan.preferredLocations(6) === Seq(executors(1)))
+  }
+
+  test("repeated union task affinity rejects a partial task set") {
+    val union = sc.union(Seq(sc.parallelize(0 until 2, 2), sc.parallelize(0 until 2, 2)))
+    val executors = Seq(ExecutorCacheTaskLocation("host-a", "1"))
+
+    assert(StreamingShuffleStagePlanning.planUnionTaskAffinity(
+      union.partitions.indices.dropRight(1), union.partitions, executors).isEmpty)
+  }
+
   // Necessary to make ScalaTest 3.x interrupt a thread on the JVM like ScalaTest 2.2.x
   implicit val defaultSignaler: Signaler = ThreadSignaler
 
@@ -208,7 +240,15 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
 
   val tasksMarkedAsCompleted = new ArrayBuffer[Task[_]]()
 
+  private val registeredAdmissionGroups = new ArrayBuffer[PipelinedGroupAdmission]
+
   val taskScheduler = new TaskScheduler() {
+    override def registerPipelinedGroups(groups: Seq[PipelinedGroupAdmission]): Unit = {
+      registeredAdmissionGroups ++= groups
+    }
+    override def releasePipelinedGroups(jobId: Int): Unit = {
+      registeredAdmissionGroups.filterInPlace(_.jobId != jobId)
+    }
     val executorsPendingDecommission = new HashMap[String, ExecutorDecommissionState]
     override def schedulingMode: SchedulingMode = SchedulingMode.FIFO
     override def rootPool: Pool = new Pool("", schedulingMode, 0, 0)
@@ -220,6 +260,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         blockManagerId: BlockManagerId,
         executorUpdates: Map[(Int, Int), ExecutorMetrics]): Boolean = true
     override def submitTasks(taskSet: TaskSet) = {
+      if (taskSet.pipelinedGroupAdmissionRequired) {
+        assert(registeredAdmissionGroups.exists(_.stages.exists(_.stageId == taskSet.stageId)),
+          "The complete descriptor must be registered before submitting a member task set")
+      }
       // normally done by TaskSetManager
       taskSet.tasks.foreach(_.epoch = mapOutputTracker.getEpoch)
       taskSets += taskSet
@@ -460,6 +504,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     failure = null
     sc.addSparkListener(sparkListener)
     taskSets.clear()
+    registeredAdmissionGroups.clear()
     tasksMarkedAsCompleted.clear()
     cancelledStages.clear()
     cacheLocations.clear()
@@ -7133,6 +7178,74 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  for (submission <- Seq("result", "map", "segmented")) {
+    test(s"pipelined shuffle: prepared receive regular boundary submission=$submission") {
+      val previousEnabled = sc.conf.get(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED)
+      val previousQueue = sc.conf.get(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY)
+      val previousSharedConnections =
+        sc.conf.get(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED)
+      val previousSharedServer =
+        sc.conf.get(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED)
+      val previousWaitForAcks =
+        sc.conf.get(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS)
+      sc.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, true)
+      sc.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, 1024L)
+      sc.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, true)
+      sc.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, true)
+      sc.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+      try {
+        val producerRdd = new MyRDD(sc, 2, Nil)
+        val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+        val pipelinedConsumer =
+          new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+        val regularDep = new ShuffleDependency(pipelinedConsumer, new HashPartitioner(2))
+        val resultRdd = new MyRDD(sc, 2, List(regularDep), tracker = mapOutputTracker)
+
+        submission match {
+          case "map" => submitMapStage(regularDep)
+          case "segmented" =>
+            val downstreamDep = new PipelinedShuffleDependency(resultRdd, new HashPartitioner(2))
+            val downstream = new MyRDD(sc, 2, List(downstreamDep), tracker = mapOutputTracker)
+            submit(downstream, Array(0, 1))
+          case _ => submit(resultRdd, Array(0, 1))
+        }
+        assert(taskSets.size === 2,
+          "the pipelined producer and its regular shuffle-map consumer must run together")
+        assert(taskSets.head.isPipelinedShuffleProducer)
+        assert(taskSets(1).isPipelinedShuffleReader)
+
+        completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+        completeShuffleMapStageSuccessfully(taskSets(1).stageId, 0, 2)
+        submission match {
+          case "map" =>
+            assert(taskSets.size === 2, "the regular map-stage job must now be complete")
+            assert(scheduler.activeJobs.isEmpty)
+          case "segmented" =>
+            assert(taskSets.size === 4,
+              "the downstream segment must start only after the regular boundary materializes")
+            assert(taskSets(2).isPipelinedShuffleProducer)
+            assert(taskSets(3).isPipelinedShuffleReader)
+            completeShuffleMapStageSuccessfully(taskSets(2).stageId, 0, 2)
+            complete(taskSets(3), Seq((Success, 42), (Success, 43)))
+            assert(results === Map(0 -> 42, 1 -> 43))
+          case _ =>
+            assert(taskSets.size === 3,
+              "the final regular-shuffle reader starts after materialization")
+            complete(taskSets(2), Seq((Success, 42), (Success, 43)))
+            assert(results === Map(0 -> 42, 1 -> 43))
+        }
+        assertDataStructuresEmpty()
+      } finally {
+        sc.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, previousEnabled)
+        sc.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, previousQueue)
+        sc.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED,
+          previousSharedConnections)
+        sc.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, previousSharedServer)
+        sc.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, previousWaitForAcks)
+      }
+    }
+  }
+
   test("pipelined shuffle: a fully-materialized regular prefix below the suffix is accepted") {
     // The materialized-prefix mixed shape (the one adaptive execution produces: prior jobs
     // materialize the prefix stages, the final job runs the pipelined tail). First job
@@ -7717,6 +7830,106 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  test("reserved pipeline registers the whole connected graph before producer submission") {
+    val source = new MyRDD(sc, 12, Nil)
+    val first = new PipelinedShuffleDependency(source, new HashPartitioner(2))
+    val middle = new MyRDD(sc, 2, List(first), tracker = mapOutputTracker)
+    val second = new PipelinedShuffleDependency(middle, new HashPartitioner(2))
+    val result = new MyRDD(sc, 2, List(second), tracker = mapOutputTracker)
+    val settings = Map(
+      config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY.key -> "64k",
+      config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED.key -> "true")
+    val previous = settings.keys.map(k => k -> sc.conf.getOption(k)).toMap
+    settings.foreach { case (k, v) => sc.conf.set(k, v) }
+    try {
+      val job = submit(result, Array(0, 1))
+      assert(failure == null)
+      assert(registeredAdmissionGroups.size === 1)
+      val members = registeredAdmissionGroups.head.stages
+      assert(members.map(s => (s.numTasks, s.reader, s.producer)).toSet ===
+        Set((12, false, true), (2, true, true), (2, true, false)))
+      assert(taskSets.size === 3)
+      assert(taskSets.head.isPipelinedShuffleProducer && !taskSets.head.isPipelinedShuffleReader)
+      cancel(job)
+      assert(registeredAdmissionGroups.isEmpty)
+      assertDataStructuresEmpty()
+    } finally {
+      previous.foreach { case (k, v) =>
+        v match {
+          case Some(value) => sc.conf.set(k, value)
+          case None => sc.conf.remove(k)
+        }
+      }
+    }
+  }
+
+  test("reserved pipeline excludes completed replay producers from execution demand") {
+    val source = new MyRDD(sc, 2, Nil)
+    val dependency = new PipelinedShuffleDependency(source, new HashPartitioner(2))
+    dependency.markReplayLeaseAvailable()
+    val result = new MyRDD(sc, 2, List(dependency), tracker = mapOutputTracker)
+    val settings = Map(
+      config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY.key -> "64k",
+      config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED.key -> "true")
+    val previous = settings.keys.map(k => k -> sc.conf.getOption(k)).toMap
+    settings.foreach { case (k, v) => sc.conf.set(k, v) }
+    try {
+      submit(result, Array(0, 1))
+      val producer = scheduler.shuffleIdToMapStage(dependency.shuffleId)
+      completeShuffleMapStageSuccessfully(producer.id, 0, 2)
+      complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+      assert(producer.isAvailable)
+      assert(registeredAdmissionGroups.isEmpty)
+      val previousTaskSets = taskSets.size
+      val replay = new MyRDD(sc, 2, List(dependency), tracker = mapOutputTracker)
+      submit(replay, Array(0, 1))
+      assert(failure == null)
+      assert(taskSets.size === previousTaskSets + 1)
+      val members = registeredAdmissionGroups.flatMap(_.stages)
+      assert(members.size === 1)
+      assert(members.head.reader && !members.head.producer)
+      assert(members.head.stageId === taskSets.last.stageId)
+      complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
+      assert(registeredAdmissionGroups.isEmpty)
+      assertDataStructuresEmpty()
+    } finally {
+      previous.foreach { case (k, v) =>
+        v match {
+          case Some(value) => sc.conf.set(k, value)
+          case None => sc.conf.remove(k)
+        }
+      }
+    }
+  }
+
+  test("reserved pipeline opt-in preserves the streaming submission path") {
+    val source = new MyRDD(sc, 2, Nil)
+    val dependency = new PipelinedShuffleDependency(source, new HashPartitioner(2))
+    val result = new MyRDD(sc, 2, List(dependency), tracker = mapOutputTracker)
+    val previous = sc.conf.get(config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED)
+    sc.conf.set(config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED, true)
+    val properties = new Properties()
+    properties.setProperty(StructuredStreamingIdAwareSchedulerLogging.QUERY_ID_KEY, "stream")
+    try {
+      val job = submit(result, Array(0, 1), properties = properties)
+      assert(failure == null)
+      assert(registeredAdmissionGroups.isEmpty)
+      assert(taskSets.size === 2)
+      assert(taskSets.forall(!_.pipelinedGroupAdmissionRequired))
+      cancel(job)
+      assertDataStructuresEmpty()
+    } finally {
+      sc.conf.set(config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED, previous)
+    }
+  }
+
   test("pipelined shuffle: a group too large to co-fit fails fast with INSUFFICIENT_SLOT") {
     // Constrain reported capacity to 3 slots. A pipelined group of producer(2) + consumer(2) = 4
     // tasks exceeds it and can never be co-resident, so it must fail fast rather than deadlock.
@@ -7894,19 +8107,13 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
-  test("pipelined shuffle: admission counts a reused producer once (diamond rejected for " +
-      "fan-out, not for slots)") {
+  test("pipelined shuffle: admission counts a multicast producer once and configures two routes") {
     // Fan-out/diamond: ONE PipelinedShuffleDependency (one producer, one shuffle id) is read by TWO
-    // consumers that are then narrow-joined into the result. Fan-out is unsupported, so the group
-    // is ultimately rejected -- but WHICH rejection it gets proves the admission demand is deduped.
-    // The up-front slot admission (rejectUnadmittablePipelinedGroup) runs BEFORE the fan-out idiom
-    // check (checkPipelinedJobSupported). Execution creates ONE producer stage
-    // (getOrCreateShuffleMapStage keys on shuffle id), so the real concurrent demand is
-    // producer(2) + result(2) = 4. Counting the producer once per consumer EDGE would inflate it
-    // to 6. Pinning capacity to exactly 4: the deduped group PASSES the slot check and is then
-    // rejected for fan-out (PIPELINED_SHUFFLE_UNSUPPORTED); a double-counted group (6 > 4) would
-    // instead be rejected earlier for CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT. So a dedup regression
-    // flips the error class -- which this test detects.
+    // consumers that are then narrow-joined into the result. Execution creates ONE producer stage
+    // (getOrCreateShuffleMapStage keys on shuffle id), so real concurrent demand is producer(2) +
+    // result(2) = 4. Counting the producer once per consumer edge would inflate it to 6 and reject
+    // at the capacity pinned below. The multicast manager instead admits it and configures two
+    // independent reader routes for the shared shuffle.
     val producerRdd = new MyRDD(sc, 2, Nil)
     val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
     myScheduler.maxConcurrentTasksForTest = 4
@@ -7920,13 +8127,14 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       val resultRdd = new MyRDD(
         sc, 2, List(new OneToOneDependency(consumer1), new OneToOneDependency(consumer2)),
         tracker = mapOutputTracker)
-      val failure = submitAndCaptureFailure(resultRdd, Array(0, 1))
-      // Rejected for fan-out (demand fit within capacity 4), NOT for slots -- proving the reused
-      // producer was counted once.
-      assertPipelinedUnsupported(failure, "(fan-out / branching)")
-      assert(!failure.getMessage.contains("CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT"),
-        s"a reused producer must be counted once (fit capacity 4), got a slot rejection: " +
-          s"${failure.getMessage}")
+      submit(resultRdd, Array(0, 1))
+      assert(taskSets.size === 2)
+      assert(pipelinedDep.readerRouteMultiplicity === 2)
+      assert(taskSets(1).pipelinedReaderShuffleIds ===
+        Seq(pipelinedDep.shuffleId, pipelinedDep.shuffleId))
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets(1), Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
       assertDataStructuresEmpty()
     } finally {
       myScheduler.maxConcurrentTasksForTest = 1000
@@ -7934,13 +8142,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
-  test("pipelined shuffle: admission counts a reused producer once across a wide fan-out " +
-      "(rejected for fan-out, not for slots)") {
+  test("pipelined shuffle: wide multicast configures three routes without triple-counting stage") {
     // Wider fan-out: ONE producer feeds THREE consumers, all narrow-joined into the result. Real
     // demand is still producer(2) + result(2) = 4; a per-edge count would be 2 + 3*2 = 8. At
-    // capacity 4 the deduped group passes the slot check and is rejected for fan-out; a
-    // double-counted group (8 > 4) would be rejected first for insufficient slots. See the diamond
-    // test above for the ordering rationale.
+    // capacity 4 the deduped group is admitted; a per-edge stage count (8 > 4) would reject it.
     val producerRdd = new MyRDD(sc, 2, Nil)
     val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
     myScheduler.maxConcurrentTasksForTest = 4
@@ -7951,11 +8156,14 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         new OneToOneDependency(new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker))
       }.toList
       val resultRdd = new MyRDD(sc, 2, consumers, tracker = mapOutputTracker)
-      val failure = submitAndCaptureFailure(resultRdd, Array(0, 1))
-      assertPipelinedUnsupported(failure, "(fan-out / branching)")
-      assert(!failure.getMessage.contains("CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT"),
-        s"a reused producer must be counted once (fit capacity 4), got a slot rejection: " +
-          s"${failure.getMessage}")
+      submit(resultRdd, Array(0, 1))
+      assert(taskSets.size === 2)
+      assert(pipelinedDep.readerRouteMultiplicity === 3)
+      assert(taskSets(1).pipelinedReaderShuffleIds ===
+        Seq.fill(3)(pipelinedDep.shuffleId))
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets(1), Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
       assertDataStructuresEmpty()
     } finally {
       myScheduler.maxConcurrentTasksForTest = 1000
@@ -8959,6 +9167,44 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("pipelined shuffle: counted replay jobs attach only the retained direct stage") {
+    val source = new MyRDD(sc, 2, Nil)
+    val lowerDep = new PipelinedShuffleDependency(source, new HashPartitioner(2))
+    val middle = new MyRDD(sc, 2, List(lowerDep), tracker = mapOutputTracker)
+    val directDep = new PipelinedShuffleDependency(middle, new HashPartitioner(2))
+    val firstConsumer = new MyRDD(sc, 2, List(directDep), tracker = mapOutputTracker)
+    lowerDep.markReplayLeaseAvailable()
+    directDep.addReplayLeases(2)
+
+    submit(firstConsumer, Array(0, 1))
+    val lowerStage = scheduler.shuffleIdToMapStage(lowerDep.shuffleId)
+    val directStage = scheduler.shuffleIdToMapStage(directDep.shuffleId)
+    completeShuffleMapStageSuccessfully(lowerStage.id, 0, 2)
+    completeShuffleMapStageSuccessfully(directStage.id, 0, 2)
+    assert(lowerStage.isAvailable && directStage.isAvailable)
+
+    val replayConsumer = new MyRDD(sc, 2, List(directDep), tracker = mapOutputTracker)
+    submit(replayConsumer, Array(0, 1))
+
+    assert(directStage.jobIds === Set(0, 1))
+    assert(lowerStage.jobIds === Set(0))
+    assert(scheduler.jobIdToStageIds(1).contains(directStage.id))
+    assert(!scheduler.jobIdToStageIds(1).contains(lowerStage.id))
+
+    val replayResultStage = taskSets.find { taskSet =>
+      scheduler.stageIdToStage(taskSet.stageId).rdd eq replayConsumer
+    }.get
+    complete(replayResultStage, Seq((Success, 42), (Success, 43)))
+
+    val secondReplayConsumer = new MyRDD(sc, 2, List(directDep), tracker = mapOutputTracker)
+    submit(secondReplayConsumer, Array(0, 1))
+    // Completed replay job 1 has been removed; the original job and the second replay remain.
+    assert(directStage.jobIds === Set(0, 2))
+    assert(lowerStage.jobIds === Set(0))
+    assert(scheduler.jobIdToStageIds(2).contains(directStage.id))
+    assert(!scheduler.jobIdToStageIds(2).contains(lowerStage.id))
+  }
+
   test("pipelined shuffle: sequential re-run of the same producer is sound (fresh stage per job)") {
     // Contrast with the concurrent case above: after a job using a pipelined dependency finishes,
     // cleanup removes its producer from shuffleIdToMapStage, so re-submitting a job on the SAME
@@ -9897,12 +10143,9 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
-  test("pipelined shuffle: a producer feeding more than one consumer (fan-out) is rejected") {
-    // 1:N fan-out is deferred to a later version and rejected up front here. Fan-out is
-    // detected at the RDD level -- two DISTINCT RDDs listing the same pipelined shuffle as a
-    // dependency -- so it is expressible in an all-pipelined job without any regular shuffle: two
-    // consumer RDDs both read the same pipelined producer, unioned by a narrow dependency into the
-    // result. checkPipelinedJobSupported counts 2 distinct consumers for the shuffle.
+  test("pipelined shuffle: a multicast manager admits a producer with two consumers") {
+    // Two distinct consumer RDDs read one pipelined dependency. The graph walk must configure two
+    // routes and the consumer TaskSet must prepare two inboxes per task for that shuffle.
     val producerRdd = new MyRDD(sc, 2, Nil)
     val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
     val consumerA = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
@@ -9910,23 +10153,32 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val union = new MyRDD(sc, 2,
       List(new OneToOneDependency(consumerA), new OneToOneDependency(consumerB)),
       tracker = mapOutputTracker)
-    assertPipelinedUnsupported(
-      submitAndCaptureFailure(union, Array(0, 1)), "(fan-out / branching)")
+    submit(union, Array(0, 1))
+    assert(taskSets.size === 2)
+    assert(pipelinedDep.readerRouteMultiplicity === 2)
+    assert(taskSets(1).pipelinedReaderShuffleIds ===
+      Seq(pipelinedDep.shuffleId, pipelinedDep.shuffleId))
+    completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+    complete(taskSets(1), Seq((Success, 42), (Success, 43)))
+    assert(results === Map(0 -> 42, 1 -> 43))
     assertDataStructuresEmpty()
   }
 
-  test("pipelined shuffle: distinct consumers reading disjoint partitions are rejected") {
+  test("pipelined shuffle: distinct consumers reading disjoint partitions use multicast routes") {
     val dependency = new PipelinedShuffleDependency(
       new MyRDD(sc, 2, Nil), new HashPartitioner(2))
     val consumerA = new MyRDD(sc, 2, List(dependency))
     val consumerB = new MyRDD(sc, 2, List(dependency))
     val left = PartitionPruningRDD.create(consumerA, _ == 0)
     val right = PartitionPruningRDD.create(consumerB, _ == 1)
-    // No partition is read twice, so only the distinct-consumer fan-out check rejects this shape.
-    assertPipelinedRejectedBeforeStageRegistration(
-      left.union(right),
-      "a pipelined producer with more than one consumer (fan-out / branching)",
-      Seq(dependency.shuffleId))
+    submit(left.union(right), Array(0, 1))
+    assert(failure === null)
+    assert(taskSets.size === 2)
+    assert(dependency.readerRouteMultiplicity === 2)
+    completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+    complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+    assert(results === Map(0 -> 42, 1 -> 43))
+    assertDataStructuresEmpty()
   }
 
   for (storage <- Seq("uncached", "persisted", "local checkpoint")) {
@@ -10159,6 +10411,25 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     complete(taskSets.head, Seq((Success, 42), (Success, 43)))
     assert(results === Map(0 -> 42, 1 -> 43))
     assertDataStructuresEmpty()
+  }
+
+  test("pipelined reader inbox counts are local to each consumer stage") {
+    val producer = new MyRDD(sc, 2, Nil)
+    val dependency = new PipelinedShuffleDependency(producer, new HashPartitioner(2))
+    dependency.setReaderRouteMultiplicity(2)
+    // Managers without live-reduce hints still need both physical routes before writer cleanup.
+    assert(dependency.expectedReaderRoutes.toSeq === Seq(2, 2))
+    val reader = new MyRDD(sc, 2, List(dependency), tracker = mapOutputTracker)
+    val branchA = new MyRDD(sc, 2, List(new OneToOneDependency(reader)))
+    val branchB = new MyRDD(sc, 2, List(new OneToOneDependency(reader)))
+    assert(StreamingShuffleStagePlanning.shuffleIdsReadByStage(branchA) ===
+      Seq(dependency.shuffleId))
+    assert(StreamingShuffleStagePlanning.shuffleIdsReadByStage(branchB) ===
+      Seq(dependency.shuffleId))
+    val combined = new MyRDD(sc, 2,
+      List(new OneToOneDependency(branchA), new OneToOneDependency(branchB)))
+    assert(StreamingShuffleStagePlanning.shuffleIdsReadByStage(combined) ===
+      Seq(dependency.shuffleId, dependency.shuffleId))
   }
 
   // Resource-profile rejection. The gang slot check measures capacity against the DEFAULT

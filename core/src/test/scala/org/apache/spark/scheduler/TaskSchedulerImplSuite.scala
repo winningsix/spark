@@ -39,6 +39,11 @@ import org.apache.spark.resource.{CpuAmount, ExecutorResourceRequests, ResourceA
 import org.apache.spark.resource.ResourceAmountUtils.ONE_ENTIRE_RESOURCE
 import org.apache.spark.resource.ResourceUtils._
 import org.apache.spark.resource.TestResourceIDs._
+import org.apache.spark.rpc.{RpcCallContext, RpcEndpoint, RpcEnv}
+import org.apache.spark.shuffle.streaming.{PipelinedGroupAdmission, PipelinedStageAdmission,
+  PrepareStreamingShuffleReceiveInboxes,
+  ReleaseStreamingShuffleReceiveInbox, StreamingShuffleReceiveInboxId,
+  StreamingShuffleSchedulingPolicy}
 import org.apache.spark.status.api.v1.ThreadStackTrace
 import org.apache.spark.util.{Clock, ManualClock, ThreadUtils}
 
@@ -85,6 +90,24 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       dagScheduler = null
     }
     super.afterEach()
+  }
+
+  test("prepared reader diagonal assignment mixes partition residue classes evenly") {
+    val executors = 4
+    val tasks = 12
+    val legacy = (0 until tasks).map { index =>
+      StreamingShuffleSchedulingPolicy.preparedReaderExecutorIndex(
+        index, executors, diagonalAssignment = false)
+    }
+    val diagonal = (0 until tasks).map { index =>
+      StreamingShuffleSchedulingPolicy.preparedReaderExecutorIndex(
+        index, executors, diagonalAssignment = true)
+    }
+
+    assert(legacy === Seq(0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3))
+    assert(diagonal === Seq(0, 1, 2, 3, 1, 2, 3, 0, 2, 3, 0, 1))
+    assert(diagonal.groupBy(identity).view.mapValues(_.size).toMap ===
+      Map(0 -> 3, 1 -> 3, 2 -> 3, 3 -> 3))
   }
 
   def setupScheduler(confs: (String, String)*): TaskSchedulerImpl = {
@@ -2978,6 +3001,767 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     // DAGScheduler was notified with the message verbatim.
     assert(failedTaskSet)
     assert(failedTaskSetReason === "Master removed our application: FAILED")
+  }
+
+  test("prepared receive mode bounds each pure producer stage by its elastic window") {
+    val taskScheduler = setupScheduler(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_MAX_TASKS_PER_STAGE.key -> "2")
+    val tasks = Array.tabulate[Task[_]](4)(i => new FakeTask(0, i))
+    val producer = new TaskSet(
+      tasks,
+      stageId = 0,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(1),
+      isPipelined = true,
+      isPipelinedShuffleProducer = true)
+    taskScheduler.submitTasks(producer)
+
+    val offers = (0 until 4).map { i =>
+      new WorkerOffer(s"executor$i", s"host$i", 1)
+    }
+    val launched = taskScheduler.resourceOffers(offers).flatten
+    assert(launched.length === 2)
+    assert(taskScheduler.resourceOffers(offers).flatten.isEmpty,
+      "the producer must not launch another task while its two-task window is full")
+  }
+
+  Seq("application", "task", "decommission").foreach { exclusion =>
+    test(s"prepared readers avoid $exclusion exclusions and fail on lost placement") {
+      val scheduler = setupSchedulerWithMockTaskSetExcludelist(
+        config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true")
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      val prepared = new LinkedBlockingQueue[(String, StreamingShuffleReceiveInboxId)]()
+      val offers = IndexedSeq(
+        WorkerOffer("executor0", "host0", 1), WorkerOffer("executor1", "host1", 1))
+      scheduler.resourceOffers(offers)
+      val endpoints = offers.map { offer =>
+        val endpoint = sc.env.rpcEnv.setupEndpoint(s"prepared-test-${offer.executorId}",
+          new RpcEndpoint {
+            override val rpcEnv: RpcEnv = sc.env.rpcEnv
+            override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+              case PrepareStreamingShuffleReceiveInboxes(ids) =>
+                ids.foreach(id => prepared.add(offer.executorId -> id))
+                context.reply(true)
+            }
+            override def receive: PartialFunction[Any, Unit] = {
+              case _: ReleaseStreamingShuffleReceiveInbox =>
+            }
+          })
+        tracker.registerReceiveEndpoint(offer.executorId, endpoint)
+        endpoint
+      }
+      try {
+        val reader = new TaskSet(Array[Task[_]](new FakeTask(0, 0)),
+          stageId = 0, stageAttemptId = 0, priority = 0, properties = null,
+          resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID, shuffleId = None,
+          isPipelined = true, isPipelinedShuffleReader = true,
+          pipelinedReaderShuffleIds = Seq(7))
+        scheduler.submitTasks(reader)
+        exclusion match {
+          case "application" => when(healthTracker.isExecutorExcluded("executor0")).thenReturn(true)
+          case "task" =>
+            when(stageToMockTaskSetExcludelist(0)
+              .isExecutorExcludedForTask("executor0", 0)).thenReturn(true)
+          case "decommission" =>
+            scheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test"))
+        }
+        assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+        val assignment = prepared.poll(10, TimeUnit.SECONDS)
+        assert(assignment != null && assignment._1 == "executor1")
+        assert(prepared.isEmpty)
+
+        // Once prepared, an acknowledged stream may exist only in this inbox. Fail the group
+        // instead of silently attaching to a fresh empty inbox or waiting on an excluded executor.
+        scheduler.executorDecommission("executor1", ExecutorDecommissionInfo("test"))
+        assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+        assert(failedTaskSet)
+        assert(failedTaskSetReason.contains("lost its schedulable executor executor1"))
+      } finally {
+        endpoints.foreach(sc.env.rpcEnv.stop)
+      }
+    }
+  }
+
+  test("receive prepare does not block resource offers and needs both data and an ACK") {
+    val scheduler = setupScheduler(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true")
+    val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+      .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+    val requests = new LinkedBlockingQueue[(Seq[StreamingShuffleReceiveInboxId], RpcCallContext)]()
+    val offers = IndexedSeq(WorkerOffer("executor0", "host0", 2))
+    scheduler.resourceOffers(offers)
+    val endpoint = sc.env.rpcEnv.setupEndpoint("async-prepare-test", new RpcEndpoint {
+      override val rpcEnv: RpcEnv = sc.env.rpcEnv
+      override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+        case PrepareStreamingShuffleReceiveInboxes(ids) => requests.add((ids, context))
+      }
+      override def receive: PartialFunction[Any, Unit] = {
+        case _: ReleaseStreamingShuffleReceiveInbox =>
+      }
+    })
+    val offerExecutor = ThreadUtils.newDaemonSingleThreadExecutor("async-prepare-test")
+    var pendingReply: RpcCallContext = null
+    try {
+      tracker.registerReceiveEndpoint("executor0", endpoint)
+      val reader = new TaskSet(Array[Task[_]](new FakeTask(0, 0)),
+        stageId = 0, stageAttemptId = 0, priority = 0, properties = null,
+        resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID, shuffleId = None,
+        isPipelined = true, isPipelinedShuffleReader = true,
+        pipelinedReaderShuffleIds = Seq(7))
+      scheduler.submitTasks(reader)
+      val offered = offerExecutor.submit(new java.util.concurrent.Callable[Boolean] {
+        override def call(): Boolean = scheduler.resourceOffers(offers).flatten.isEmpty
+      })
+      val request = requests.poll(10, TimeUnit.SECONDS)
+      assert(request != null)
+      pendingReply = request._2
+      assert(offered.get(10, TimeUnit.SECONDS),
+        "resourceOffers must not wait for the prepare ACK")
+      request._1.foreach(tracker.markInboxDrainReady("executor0", _))
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty,
+        "data readiness cannot bypass an outstanding prepare ACK")
+      scheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 1, stageAttemptId = 0))
+      val ordinary = scheduler.resourceOffers(offers).flatten
+      assert(ordinary.size === 1, "unrelated work must remain schedulable during preparation")
+      assert(scheduler.taskIdToTaskSetManager.get(ordinary.head.taskId).stageId === 1)
+      pendingReply.reply(true)
+      pendingReply = null
+      eventually(timeout(10.seconds)) {
+        val launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 1)
+        assert(scheduler.taskIdToTaskSetManager.get(launched.head.taskId).stageId === 0)
+      }
+      assert(requests.isEmpty, "repeated offers must not duplicate receive preparation")
+    } finally {
+      if (pendingReply != null) pendingReply.reply(false)
+      offerExecutor.shutdownNow()
+      sc.env.rpcEnv.stop(endpoint)
+    }
+  }
+
+  Seq("cancel", "failure", "executor loss").foreach { action =>
+    test(s"an in-flight receive preparation is fenced after $action") {
+      val scheduler = setupScheduler(
+        config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true")
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      val requests =
+        new LinkedBlockingQueue[(Seq[StreamingShuffleReceiveInboxId], RpcCallContext)]()
+      val released = new LinkedBlockingQueue[StreamingShuffleReceiveInboxId]()
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 1))
+      scheduler.resourceOffers(offers)
+      val endpoint = sc.env.rpcEnv.setupEndpoint("cancel-prepare-test", new RpcEndpoint {
+        override val rpcEnv: RpcEnv = sc.env.rpcEnv
+        override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+          case PrepareStreamingShuffleReceiveInboxes(ids) => requests.add((ids, context))
+        }
+        override def receive: PartialFunction[Any, Unit] = {
+          case ReleaseStreamingShuffleReceiveInbox(id) => released.add(id)
+        }
+      })
+      try {
+        tracker.registerReceiveEndpoint("executor0", endpoint)
+        val reader = new TaskSet(Array[Task[_]](new FakeTask(0, 0)),
+          stageId = 0, stageAttemptId = 0, priority = 0, properties = null,
+          resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID, shuffleId = None,
+          isPipelined = true, isPipelinedShuffleReader = true,
+          pipelinedReaderShuffleIds = Seq(7))
+        scheduler.submitTasks(reader)
+        assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+        val request = requests.poll(10, TimeUnit.SECONDS)
+        assert(request != null)
+        action match {
+          case "cancel" => scheduler.killAllTaskAttempts(0, true, "test cancellation")
+          case "executor loss" =>
+            scheduler.executorLost("executor0", ExecutorProcessLost("test loss"))
+          case "failure" =>
+        }
+        request._2.reply(action != "failure")
+        assert(released.poll(10, TimeUnit.SECONDS) != null)
+        request._1.foreach(tracker.markInboxDrainReady("executor0", _))
+        assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+        if (action != "cancel") {
+          eventually(timeout(10.seconds)) {
+            assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+            assert(failedTaskSet)
+          }
+        }
+        assert(tracker.receiveCoordinator.snapshot.isEmpty)
+        assert(requests.isEmpty)
+      } finally {
+        sc.env.rpcEnv.stop(endpoint)
+      }
+    }
+  }
+
+  test("pipelined reader CPU charge leaves executor slots for producers") {
+    val taskScheduler = setupScheduler(
+      "spark.shuffle.streaming.reader.taskCpus" -> "0.25")
+    val reader = new TaskSet(
+      Array.tabulate[Task[_]](8)(i => new FakeTask(0, i)),
+      stageId = 0,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = None,
+      isPipelined = true,
+      isPipelinedShuffleReader = true)
+    taskScheduler.submitTasks(reader)
+
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(new WorkerOffer("executor0", "host0", 1))).flatten
+    assert(launched.length === 4)
+    assert(launched.forall(_.cpus === BigDecimal("0.25")))
+  }
+
+  test("prepared receive mode does not expand a sole producer before its reader is submitted") {
+    val taskScheduler = setupScheduler(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_MAX_TASKS_PER_STAGE.key -> "2",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_SOLE_STAGE_MAX_TASKS.key -> "4")
+
+    def producer(stageId: Int): TaskSet = new TaskSet(
+      Array.tabulate[Task[_]](6)(i => new FakeTask(stageId, i)),
+      stageId = stageId,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(stageId + 1),
+      isPipelined = true,
+      isPipelinedShuffleProducer = true)
+
+    taskScheduler.submitTasks(producer(stageId = 0))
+    val offers = (0 until 8).map { i =>
+      new WorkerOffer(s"executor$i", s"host$i", 1)
+    }
+    assert(taskScheduler.resourceOffers(offers).flatten.length === 2,
+      "a producer-only offer race must stay at the base window until its reader is submitted")
+  }
+
+  test("prepared receive mode does not expand a sole producer before its reader starts") {
+    val taskScheduler = setupScheduler(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_MAX_TASKS_PER_STAGE.key -> "2",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_SOLE_STAGE_MAX_TASKS.key -> "4")
+    val producer = new TaskSet(
+      Array.tabulate[Task[_]](6)(i => new FakeTask(0, i)),
+      stageId = 0,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(1),
+      isPipelined = true,
+      isPipelinedShuffleProducer = true)
+    val reader = new TaskSet(
+      Array.tabulate[Task[_]](4)(i => new FakeTask(1, i)),
+      stageId = 1,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = None,
+      isPipelined = true,
+      isPipelinedShuffleReader = true,
+      pipelinedReaderShuffleIds = Seq(1))
+    taskScheduler.submitTasks(producer)
+    taskScheduler.submitTasks(reader)
+
+    val offers = (0 until 8).map { i =>
+      new WorkerOffer(s"executor$i", s"host$i", 1)
+    }
+    val firstWave = taskScheduler.resourceOffers(offers).flatten
+    assert(firstWave.length === 2)
+    assert(taskScheduler.taskSetManagerForAttempt(0, 0).get.runningTasks === 2,
+      "the producer must stay at its base window until a direct reader has started")
+
+    // Model the reader frontier after its first ready task has launched. The next offer may now
+    // expand the same producer to the sole-stage window and fill otherwise idle CPU slots.
+    taskScheduler.taskSetManagerForAttempt(1, 0).get.runningTasksSet += Long.MaxValue
+    val secondWave = taskScheduler.resourceOffers(offers).flatten
+    assert(secondWave.length === 2)
+    assert(taskScheduler.taskSetManagerForAttempt(0, 0).get.runningTasks === 4)
+  }
+
+  test("prepared receive mode keeps sibling pure producers at their base windows") {
+    val taskScheduler = setupScheduler(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_MAX_TASKS_PER_STAGE.key -> "2",
+      config.STREAMING_SHUFFLE_ELASTIC_PRODUCER_SOLE_STAGE_MAX_TASKS.key -> "4")
+
+    def producer(stageId: Int): TaskSet = new TaskSet(
+      Array.tabulate[Task[_]](6)(i => new FakeTask(stageId, i)),
+      stageId = stageId,
+      stageAttemptId = 0,
+      priority = 0,
+      properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(stageId + 1),
+      isPipelined = true,
+      isPipelinedShuffleProducer = true)
+
+    taskScheduler.submitTasks(producer(stageId = 0))
+    taskScheduler.submitTasks(producer(stageId = 1))
+    val offers = (0 until 8).map { i =>
+      new WorkerOffer(s"executor$i", s"host$i", 1)
+    }
+    assert(taskScheduler.resourceOffers(offers).flatten.length === 4)
+    assert(taskScheduler.taskSetManagerForAttempt(0, 0).get.runningTasks === 2)
+    assert(taskScheduler.taskSetManagerForAttempt(1, 0).get.runningTasks === 2)
+  }
+
+
+  private def reservedPipelineTasks(
+      stageId: Int,
+      count: Int,
+      reads: Seq[Int],
+      writes: Option[Int],
+      poolName: String = "default"): TaskSet = {
+    val properties = new Properties()
+    properties.setProperty("spark.scheduler.pool", poolName)
+    new TaskSet(Array.tabulate[Task[_]](count)(i => new FakeTask(stageId, i)),
+      stageId, 0, 0, properties, 0, writes, isPipelined = true,
+      isPipelinedShuffleReader = reads.nonEmpty, pipelinedReaderShuffleIds = reads,
+      isPipelinedShuffleProducer = writes.nonEmpty, pipelinedGroupAdmissionRequired = true)
+  }
+
+  private def registerReservedPipeline(
+      scheduler: TaskSchedulerImpl,
+      tasks: Seq[TaskSet],
+      jobId: Int = 0): Unit = {
+    scheduler.registerPipelinedGroups(Seq(PipelinedGroupAdmission(jobId, tasks.map { t =>
+      PipelinedStageAdmission(t.stageId, t.stageAttemptId, t.tasks.length,
+        t.isPipelinedShuffleReader, t.isPipelinedShuffleProducer)
+    })))
+  }
+
+  private def withReservedPipeline(
+      extra: Seq[(String, String)] = Seq.empty)(
+      body: (TaskSchedulerImpl,
+        LinkedBlockingQueue[(Seq[StreamingShuffleReceiveInboxId], RpcCallContext)]) => Unit)
+      : Unit = {
+    val scheduler = setupScheduler((Seq(
+      config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED.key -> "true",
+      config.STREAMING_SHUFFLE_GROUP_RESERVATION_DELAY.key -> "0ms") ++ extra): _*)
+    val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+      .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+    val requests =
+      new LinkedBlockingQueue[(Seq[StreamingShuffleReceiveInboxId], RpcCallContext)]()
+    val endpoint = sc.env.rpcEnv.setupEndpoint("reserved-pipeline-test", new RpcEndpoint {
+      override val rpcEnv: RpcEnv = sc.env.rpcEnv
+      override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+        case PrepareStreamingShuffleReceiveInboxes(ids) => requests.add((ids, context))
+      }
+      override def receive: PartialFunction[Any, Unit] = {
+        case _: ReleaseStreamingShuffleReceiveInbox =>
+      }
+    })
+    scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 0)))
+    tracker.registerReceiveEndpoint("executor0", endpoint)
+    try body(scheduler, requests) finally {
+      scheduler.releasePipelinedGroups(0)
+      scheduler.releasePipelinedGroups(1)
+      var request = requests.poll()
+      while (request != null) {
+        request._2.reply(false)
+        request = requests.poll()
+      }
+      sc.env.rpcEnv.stop(endpoint)
+    }
+  }
+
+  test("reserved pipeline gates early producers and starts empty readers on prepare ACK") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val middle = reservedPipelineTasks(1, 2, Seq(7), Some(8))
+      val result = reservedPipelineTasks(2, 2, Seq(8), None)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 5))
+      registerReservedPipeline(scheduler, Seq(producer, middle, result))
+      scheduler.submitTasks(producer)
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty,
+        "producer submission must not launch before the complete group is submitted")
+      scheduler.submitTasks(middle)
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      assert(requests.isEmpty, "an incomplete group must not prepare receive buffers")
+      scheduler.submitTasks(result)
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 5)
+      assert(scheduler.rootPool.runningTasks === 0)
+      assert(scheduler.rootPool.reservedTasks === 5, "idle reservations must be pool-accounted")
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null && preparation._1.size == 4)
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty, "prepare ACK is required")
+      preparation._2.reply(true)
+      var launched = Seq.empty[TaskDescription]
+      eventually(timeout(10.seconds)) {
+        launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 5)
+      }
+      val counts = launched.groupBy(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId)
+      assert(counts.view.mapValues(_.size).toMap === Map(0 -> 1, 1 -> 2, 2 -> 2))
+      assert(scheduler.rootPool.runningTasks === 5, "launched tasks must not be counted twice")
+      assert(!failedTaskSet)
+      val first = counts(0).head
+      val manager = scheduler.taskSetManagerForAttempt(0, 0).get
+      val value = SparkEnv.get.serializer.newInstance().serialize(1)
+      manager.handleSuccessfulTask(first.taskId,
+        new DirectTaskResult[Int](value, Seq(), Array.empty[Long]))
+      val replacement = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 1))).flatten
+      assert(replacement.size === 1)
+      assert(scheduler.taskIdToTaskSetManager.get(replacement.head.taskId).stageId === 0)
+      assert(scheduler.rootPool.runningTasks === 5)
+    }
+  }
+
+  test("reserved pipeline startup remains complete while a reader result is pending") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val reader = reservedPipelineTasks(1, 2, Seq(7), None)
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      Seq(producer, reader).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 3))
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      preparation._2.reply(true)
+      var launched = Seq.empty[TaskDescription]
+      eventually(timeout(10.seconds)) {
+        launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 3)
+      }
+      val readerManager = scheduler.taskSetManagerForAttempt(1, 0).get
+      val completedReader = launched.find { t =>
+        scheduler.taskIdToTaskSetManager.get(t.taskId) eq readerManager
+      }.get
+      // statusUpdate removes the running task before TaskResultGetter processes its result.
+      readerManager.removeRunningTask(completedReader.taskId)
+      assert(readerManager.runningTasks === 1)
+      assert(readerManager.numCompletedTasks === 0)
+      scheduler.pipelinedAdmission.expire(Long.MaxValue)
+      assert(!failedTaskSet, "result processing must not rearm the reader startup timeout")
+      val producerManager = scheduler.taskSetManagerForAttempt(0, 0).get
+      val firstProducer = launched.find { t =>
+        scheduler.taskIdToTaskSetManager.get(t.taskId) eq producerManager
+      }.get
+      val value = SparkEnv.get.serializer.newInstance().serialize(1)
+      producerManager.handleSuccessfulTask(firstProducer.taskId,
+        new DirectTaskResult[Int](value, Seq(), Array.empty[Long]))
+      val replacement = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 2))).flatten
+      assert(replacement.size === 1, "pending reader results must not stop producer progress")
+      assert(scheduler.taskIdToTaskSetManager.get(replacement.head.taskId) eq producerManager)
+    }
+  }
+
+  test("reserved pipeline accumulates slots alongside BSP and releases on cancellation") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val reader = reservedPipelineTasks(1, 2, Seq(7), None)
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      scheduler.submitTasks(producer)
+      scheduler.submitTasks(reader)
+      scheduler.submitTasks(FakeTask.createTaskSet(10, stageId = 10, stageAttemptId = 0))
+      assert(scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 1)))
+        .flatten.isEmpty)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 1)
+      assert(scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 2)))
+        .flatten.isEmpty)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 2)
+      val bsp = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 4))).flatten
+      assert(bsp.size === 1, "only the unreserved CPU may be used by BSP")
+      assert(scheduler.taskIdToTaskSetManager.get(bsp.head.taskId).stageId === 10)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      scheduler.killAllTaskAttempts(0, true, "test cancellation")
+      scheduler.killAllTaskAttempts(1, true, "test cancellation")
+      scheduler.releasePipelinedGroups(0)
+      preparation._2.reply(true)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      assert(scheduler.rootPool.runningTasks === 1)
+      val following = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 3))).flatten
+      assert(following.size === 3)
+      assert(following.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 10))
+    }
+  }
+
+  test("reserved pipeline protects the producer minimum for each input branch") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val left = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val right = reservedPipelineTasks(1, 10, Seq.empty, Some(8))
+      val reader = reservedPipelineTasks(2, 2, Seq(7, 8), None)
+      registerReservedPipeline(scheduler, Seq(left, right, reader))
+      Seq(left, right, reader).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 4))
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      preparation._2.reply(true)
+      eventually(timeout(10.seconds)) {
+        val launched = scheduler.resourceOffers(offers).flatten
+        val counts = launched.groupBy(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId)
+        assert(counts.view.mapValues(_.size).toMap === Map(0 -> 1, 1 -> 1, 2 -> 2))
+      }
+    }
+  }
+
+  test("reserved pipeline expands beyond its minimum without a final scan wave") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 33, Seq.empty, Some(7))
+      val reader = reservedPipelineTasks(1, 32, Seq(7), None)
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      Seq(producer, reader).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 65))
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 33)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      preparation._2.reply(true)
+      eventually(timeout(10.seconds)) {
+        val launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 65, "all 33 scan partitions should launch in the first wave")
+      }
+      assert(scheduler.rootPool.runningTasks === 65)
+      assert(scheduler.rootPool.reservedTasks === 0)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 33,
+        "extra running producers must not acquire permanent reservations")
+    }
+  }
+
+  test("reserved pipeline expansion preserves other input minima and returns CPUs to FAIR") {
+    withReservedPipeline(Seq("spark.scheduler.mode" -> "FAIR")) { (scheduler, requests) =>
+      val left = reservedPipelineTasks(0, 10, Seq.empty, Some(7), "pipeline")
+      val right = reservedPipelineTasks(1, 10, Seq.empty, Some(8), "pipeline")
+      val reader = reservedPipelineTasks(2, 2, Seq(7, 8), None, "pipeline")
+      registerReservedPipeline(scheduler, Seq(left, right, reader))
+      Seq(left, right, reader).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 6))
+      assert(scheduler.resourceOffers(offers).flatten.isEmpty)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      preparation._2.reply(true)
+      var launched = Seq.empty[TaskDescription]
+      eventually(timeout(10.seconds)) {
+        launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 6)
+      }
+      val counts = launched.groupBy(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId)
+      assert(counts.view.mapValues(_.size).toMap === Map(0 -> 3, 1 -> 1, 2 -> 2),
+        "expansion must leave the other producer branch its minimum")
+      val value = SparkEnv.get.serializer.newInstance().serialize(1)
+      val manager = scheduler.taskSetManagerForAttempt(0, 0).get
+      counts(0).take(2).foreach { task =>
+        manager.handleSuccessfulTask(task.taskId,
+          new DirectTaskResult[Int](value, Seq(), Array.empty[Long]))
+      }
+      scheduler.submitTasks(FakeTask.createTaskSet(10, stageId = 10, stageAttemptId = 0))
+      val bsp = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 2))).flatten
+      assert(bsp.size === 2)
+      assert(bsp.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 10),
+        "FAIR must give returned, unreserved CPUs to the underallocated BSP pool")
+      assert(scheduler.pipelinedAdmission.reservedSlots === 4)
+      assert(scheduler.rootPool.reservedTasks === 0)
+    }
+  }
+
+  test("reserved pipeline fails on loss of an executor used by completed extra producers") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val reader = reservedPipelineTasks(1, 2, Seq(7), None)
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      Seq(producer, reader).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 3))
+      scheduler.resourceOffers(offers)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      preparation._2.reply(true)
+      eventually(timeout(10.seconds)) {
+        assert(scheduler.resourceOffers(offers).flatten.size === 3)
+      }
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      tracker.registerReceiveEndpoint("executor1",
+        sc.env.rpcEnv.setupEndpointRef(sc.env.rpcEnv.address, "reserved-pipeline-test"))
+      val extra = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor1", "host1", 2))).flatten
+      assert(extra.size === 2)
+      assert(extra.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 0))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 3)
+      val value = SparkEnv.get.serializer.newInstance().serialize(1)
+      val manager = scheduler.taskSetManagerForAttempt(0, 0).get
+      extra.foreach { task =>
+        manager.handleSuccessfulTask(task.taskId,
+          new DirectTaskResult[Int](value, Seq(), Array.empty[Long]))
+      }
+      scheduler.executorLost("executor1", ExecutorProcessLost("test borrowed executor loss"))
+      assert(failedTaskSet)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+    }
+  }
+
+  test("reserved pipeline times out and returns partially reserved slots") {
+    withReservedPipeline() { (scheduler, _) =>
+      val tasks = Seq(reservedPipelineTasks(0, 10, Seq.empty, Some(7)),
+        reservedPipelineTasks(1, 2, Seq(7), None))
+      registerReservedPipeline(scheduler, tasks)
+      tasks.foreach(scheduler.submitTasks)
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 1)))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 1)
+      scheduler.pipelinedAdmission.expire(Long.MaxValue)
+      assert(failedTaskSet)
+      assert(failedTaskSetReason.contains("Timed out waiting for pipelined group"))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      assert(scheduler.rootPool.runningTasks === 0)
+      scheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 10, stageAttemptId = 0))
+      assert(scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 1)))
+        .flatten.size === 1)
+    }
+  }
+
+  test("reserved pipeline does not reserve while a prerequisite delays a reader submission") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7))
+      val reader = reservedPipelineTasks(1, 2, Seq(7), None)
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      scheduler.submitTasks(producer)
+      scheduler.submitTasks(FakeTask.createTaskSet(3, stageId = 10, stageAttemptId = 0))
+      val launched = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 3))).flatten
+      assert(launched.size === 3)
+      assert(launched.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 10))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      assert(requests.isEmpty)
+    }
+  }
+
+  test("reserved pipeline fails if a reserved executor is lost before task launch") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val tasks = Seq(reservedPipelineTasks(0, 10, Seq.empty, Some(7)),
+        reservedPipelineTasks(1, 2, Seq(7), None))
+      registerReservedPipeline(scheduler, tasks)
+      tasks.foreach(scheduler.submitTasks)
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 3)))
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null)
+      scheduler.executorLost("executor0", ExecutorProcessLost("test loss"))
+      assert(failedTaskSet)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      preparation._2.reply(true)
+      assert(scheduler.rootPool.runningTasks === 0)
+    }
+  }
+
+  test("reserved pipeline respects FAIR pool order before aging and accounts reservation shares") {
+    withReservedPipeline(Seq(
+        "spark.scheduler.mode" -> "FAIR",
+        config.STREAMING_SHUFFLE_GROUP_RESERVATION_DELAY.key -> "5s")) { (scheduler, requests) =>
+      val producer = reservedPipelineTasks(0, 10, Seq.empty, Some(7), poolName = "pipeline")
+      val reader = reservedPipelineTasks(1, 2, Seq(7), None, poolName = "pipeline")
+      registerReservedPipeline(scheduler, Seq(producer, reader))
+      scheduler.submitTasks(producer)
+      scheduler.submitTasks(reader)
+      val bsp = FakeTask.createTaskSet(10, stageId = 10, stageAttemptId = 0)
+      scheduler.submitTasks(bsp)
+      val producerManager = scheduler.taskSetManagerForAttempt(0, 0).get
+      val readerManager = scheduler.taskSetManagerForAttempt(1, 0).get
+      val bspManager = scheduler.taskSetManagerForAttempt(10, 0).get
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 3))
+      val admission = scheduler.pipelinedAdmission
+      // Exercise the policy with the pool's chosen order; BSP is ahead initially.
+      assert(producerManager.parent ne bspManager.parent)
+      assert(producerManager.parent eq readerManager.parent)
+      val ordered = Seq(bspManager, producerManager, readerManager)
+      admission.prepare(ordered, offers, Array(BigDecimal(3)), Set("executor0"), 0)
+      assert(admission.reservedSlots === 0)
+      assert(admission.launchAllowed(bspManager, "executor0", BigDecimal(3)))
+      admission.prepare(ordered, offers, Array(BigDecimal(1)), Set("executor0"), 5000)
+      assert(admission.reservedSlots === 1)
+      assert(!admission.launchAllowed(bspManager, "executor0", BigDecimal(1)))
+      assert(scheduler.rootPool.runningTasks === 0)
+      assert(scheduler.rootPool.reservedTasks === 1)
+      assert(producerManager.parent.reservedTasks === 1)
+      assert(bspManager.parent.reservedTasks === 0)
+      assert(new FairSchedulingAlgorithm().comparator(bspManager.parent, producerManager.parent))
+      scheduler.releasePipelinedGroups(0)
+      assert(scheduler.rootPool.runningTasks === 0)
+      assert(scheduler.rootPool.reservedTasks === 0)
+      assert(admission.launchAllowed(bspManager, "executor0", BigDecimal(1)))
+      assert(requests.isEmpty)
+    }
+  }
+
+  test("reserved pipeline limits concurrent groups and releases successful stages") {
+    withReservedPipeline() { (scheduler, requests) =>
+      val first = Seq(reservedPipelineTasks(0, 1, Seq.empty, Some(7)),
+        reservedPipelineTasks(1, 1, Seq(7), None))
+      val second = Seq(reservedPipelineTasks(2, 1, Seq.empty, Some(8)),
+        reservedPipelineTasks(3, 1, Seq(8), None))
+      registerReservedPipeline(scheduler, first)
+      registerReservedPipeline(scheduler, second, jobId = 1)
+      (first ++ second).foreach(scheduler.submitTasks)
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 4))
+      scheduler.resourceOffers(offers)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 2)
+      val preparation = requests.poll(10, TimeUnit.SECONDS)
+      assert(preparation != null && preparation._1.forall(_.shuffleId == 7))
+      preparation._2.reply(true)
+      var launched = Seq.empty[TaskDescription]
+      eventually(timeout(10.seconds)) {
+        launched = scheduler.resourceOffers(offers).flatten
+        assert(launched.size === 2)
+      }
+      launched.foreach { task =>
+        val manager = scheduler.taskIdToTaskSetManager.get(task.taskId)
+        val value = SparkEnv.get.serializer.newInstance().serialize(1)
+        manager.handleSuccessfulTask(task.taskId,
+          new DirectTaskResult[Int](value, Seq(), Array.empty[Long]))
+      }
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      assert(scheduler.rootPool.runningTasks === 0)
+      scheduler.resourceOffers(offers)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 2)
+      val next = requests.poll(10, TimeUnit.SECONDS)
+      assert(next != null && next._1.forall(_.shuffleId == 8))
+      next._2.reply(false)
+    }
+  }
+
+  test("reserved pipeline rejects an unregistered batch task set") {
+    withReservedPipeline() { (scheduler, _) =>
+      scheduler.submitTasks(reservedPipelineTasks(0, 10, Seq.empty, Some(7)))
+      assert(failedTaskSet)
+      assert(failedTaskSetReason.contains("without a registered group"))
+      assert(scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 4)))
+        .flatten.isEmpty)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+    }
+  }
+
+  test("reserved pipeline opt-in does not gate legacy streaming task sets") {
+    withReservedPipeline() { (scheduler, _) =>
+      val properties = new Properties()
+      properties.setProperty(StructuredStreamingIdAwareSchedulerLogging.QUERY_ID_KEY, "stream")
+      val tasks = new TaskSet(Array.tabulate[Task[_]](3)(i => new FakeTask(0, i)),
+        0, 0, 0, properties, 0, Some(7), isPipelined = true,
+        isPipelinedShuffleProducer = true)
+      scheduler.submitTasks(tasks)
+      val launched = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 3))).flatten
+      assert(launched.size === 3)
+      assert(scheduler.pipelinedAdmission.reservedSlots === 0)
+      assert(!failedTaskSet)
+    }
   }
 
 }

@@ -31,16 +31,9 @@ import org.apache.spark.sql.execution.joins.CartesianProductExec
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * Shared environment gate for the two pipelined-shuffle enabling rules
- * ([[EnablePipelinedShuffle]] non-AQE and `AQEEnablePipelinedShuffle` under AQE). This is a
- * correctness requirement for laptop mode. Both rules rely on the in-process channel's support
- * for partial reads. It passes row references between threads and requests detached records so
- * SQL copies a producer's reusable row before enqueueing it. The RPC writer serializes each row
- * before advancing the iterator, so its `requiresDetachedRecords = false` is safe.
- * The opt-in flag alone cannot select the channel manager. The check for the active manager
- * lives here rather than being copy-pasted into each `apply` (where the two could drift and split
- * AQE vs non-AQE behavior). Each rule keeps only its own plan-shape logic.
- * Distributed batch shares the capacity check and exchange rewrite and checks for RPC separately.
+ * Shared deployment and consumer checks for batch pipelined-shuffle planning rules
+ * ([[EnablePipelinedShuffle]] and `AQEEnablePipelinedShuffle`), plus shared capacity and
+ * exchange-marking helpers reused by [[DistributedPipelinedShuffle]].
  */
 private[sql] object PipelinedShuffleEligibility extends Logging {
 
@@ -48,10 +41,13 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
   // every query planned in the session.
   private val mismatchWarned = new AtomicBoolean(false)
 
-  /** Operators whose consumers cannot safely drain a bounded, single-reader channel. */
-  def isUnsupportedConsumer(plan: SparkPlan): Boolean = plan match {
-    case _: CoalesceExec | _: CartesianProductExec | _: DeserializeToObjectExec |
-        _: CollectLimitExec | _: CollectTailExec | _: TakeOrderedAndProjectExec => true
+  /** Limits require a transport that supports their hidden materialized shuffle boundary. */
+  def isUnsupportedConsumer(
+      plan: SparkPlan,
+      supportsUnmaterializedRegularBoundary: Boolean = false): Boolean = plan match {
+    case _: CoalesceExec | _: CartesianProductExec | _: DeserializeToObjectExec => true
+    case _: CollectLimitExec | _: CollectTailExec | _: TakeOrderedAndProjectExec =>
+      !supportsUnmaterializedRegularBoundary
     case _ => false
   }
 
@@ -90,32 +86,44 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
   }
 
   /**
-   * Whether the pipelined channel transport may be used for `plan` at all, independent of plan
-   * shape. Requires: the opt-in flag on; single-executor local mode (the in-process channel
-   * transport needs producer and consumer in one JVM); and the configured incremental manager
-   * actually being the in-process channel manager. Returns false (with a DEBUG diagnostic) when
-   * any gate fails, so the caller leaves the plan regular.
+   * Whether the configured pipelined transport may be used for `plan` at all, independent of plan
+   * shape. The manager declares whether it requires a single executor; distributed transports can
+   * therefore run in cluster mode without weakening the in-process channel's safety check.
    */
   def enabled(plan: SparkPlan, conf: SQLConf): Boolean = {
-    if (!conf.localPipelinedShuffleEnabled) {
+    val distributedEnabled = conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)
+    if (!conf.localPipelinedShuffleEnabled && !distributedEnabled) {
       return false
     }
-    if (plan.session == null || !plan.session.sparkContext.isLocal) {
+    val manager = SparkEnv.get.pipelinedShuffleManager
+    if (manager == null) {
+      logDebug("Pipelined shuffle is enabled but no incremental shuffle manager is configured; " +
+        "leaving the plan regular.")
       return false
     }
-    // Batch only. `IncrementalExecution.preparations` inherits QueryExecution's list, so without
-    // this gate a streaming plan would be rewritten here: every micro-batch exchange (the
-    // state-store shuffles, the static side of a stream-static join) would be flipped to pipelined
-    // BEFORE `MarkPipelinedShuffleForRealTimeMode` runs. That contradicts what the Real-Time Mode
-    // rule deliberately does -- it leaves the static side regular, because pulling it into the gang
-    // would demand slots for stages that must instead finish first, failing admission. Streaming
-    // marks its own pipelined boundaries; this opt-in batch path must not pre-empt that decision.
-    // (`logicalLink.exists(_.isStreaming)` is the same signal InsertAdaptiveSparkPlan uses to keep
-    // AQE off streaming plans.)
-    // Dataset.rdd exposes arbitrary consumers beyond the SQL plan, including RDD shuffles,
-    // multi-partition reads and repeated reads of the same partition. Cached inputs also hide
-    // shuffle lineage: cache hits skip those readers, while misses may require regular stages.
-    // RDD scans can hide arbitrary shuffle lineage and sharing outside the SQL plan as well.
+    if (manager.isInstanceOf[PipelinedChannelShuffleManager]) {
+      if (!conf.localPipelinedShuffleEnabled || plan.session == null ||
+          !plan.session.sparkContext.isLocal) {
+        return false
+      }
+    } else if (!distributedEnabled || manager.requiresSingleExecutor) {
+      if (conf.localPipelinedShuffleEnabled && mismatchWarned.compareAndSet(false, true)) {
+        logWarning(log"${MDC(CONFIG, SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key)} requires the " +
+          log"in-process channel manager in ${MDC(CONFIG2, config.SHUFFLE_MANAGER_INCREMENTAL.key)}" +
+          log" (${MDC(CLASS_NAME, classOf[PipelinedChannelShuffleManager].getName)}). " +
+          log"Distributed batch execution requires " +
+          log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)}.")
+      }
+      return false
+    } else if (!conf.adaptiveExecutionEnabled && plan.session != null &&
+        !plan.session.sparkContext.isLocal &&
+        !plan.session.sparkContext.conf.get(
+          config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED)) {
+      // Cluster-mode non-AQE plans without prepared executor receive are owned by
+      // DistributedPipelinedShuffle (full-group admission via PipelinedShuffleResultExec).
+      return false
+    }
+    // RDD exports, scans, and cached inputs can introduce readers outside this SQL plan.
     def hasUnsupportedBoundary(p: SparkPlan): Boolean = p match {
       case _: DeserializeToObjectExec | _: InMemoryTableScanExec |
           _: RDDScanExec | _: ExternalRDDScanExec[_] => true
@@ -123,24 +131,16 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
       case other => other.children.exists(hasUnsupportedBoundary)
     }
     if (hasUnsupportedBoundary(plan)) return false
+    // Streaming execution selects its own exchanges, including materialized static inputs.
     if (plan.exists(_.logicalLink.exists(_.isStreaming))) {
       logDebug("Pipelined shuffle: the plan is a streaming plan; leaving it to the streaming " +
         "engine's own pipelined-shuffle marking.")
       return false
     }
-    if (!SparkEnv.get.pipelinedShuffleManager.isInstanceOf[PipelinedChannelShuffleManager]) {
-      // WARN, not DEBUG, and once per JVM: the user asked for this feature and is silently not
-      // getting it, which no plan or metric reveals. The flag alone cannot select the transport --
-      // the manager is a separate, start-up-only config -- so the mismatch is a misconfiguration
-      // the user has to act on, unlike the plan-shape fallbacks (reuse, coalesce) which are normal
-      // outcomes and stay at DEBUG.
-      if (mismatchWarned.compareAndSet(false, true)) {
-        logWarning(log"${MDC(CONFIG, SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key)} is enabled " +
-          log"but ${MDC(CONFIG2, config.SHUFFLE_MANAGER_INCREMENTAL.key)} is not the in-process " +
-          log"channel manager, so no shuffle will be pipelined. Set it to " +
-          log"${MDC(CLASS_NAME, classOf[PipelinedChannelShuffleManager].getName)} to enable the " +
-          log"feature, or unset the SQL flag to silence this warning.")
-      }
+    if (manager.requiresSingleExecutor &&
+        (plan.session == null || !plan.session.sparkContext.isLocal)) {
+      logDebug("The configured pipelined shuffle manager requires a single executor; leaving " +
+        "the cluster-mode plan regular.")
       return false
     }
     true
