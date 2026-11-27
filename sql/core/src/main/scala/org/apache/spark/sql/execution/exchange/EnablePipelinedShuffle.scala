@@ -276,6 +276,25 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val edges = mutable.ArrayBuffer.empty[Edge]
     // Materialized boundaries (broadcast builds, subqueries): (producer stage, consumer stage).
     val barriers = mutable.ArrayBuffer.empty[(Int, Int)]
+    // Stages that contain a UnionExec whose partition count is the sum of its branches.
+    // A union branch without a shuffle exchange (e.g. a Parquet FileScan) can have hundreds or
+    // thousands of leaf partitions unknown from exchange outputPartitioning, making the union
+    // stage un-admittable as a resident pipelined reader.
+    val unboundedUnionStages = mutable.HashSet.empty[Int]
+    val unionBranchSums = mutable.HashMap.empty[Int, Long]
+    def branchMaxExchangeWidth(node: SparkPlan): Option[Int] = node match {
+      case e: ShuffleExchangeExec => Some(e.outputPartitioning.numPartitions)
+      case ReusedExchangeExec(_, e: ShuffleExchangeExec) => Some(e.outputPartitioning.numPartitions)
+      case s: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec =>
+        Some(s.outputPartitioning.numPartitions)
+      case _: BroadcastExchangeLike => None
+      case u: UnionExec =>
+        val widths = u.children.map(branchMaxExchangeWidth)
+        if (widths.forall(_.isDefined)) Some(widths.flatten.sum) else None
+      case other =>
+        val widths = other.children.flatMap(branchMaxExchangeWidth)
+        if (widths.nonEmpty) Some(widths.max) else None
+    }
     var nextStage = 0
     def newStage(): Int = { nextStage += 1; nextStage }
     def visit(node: SparkPlan, stage: Int, depth: Int): Unit = node match {
@@ -289,10 +308,24 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         }
       case ReusedExchangeExec(_, e: ShuffleExchangeExec) =>
         edges += Edge(e.pipelinedReuseKey, stage, e.outputPartitioning.numPartitions, depth)
+        if (!producerOf.contains(e.pipelinedReuseKey)) {
+          val producer = newStage()
+          producerOf(e.pipelinedReuseKey) = producer
+          exchangeOf(e.pipelinedReuseKey) = e
+          visit(e.child, producer, depth + 1)
+        }
       case b: BroadcastExchangeLike =>
         val build = newStage()
         barriers += ((build, stage))
         visit(b.child, build, depth + 1)
+      case u: UnionExec =>
+        branchMaxExchangeWidth(u) match {
+          case Some(sumWidth) =>
+            unionBranchSums(stage) = unionBranchSums.getOrElse(stage, 0L) max sumWidth.toLong
+          case None =>
+            unboundedUnionStages += stage
+        }
+        u.children.foreach(visit(_, stage, depth))
       case other =>
         other.children.foreach(visit(_, stage, depth))
         other.subqueries.foreach { sub =>
@@ -315,22 +348,36 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Deepest exchanges first; each reuse key is decided once for all of its consumers.
     edges.groupBy(_.key).toSeq.sortBy { case (_, es) => -es.map(_.depth).max }.foreach {
       case (key, es) if exchangeOf.contains(key) && base(exchangeOf(key)) =>
-        val producer = producerOf(key)
-        val stages = (producer +: es.map(_.consumer)).distinct
-        val roots = stages.map(find).distinct
-        // Tentatively merge: demand over the union of the affected groups.
-        val merged = roots.flatMap(r => (1 to nextStage).filter(find(_) == r)).distinct
-        val widths = mutable.HashMap.empty[Int, Int] ++= merged.flatMap(s => readerTasks.get(s).map(s -> _))
-        es.foreach(e => widths(e.consumer) = widths.getOrElse(e.consumer, 0) max e.consumerTasks)
-        val total = (merged ++ es.map(_.consumer)).distinct.iterator
-          .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum
-        if (total <= budget) {
-          kept += key
-          es.foreach(e => readerTasks(e.consumer) =
-            readerTasks.getOrElse(e.consumer, 0) max e.consumerTasks)
-          stages.tail.foreach(s => parent(find(s)) = find(stages.head))
-        } else {
+        if (es.exists(e => unboundedUnionStages.contains(e.consumer))) {
           rejected += key
+        } else {
+          val producer = producerOf(key)
+          val stages = (producer +: es.map(_.consumer)).distinct
+          val roots = stages.map(find).distinct
+          // Tentatively merge: demand over the union of the affected groups.
+          val merged = roots.flatMap(r => (1 to nextStage).filter(find(_) == r)).distinct
+          val widths = mutable.HashMap.empty[Int, Int] ++=
+            merged.flatMap(s => readerTasks.get(s).map(s -> _))
+          es.foreach { e =>
+            val stageMin = unionBranchSums.getOrElse(e.consumer, 0L)
+            val w = math.max(widths.getOrElse(e.consumer, 0).toLong,
+              math.max(e.consumerTasks.toLong, stageMin))
+            widths(e.consumer) = math.min(Int.MaxValue.toLong, w).toInt
+          }
+          val total = (merged ++ es.map(_.consumer)).distinct.iterator
+            .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum
+          if (total <= budget) {
+            kept += key
+            es.foreach { e =>
+              val stageMin = unionBranchSums.getOrElse(e.consumer, 0L)
+              val w = math.max(readerTasks.getOrElse(e.consumer, 0).toLong,
+                math.max(e.consumerTasks.toLong, stageMin))
+              readerTasks(e.consumer) = math.min(Int.MaxValue.toLong, w).toInt
+            }
+            stages.tail.foreach(s => parent(find(s)) = find(stages.head))
+          } else {
+            rejected += key
+          }
         }
       case _ =>
     }
@@ -379,7 +426,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       logDebug(s"EnablePipelinedShuffle: ${rejected.size} exchange(s) kept regular so every " +
         s"pipelined group fits $budget concurrent slots.")
     }
-    exchange => base(exchange) && !rejected.contains(exchange.pipelinedReuseKey)
+    exchange => base(exchange) && kept.contains(exchange.pipelinedReuseKey)
   }
 
   /** Check all child branches for a shuffle read through an unsupported consumer. */
