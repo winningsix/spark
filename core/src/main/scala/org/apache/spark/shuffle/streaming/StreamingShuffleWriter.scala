@@ -2261,11 +2261,12 @@ class StreamingShuffleWriter[K, V](
     if (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MICROSECONDS)) {
       drainOwnedBuffers()
       shards.foreach(_.send())
-      while (!withTransportWait(
-          allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS))) {
-        val spilled = shards.iterator.map(_.spillOnePendingData()).exists(identity)
-        if (!spilled) {
-          throwErrorIfExists()
+      withTransportWait {
+        while (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS)) {
+          val spilled = shards.iterator.map(_.spillOnePendingData()).exists(identity)
+          if (!spilled) {
+            throwErrorIfExists()
+          }
         }
       }
     }
@@ -2279,20 +2280,24 @@ class StreamingShuffleWriter[K, V](
             drainOwnedBuffers()
             shards.foreach(_.send())
           }
-          while (buffer == null) {
-            // Retiring a queued frame may return its raw owner to this writer's local deque.
-            // Prefer that immediately reusable buffer before waiting on a global pool slot.
-            val ownSpilled = shards.iterator.exists(_.spillOnePendingData())
-            buffer = bufferPool.pollLast()
-            if (buffer == null) buffer = shared.rawBufferPool.tryBorrow()
-            if (buffer == null && !ownSpilled && rawBufferPressureSpill) {
-              shared.rawBufferPool.reclaimOne()
-              buffer = shared.rawBufferPool.tryBorrow()
+          if (buffer == null) {
+            buffer = withTransportWait {
+              var b: ByteBuf = null
+              while (b == null) {
+                // Retiring a queued frame may return its raw owner to this writer's local deque.
+                // Prefer that immediately reusable buffer before waiting on a global pool slot.
+                val ownSpilled = shards.iterator.exists(_.spillOnePendingData())
+                b = bufferPool.pollLast()
+                if (b == null) b = shared.rawBufferPool.tryBorrow()
+                if (b == null && !ownSpilled && rawBufferPressureSpill) {
+                  shared.rawBufferPool.reclaimOne()
+                  b = shared.rawBufferPool.tryBorrow()
+                }
+                if (b == null) b = shared.rawBufferPool.awaitBorrow(10L)
+                if (b == null) throwErrorIfExists()
+              }
+              b
             }
-            if (buffer == null) {
-              buffer = withTransportWait(shared.rawBufferPool.awaitBorrow(10L))
-            }
-            if (buffer == null) throwErrorIfExists()
           }
         case None => buffer = Unpooled.directBuffer(BUFFER_SIZE)
       }
@@ -2406,13 +2411,17 @@ class StreamingShuffleWriter[K, V](
       // cancellation. A reader that dies fails its own reduce task, which restarts the query and
       // tears down this writer too, so writer-side reader-liveness detection is unnecessary.
       if (WAIT_FOR_TERMINATION_ACKS) {
-        while (!shards.forall(_.allRegisteredClientsAcked)) {
-          throwErrorIfExists()
-          // Waiting writers still occupy Spark task slots, but they must not also burn an
-          // executor CPU while the downstream readers are doing the useful work needed to
-          // produce these acknowledgements. Keep the wait interruptible so task cancellation
-          // and failures retain their existing prompt escape path.
-          withTransportWait(Thread.sleep(10L))
+        if (!shards.forall(_.allRegisteredClientsAcked)) {
+          withTransportWait {
+            while (!shards.forall(_.allRegisteredClientsAcked)) {
+              throwErrorIfExists()
+              // Waiting writers still occupy Spark task slots, but they must not also burn an
+              // executor CPU while the downstream readers are doing the useful work needed to
+              // produce these acknowledgements. Keep the wait interruptible so task cancellation
+              // and failures retain their existing prompt escape path.
+              Thread.sleep(10L)
+            }
+          }
         }
         logDebug(log"Received all termination acks for shuffle writer ${MDC(
           LogKeys.SHUFFLE_WRITER_ID, shuffleWriterId)}. Closing server channel.")
