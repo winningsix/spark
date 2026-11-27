@@ -34,9 +34,9 @@ class SelfWitnessDomainSuite extends SparkFunSuite with SharedSparkSession {
     val tmp=Utils.createTempDir()
     try {
       val rows="values (1,1),(1,1),(1,2),(1,null),(2,5),(2,5),(3,null),(null,2),(null,3),(4,9),(4,null),(5,1),(5,7)"
-      spark.sql("select * from "+rows+" as t(k,v)").write.parquet(tmp+"/a")
-      spark.sql("select * from values (1,3),(1,3),(2,6),(null,1),(9,null) as t(k,v)").write.parquet(tmp+"/b")
-      for(t<-Seq("a","b"))spark.read.parquet(tmp+"/"+t).createOrReplaceTempView(t)
+      spark.sql("select * from "+rows+" as t(k,v)").write.parquet(s"$tmp/a")
+      spark.sql("select * from values (1,3),(1,3),(2,6),(null,1),(9,null) as t(k,v)").write.parquet(s"$tmp/b")
+      for(t<-Seq("a","b"))spark.read.parquet(s"$tmp/$t").createOrReplaceTempView(t)
       def check(sql:String, expected:Boolean): Unit = {
         def run(enabled:Boolean) = {
           spark.conf.set("spark.sql.optimizer.selfWitnessDomain.enabled",enabled)
