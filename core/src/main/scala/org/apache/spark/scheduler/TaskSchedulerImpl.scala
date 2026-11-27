@@ -589,7 +589,8 @@ private[spark] class TaskSchedulerImpl(
       }
       if (admissionAllowed &&
           pipelinedScheduling.elasticProducerLaunchAllowed(taskSet, soleActivePureProducer) &&
-          (loanOffer || readerReserveCpus <= 0 || availableCpus.sum - taskCpus >= readerReserveCpus) &&
+          (loanOffer || readerReserveCpus <= 0 ||
+            availableCpus.sum - taskCpus >= readerReserveCpus) &&
           sc.resourceProfileManager
         .canBeScheduled(taskSetRpID, shuffledOffers(i).resourceProfileId)) {
         val taskResAssignmentsOpt = resourcesMeetTaskRequirements(taskSet, taskCpus,
@@ -715,7 +716,7 @@ private[spark] class TaskSchedulerImpl(
     (count, stages.toSet)
   }
 
-  /** Return unlaunched ready-start reader slots on `executorId` eligible for producer slot loans. */
+  /** Return unlaunched ready-start reader slots on `executorId` eligible for producer loans. */
   private[spark] def readyStartLoanAllowance(executorId: String): (Int, Set[Int]) = synchronized {
     if (!pipelinedAdmission.enabled || executorsPendingDecommission.contains(executorId)) {
       (0, Set.empty)
