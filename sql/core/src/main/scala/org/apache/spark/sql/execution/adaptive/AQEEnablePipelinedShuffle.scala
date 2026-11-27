@@ -54,7 +54,25 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       // AQE owns broadcast stage reuse. Its stage preparation inserts columnar-to-row
       // transitions before a broadcast is collected. An eager ReusedExchangeExec is a
       // leaf and can retain the original broadcast child before those transitions run.
-      EnablePipelinedShuffle.apply(ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan))
+      val rewritten = EnablePipelinedShuffle.apply(
+        ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan))
+      // Unwrap any eagerly reused exchange that remained regular so AQE prepares it with
+      // columnar transitions and shares it through its own query-stage cache.
+      def unwrapRegularReused(p: SparkPlan): SparkPlan = {
+        p.transformUp {
+          case r @ ReusedExchangeExec(_, e: ShuffleExchangeExec) if !e.pipelined =>
+            r.getTagValue(ReuseExchangeAndSubquery.ORIGINAL_EXCHANGE)
+              .map(unwrapRegularReused)
+              .getOrElse(r)
+          case other =>
+            other.transformExpressionsUp {
+              case sub: org.apache.spark.sql.execution.ExecSubqueryExpression =>
+                sub.withNewPlan(unwrapRegularReused(sub.plan)
+                  .asInstanceOf[org.apache.spark.sql.execution.BaseSubqueryExec])
+            }
+        }
+      }
+      unwrapRegularReused(rewritten)
     } else {
       flipEligibleExchanges(plan)
     }

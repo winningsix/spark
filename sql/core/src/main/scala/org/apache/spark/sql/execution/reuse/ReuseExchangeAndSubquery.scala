@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.reuse
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeLike}
@@ -34,6 +35,8 @@ import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, Sh
  * in one go.
  */
 case object ReuseExchangeAndSubquery extends Rule[SparkPlan] {
+
+  private[execution] val ORIGINAL_EXCHANGE = TreeNodeTag[Exchange]("originalReusedExchange")
 
   def apply(plan: SparkPlan): SparkPlan = reuseExchanges(plan, shufflesOnly = false)
 
@@ -51,7 +54,9 @@ case object ReuseExchangeAndSubquery extends Rule[SparkPlan] {
               exchange.isInstanceOf[ShuffleExchangeLike]) =>
             val cachedExchange = exchanges.getOrElseUpdate(exchange.canonicalized, exchange)
             if (cachedExchange.ne(exchange)) {
-              ReusedExchangeExec(exchange.output, cachedExchange)
+              val reused = ReusedExchangeExec(exchange.output, cachedExchange)
+              if (shufflesOnly) reused.setTagValue(ORIGINAL_EXCHANGE, exchange)
+              reused
             } else {
               cachedExchange
             }

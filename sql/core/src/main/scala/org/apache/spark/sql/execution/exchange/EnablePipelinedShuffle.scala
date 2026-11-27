@@ -136,7 +136,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         // ReusedExchangeExec is a leaf in the SparkPlan tree, so its wrapped exchange is not
         // visited by an ordinary transformUp. Rewire it explicitly to the same copied instance.
         case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec) =>
-          r.copy(child = rewritten(reuseTargetByChildKey.getOrElse(s.pipelinedReuseKey, s)))
+          val copied = r.copy(
+            child = rewritten(reuseTargetByChildKey.getOrElse(s.pipelinedReuseKey, s)))
+          copied.copyTagsFrom(r)
+          copied
         case s: ShuffleExchangeExec => rewritten(s)
       }
     }
