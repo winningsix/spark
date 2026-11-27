@@ -429,6 +429,12 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       if (taskDescs.nonEmpty) {
         launchTasks(taskDescs)
       }
+      if (parkedOffersEnabled) {
+        val activeIds = withLock {
+          executorDataMap.keysIterator.filter(isExecutorActive).toVector
+        }
+        activeIds.foreach(makeLoanOffers(_, Seq.empty))
+      }
     }
 
     private def buildWorkerOffer(executorId: String, executorData: ExecutorData) = {
@@ -467,16 +473,24 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       if (taskDescs.nonEmpty) {
         launchTasks(taskDescs)
       }
+      if (parkedOffersEnabled) {
+        makeLoanOffers(executorId, Seq.empty)
+      }
     }
 
     private def makeLoanOffers(executorId: String, parkedTaskIds: Seq[Long]): Unit = {
       val taskDescs = withLock {
         if (isExecutorActive(executorId)) {
           val executorData = executorDataMap(executorId)
-          val (validParked, allowedStages) =
+          val (validParked, parkedStages) = if (parkedTaskIds.nonEmpty) {
             scheduler.parkedLoanAllowance(executorId, parkedTaskIds)
+          } else {
+            (0, Set.empty[Int])
+          }
+          val (unlaunchedReady, readyStages) = scheduler.readyStartLoanAllowance(executorId)
+          val allowedStages = parkedStages ++ readyStages
           val currentLoans = parkedLoans.getOrElse(executorId, BigDecimal(0))
-          val maxLoan = BigDecimal(math.min(validParked, executorData.totalCores))
+          val maxLoan = BigDecimal(math.min(validParked + unlaunchedReady, executorData.totalCores))
           val extra = maxLoan - currentLoans
           if (extra >= BigDecimal(1) && allowedStages.nonEmpty) {
             val resources = ExecutorResourcesAmounts(executorData.resourcesInfo)

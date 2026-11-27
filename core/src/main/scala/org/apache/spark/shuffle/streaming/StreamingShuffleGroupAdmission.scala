@@ -154,6 +154,29 @@ private[spark] class StreamingShuffleGroupAdmission(
     case None => Set(stageId)
   }
 
+  /**
+   * Unlaunched ready-start reader slots on `executorId` whose group's producers may already run.
+   * Those reserved physical cores stay idle until inbox data arrives; with shared task permits,
+   * the driver may lend them to producers of the same group without touching `freeCores`.
+   */
+  def unlaunchedReadyStartLoans(executorId: String): (Int, Set[Int]) = {
+    if (!enabled) return (0, Set.empty)
+    var count = 0
+    val stages = mutable.HashSet.empty[Int]
+    groups.foreach { g =>
+      if (g.admitted && g.useReadyStart && g.producerMayStart &&
+          !g.failed && !g.allStagesFinished) {
+        val unlaunched = g.descriptor.stages.iterator.filter(_.reader)
+          .map(s => idleSlots(g, executorId, s.stageId)).sum
+        if (unlaunched > 0) {
+          count += unlaunched
+          stages ++= g.descriptor.stages.iterator.map(_.stageId)
+        }
+      }
+    }
+    (count, stages.toSet)
+  }
+
   def contains(stageId: Int): Boolean = byStage.contains(stageId)
   def admitted(stageId: Int): Boolean =
     byStage.get(stageId).exists(g => g.admitted && !g.failed)

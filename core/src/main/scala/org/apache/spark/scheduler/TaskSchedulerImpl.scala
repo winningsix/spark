@@ -715,6 +715,15 @@ private[spark] class TaskSchedulerImpl(
     (count, stages.toSet)
   }
 
+  /** Return unlaunched ready-start reader slots on `executorId` eligible for producer slot loans. */
+  private[spark] def readyStartLoanAllowance(executorId: String): (Int, Set[Int]) = synchronized {
+    if (!pipelinedAdmission.enabled || executorsPendingDecommission.contains(executorId)) {
+      (0, Set.empty)
+    } else {
+      pipelinedAdmission.unlaunchedReadyStartLoans(executorId)
+    }
+  }
+
   /** Offer slots temporarily vacated by parked tasks strictly to producers in `allowedStageIds`. */
   private[spark] def resourceOffersForLoan(
       offers: IndexedSeq[WorkerOffer],
