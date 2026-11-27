@@ -165,6 +165,11 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
     private val logUrlHandler: LogUrlHandler = new LogUrlHandler(
       conf.get(UI.CUSTOM_EXECUTOR_LOG_URL), UI.CUSTOM_EXECUTOR_LOG_URL.key)
 
+    private val parkedOffersEnabled =
+      conf.getBoolean("spark.shuffle.streaming.parkedOffers.enabled", false)
+    private val parkedLoans = new HashMap[String, BigDecimal]()
+    private val loanedTasks = new HashMap[Long, (String, BigDecimal)]()
+
     override def onStart(): Unit = {
       // Periodically revive offers to allow delay scheduling to work
       val reviveIntervalMs = conf.get(SCHEDULER_REVIVE_INTERVAL).getOrElse(1000L)
@@ -180,7 +185,13 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
         if (TaskState.isFinished(state)) {
           executorDataMap.get(executorId) match {
             case Some(executorInfo) =>
-              executorInfo.freeCores += taskCpus
+              loanedTasks.remove(taskId) match {
+                case Some((loanExec, loanCpus)) if loanExec == executorId =>
+                  val rem = parkedLoans.getOrElse(executorId, BigDecimal(0)) - loanCpus
+                  if (rem > 0) parkedLoans(executorId) = rem else parkedLoans.remove(executorId)
+                case _ =>
+                  executorInfo.freeCores += taskCpus
+              }
               resources.foreach { case (rName, addressAmount) =>
                 executorInfo.resourcesInfo.get(rName).foreach { r =>
                   r.release(addressAmount)
@@ -197,6 +208,11 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
 
       case ShufflePushCompletion(shuffleId, shuffleMergeId, mapIndex) =>
         scheduler.dagScheduler.shufflePushCompleted(shuffleId, shuffleMergeId, mapIndex)
+
+      case org.apache.spark.shuffle.streaming.ParkedShuffleTasks(executorId, taskIds) =>
+        if (parkedOffersEnabled && isExecutorActive(executorId) && taskIds.nonEmpty) {
+          makeLoanOffers(executorId, taskIds)
+        }
 
       case ReviveOffers =>
         makeOffers()
@@ -452,8 +468,39 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
       }
     }
 
+    private def makeLoanOffers(executorId: String, parkedTaskIds: Seq[Long]): Unit = {
+      val taskDescs = withLock {
+        if (isExecutorActive(executorId)) {
+          val executorData = executorDataMap(executorId)
+          val (validParked, allowedStages) =
+            scheduler.parkedLoanAllowance(executorId, parkedTaskIds)
+          val currentLoans = parkedLoans.getOrElse(executorId, BigDecimal(0))
+          val maxLoan = BigDecimal(math.min(validParked, executorData.totalCores))
+          val extra = maxLoan - currentLoans
+          if (extra >= BigDecimal(1) && allowedStages.nonEmpty) {
+            val resources = ExecutorResourcesAmounts(executorData.resourcesInfo)
+            val offer = WorkerOffer(
+              executorId,
+              executorData.executorHost,
+              CpuAmount.normalize(extra),
+              Some(executorData.executorAddress.hostPort),
+              resources,
+              executorData.resourceProfileId)
+            scheduler.resourceOffersForLoan(IndexedSeq(offer), allowedStages)
+          } else {
+            Seq.empty
+          }
+        } else {
+          Seq.empty
+        }
+      }
+      if (taskDescs.nonEmpty) {
+        launchTasks(taskDescs, isLoan = true)
+      }
+    }
+
     // Launch tasks returned by a set of resource offers
-    private def launchTasks(tasks: Seq[Seq[TaskDescription]]): Unit = {
+    private def launchTasks(tasks: Seq[Seq[TaskDescription]], isLoan: Boolean = false): Unit = {
       for (task <- tasks.flatten) {
         val serializedTask = TaskDescription.encode(task)
         if (serializedTask.limit() >= maxRpcMessageSize) {
@@ -473,7 +520,13 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
           val executorData = executorDataMap(task.executorId)
           // Do resources allocation here. The allocated resources will get released after the task
           // finishes.
-          executorData.freeCores -= task.cpus
+          if (isLoan) {
+            loanedTasks(task.taskId) = (task.executorId, task.cpus)
+            parkedLoans(task.executorId) =
+              parkedLoans.getOrElse(task.executorId, BigDecimal(0)) + task.cpus
+          } else {
+            executorData.freeCores -= task.cpus
+          }
           task.resources.foreach { case (rName, addressAmounts) =>
             executorData.resourcesInfo(rName).acquire(addressAmounts)
           }
@@ -495,6 +548,8 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
           val lossReason = CoarseGrainedSchedulerBackend.this.synchronized {
             addressToExecutorId -= executorInfo.executorAddress
             executorDataMap -= executorId
+            parkedLoans -= executorId
+            loanedTasks.filterInPlace((_, v) => v._1 != executorId)
             executorsPendingLossReason -= executorId
             val killedByDriver = executorsPendingToRemove.remove(executorId).getOrElse(false)
             val decommissionInfoOpt = executorsPendingDecommission.remove(executorId)
