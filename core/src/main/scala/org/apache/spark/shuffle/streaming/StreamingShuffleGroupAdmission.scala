@@ -474,10 +474,45 @@ private[spark] class StreamingShuffleGroupAdmission(
     }
   }
 
+  private def producerDepthToSink(g: Group): Map[Int, Int] = {
+    val consumersByShuffle = mutable.HashMap.empty[Int, mutable.ArrayBuffer[Int]]
+    g.descriptor.stages.foreach { s =>
+      g.managers.get(s.stageId).foreach { m =>
+        m.taskSet.pipelinedReaderShuffleIds.foreach { shuffleId =>
+          consumersByShuffle.getOrElseUpdate(shuffleId, mutable.ArrayBuffer.empty) += s.stageId
+        }
+      }
+    }
+    val memo = mutable.HashMap.empty[Int, Int]
+    val visiting = mutable.HashSet.empty[Int]
+    def depth(stageId: Int): Int = memo.getOrElseUpdate(stageId, {
+      if (!visiting.add(stageId)) {
+        0
+      } else {
+        try {
+          val outShuffle = g.managers.get(stageId).flatMap(_.taskSet.shuffleId)
+          val downstream = outShuffle.map(id => consumersByShuffle.getOrElse(id, Nil)).getOrElse(Nil)
+          if (downstream.isEmpty) 0 else 1 + downstream.iterator.map(depth).max
+        } finally {
+          visiting -= stageId
+        }
+      }
+    })
+    g.descriptor.stages.iterator.map(s => s.stageId -> depth(s.stageId)).toMap
+  }
+
   def orderWithinGroups(taskSets: Seq[TaskSetManager]): Seq[TaskSetManager] = {
     val queues = taskSets.filter(m => contains(m.stageId))
       .groupBy(m => byStage(m.stageId)).map { case (g, members) =>
-        g -> mutable.Queue.from(members.sortBy(m => !m.taskSet.isPipelinedShuffleReader))
+        val depths = producerDepthToSink(g)
+        // Ready readers first; among producers, prioritize deeper critical-path branches
+        // (farther from the group sink) and then fewer remaining partitions so upstream
+        // joins/builds unblock before shallower sibling inputs backpressure on the sink.
+        g -> mutable.Queue.from(members.sortBy { m =>
+          if (m.taskSet.isPipelinedShuffleReader) (0, 0, 0, 0)
+          else (1, -depths.getOrElse(m.stageId, 0), m.numTasks - m.numCompletedTasks,
+            m.runningTasks)
+        })
       }
     taskSets.map(m => byStage.get(m.stageId).map(queues(_).dequeue()).getOrElse(m))
   }

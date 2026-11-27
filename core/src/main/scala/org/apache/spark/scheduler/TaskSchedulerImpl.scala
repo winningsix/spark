@@ -734,10 +734,11 @@ private[spark] class TaskSchedulerImpl(
     val tasks = offers.map(o => new ArrayBuffer[TaskDescription](o.cores.toInt.max(1)))
     val availableResources = offers.map(_.resources).toArray
     val availableCpus = offers.map(_.cores).toArray
-    val sortedTaskSets = rootPool.getSortedTaskSetQueue.filter { ts =>
-      ts.isActiveForScheduling && allowedStageIds.contains(ts.stageId) &&
-        !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier
-    }
+    val sortedTaskSets = pipelinedAdmission.orderWithinGroups(
+      rootPool.getSortedTaskSetQueue.toSeq.filter { ts =>
+        ts.isActiveForScheduling && allowedStageIds.contains(ts.stageId) &&
+          !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier
+      })
     for (taskSet <- sortedTaskSets) {
       for (currentMaxLocality <- taskSet.myLocalityLevels) {
         var launched = false
