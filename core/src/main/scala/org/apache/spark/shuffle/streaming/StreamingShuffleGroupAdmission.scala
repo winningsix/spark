@@ -182,7 +182,20 @@ private[spark] class StreamingShuffleGroupAdmission(
     byStage.get(stageId).exists(g => g.admitted && !g.failed)
 
   def waitsForData(stageId: Int): Boolean =
-    byStage.get(stageId).exists(g => g.admitted && g.useReadyStart && !g.failed)
+    byStage.get(stageId).exists { g =>
+      if (!g.admitted || !g.useReadyStart || g.failed) {
+        false
+      } else {
+        val readerShuffles = g.managers.get(stageId)
+          .map(_.taskSet.pipelinedReaderShuffleIds.toSet).getOrElse(Set.empty)
+        val upstreamStages = g.descriptor.stages.filter { s =>
+          s.stageId != stageId &&
+            g.managers.get(s.stageId).flatMap(_.taskSet.shuffleId).exists(readerShuffles.contains)
+        }
+        upstreamStages.nonEmpty &&
+          !upstreamStages.forall(s => s.numTasks == 0 || g.finished(s.stageId))
+      }
+    }
 
   /** Preparation acknowledges a bounded inbox on its pinned executor for every reader. */
   def updatePreparedReaders(preparedCounts: collection.Map[(Int, Int), Int]): Unit = {
