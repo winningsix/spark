@@ -2243,7 +2243,8 @@ class StreamingShuffleWriter[K, V](
     if (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MICROSECONDS)) {
       drainOwnedBuffers()
       shards.foreach(_.send())
-      while (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS)) {
+      while (!StreamingCpuGate.blocking(
+          allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS))) {
         val spilled = shards.iterator.map(_.spillOnePendingData()).exists(identity)
         if (!spilled) {
           throwErrorIfExists()
@@ -2266,7 +2267,9 @@ class StreamingShuffleWriter[K, V](
             shards.iterator.exists(_.spillOnePendingData())
             buffer = bufferPool.pollLast()
             if (buffer == null) buffer = shared.rawBufferPool.tryBorrow()
-            if (buffer == null) buffer = shared.rawBufferPool.awaitBorrow(10L)
+            if (buffer == null) {
+              buffer = StreamingCpuGate.blocking(shared.rawBufferPool.awaitBorrow(10L))
+            }
             if (buffer == null) throwErrorIfExists()
           }
         case None => buffer = Unpooled.directBuffer(BUFFER_SIZE)

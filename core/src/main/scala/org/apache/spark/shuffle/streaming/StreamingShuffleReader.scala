@@ -70,7 +70,7 @@ class StreamingShuffleReaderIteratorFactory {
             immediate
           } else {
             val waitStartNanos = System.nanoTime()
-            val awaited = messageQueue.poll(10, TimeUnit.MILLISECONDS)
+            val awaited = StreamingCpuGate.blocking(messageQueue.poll(10, TimeUnit.MILLISECONDS))
             recordQueueWaitNanos(System.nanoTime() - waitStartNanos)
             awaited
           }

@@ -133,10 +133,27 @@ private[spark] class StreamingShuffleSchedulingPolicy(
       (manager.stageId, manager.taskSet.stageAttemptId) -> manager
     }.toMap
     shuffleReadiness.foreach { coordinator =>
-      coordinator.snapshot.foreach { case (key, state) =>
+      val snap = coordinator.snapshot
+      if (admission.exists(a => managersByStage.keysIterator.exists(k => a.waitsForData(k._1)))) {
+        val preparedCounts = new HashMap[(Int, Int), Int]
+        snap.foreach { case (key, state) =>
+          if (state.prepared) {
+            val k = (key.stageId, key.stageAttemptId)
+            preparedCounts(k) = preparedCounts.getOrElse(k, 0) + 1
+          }
+        }
+        admission.foreach(_.updatePreparedReaders(preparedCounts))
+      }
+      snap.foreach { case (key, state) =>
         managersByStage.get((key.stageId, key.stageAttemptId)).foreach { manager =>
+          val readyForLaunch =
+            if (admission.exists(_.admitted(key.stageId))) {
+              if (admission.exists(_.waitsForData(key.stageId))) state.ready else state.prepared
+            } else {
+              state.ready
+            }
           if (manager.isActiveForScheduling && manager.isTaskPendingForOffer(key.taskIndex) &&
-              (if (admission.exists(_.admitted(key.stageId))) state.prepared else state.ready)) {
+              readyForLaunch) {
             offerReadyPreTaskReaderIndices.getOrElseUpdate(
               (key.stageId, key.stageAttemptId, state.executorId), new HashSet[Int]) +=
               key.taskIndex
