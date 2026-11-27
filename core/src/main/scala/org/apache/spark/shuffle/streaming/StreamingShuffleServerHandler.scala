@@ -26,7 +26,6 @@ import scala.jdk.CollectionConverters._
 import io.netty.buffer.{ByteBuf, Unpooled}
 
 import org.apache.spark.TaskContext
-import org.apache.spark.internal.LogKeys
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient}
 import org.apache.spark.network.server.{RpcHandler, StreamManager}
 import org.apache.spark.network.shuffle.streaming.{CreditControlMessage, StreamingShuffleMessage, TerminationAckMessage}

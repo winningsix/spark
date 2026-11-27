@@ -53,7 +53,7 @@ public class UnsafeSorterSpillMergerSuite {
     @Override public long getBaseOffset() { return Platform.LONG_ARRAY_OFFSET; }
     @Override public int getRecordLength() { return Long.BYTES; }
     @Override public long getKeyPrefix() { return constantPrefix ? 0 : current[0]; }
-    @Override public int getNumRecords() { return values.length; }
+    @Override public long getNumRecords() { return values.length; }
     @Override public long getCurrentPageNumber() { throw new UnsupportedOperationException(); }
   }
 

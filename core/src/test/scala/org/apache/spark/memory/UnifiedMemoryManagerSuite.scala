@@ -80,7 +80,7 @@ class UnifiedMemoryManagerSuite extends MemoryManagerSuite with PrivateMethodTes
 
   Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { mode =>
     test(s"executor reservations survive task cleanup and leave compute capacity ($mode)") {
-      val mm = createMemoryManager(1000L, 1000L)
+      val mm = createMemoryManager(1000L, 1000L, isOffHeapEnabled = mode == MemoryMode.OFF_HEAP)
       makeMemoryStore(mm)
       // Each execution pool starts at 500 bytes. Executor retention may use half of it.
       val reservation = mm.tryAcquireExecutionMemoryForExecutor(200L, mode).get

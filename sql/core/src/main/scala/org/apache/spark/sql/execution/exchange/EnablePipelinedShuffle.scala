@@ -176,9 +176,14 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // materialized output; deeper exchanges form an independent segment and may still pipeline.
     // The range exchange itself also stays regular: its partitioner is built from that same
     // sample, and a columnar transport may not support range partitioning on a pipelined route.
-    val rangeSampledKeys: Set[Int] = plan.collectWithSubqueries {
-      case s: ShuffleExchangeExec if s.outputPartitioning.isInstanceOf[RangePartitioning] => s
-    }.iterator.flatMap(s => s.pipelinedReuseKey +: exchangeFrontier(s.child)).toSet
+    val rangeSampledKeys: Set[Int] =
+      if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor) {
+        Set.empty
+      } else {
+        plan.collectWithSubqueries {
+          case s: ShuffleExchangeExec if s.outputPartitioning.isInstanceOf[RangePartitioning] => s
+        }.iterator.flatMap(s => s.pipelinedReuseKey +: exchangeFrontier(s.child)).toSet
+      }
     def canPipeline(exchange: ShuffleExchangeExec): Boolean =
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
         !exchange.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true))
@@ -251,7 +256,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       base: ShuffleExchangeExec => Boolean): ShuffleExchangeExec => Boolean = {
     val fraction = conf.getConf(SQLConf.PIPELINED_SHUFFLE_GROUP_SLOT_FRACTION)
     val budget = if (fraction <= 0 ||
-        SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor) {
+        SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor ||
+        SparkContext.getActive.exists(_.isLocal)) {
       0
     } else {
       SparkContext.getActive.map { sc =>

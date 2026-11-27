@@ -30,10 +30,10 @@ class CompositeFactJoinSuite extends SparkFunSuite {
       .config("spark.sql.extensions",classOf[LookupMultiplicityExtension].getName).getOrCreate()
     try withTempDir { dir =>
       import s.implicits._
-      Seq((1,10,2),(1,10,2),(2,11,3),(3,12,4),(1,15,4)).toDF("i","da","x").write.parquet(dir+"/a")
-      Seq((1,11,1),(1,12,1),(1,14,2),(2,10,7),(3,10,1)).toDF("j","db","y").write.parquet(dir+"/b")
-      Seq((10,Some(8)),(10,Some(8)),(11,Some(8)),(12,Some(9)),(14,None)).toDF("day","week").write.parquet(dir+"/d")
-      for (n<-Seq("a","b","d")) s.read.parquet(dir+"/"+n).createOrReplaceTempView(n)
+      Seq((1,10,2),(1,10,2),(2,11,3),(3,12,4),(1,15,4)).toDF("i","da","x").write.parquet(s"$dir/a")
+      Seq((1,11,1),(1,12,1),(1,14,2),(2,10,7),(3,10,1)).toDF("j","db","y").write.parquet(s"$dir/b")
+      Seq((10,Some(8)),(10,Some(8)),(11,Some(8)),(12,Some(9)),(14,None)).toDF("day","week").write.parquet(s"$dir/d")
+      for (n<-Seq("a","b","d")) s.read.parquet(s"$dir/$n").createOrReplaceTempView(n)
       val sql="select a.i,a.x,b.y,d1.week from a join b on a.i=b.j and b.y<a.x "+
         "join d d1 on a.da=d1.day join d d2 on b.db=d2.day and d1.week=d2.week"
       def planned(text:String,mode:String)={
