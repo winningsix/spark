@@ -469,7 +469,8 @@ private[streaming] class StreamingShufflePreparedReceiveDiscovery(
         s"Closing prepared shuffle discovery: activeSessions=${activeSessions.get()} " +
           s"peakActiveSessions=${peakActiveSessions.get()} " +
           s"snapshotRequests=${snapshotRequests.get()} " +
-          s"snapshotDeliveries=${snapshotDeliveries.get()} pushedDeliveries=${pushedDeliveries.get()}")
+          s"snapshotDeliveries=${snapshotDeliveries.get()} " +
+            s"pushedDeliveries=${pushedDeliveries.get()}")
       sessions.clear()
       activeSessions.set(0)
     }
