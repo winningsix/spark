@@ -196,18 +196,35 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       if (conf.adaptiveExecutionEnabled && supportsUnmaterializedRegularBoundary &&
           !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
           !SparkContext.getActive.exists(_.isLocal)) {
-        def estimatedBytes(p: SparkPlan): Option[BigInt] =
-          p.logicalLink.map(_.stats.sizeInBytes).orElse {
-            p.children.headOption.flatMap(estimatedBytes)
-          }
+        // Estimate filtered subtree size without join-product inflation so filtered dimension
+        // joins (e.g. customer filtered by city) are recognized as smaller than large fact scans.
+        def selectiveBytes(p: SparkPlan): Double = p match {
+          case j: BroadcastHashJoinExec =>
+            val (streamed, build) = if (j.buildSide == BuildLeft) (j.right, j.left)
+              else (j.left, j.right)
+            val buildHasFilter = build.exists(_.isInstanceOf[FilterExec])
+            val factor = if (j.joinType == Inner && buildHasFilter) 0.25 else 1.0
+            selectiveBytes(streamed) * factor
+          case j: BaseJoinExec if j.joinType == Inner =>
+            math.min(selectiveBytes(j.left), selectiveBytes(j.right))
+          case f: FilterExec =>
+            val nonTrivial = !f.condition.toString.forall(_ != '=') ||
+              f.condition.toString.contains("IN") || f.condition.toString.contains("<") ||
+              f.condition.toString.contains(">")
+            selectiveBytes(f.child) * (if (nonTrivial) 0.25 else 1.0)
+          case other if other.children.size == 1 =>
+            selectiveBytes(other.children.head)
+          case leaf =>
+            leaf.logicalLink.map(_.stats.sizeInBytes.toDouble).getOrElse(Double.MaxValue)
+        }
         plan.collectWithSubqueries {
           case j: SortMergeJoinExec if j.joinType == Inner => j
         }.iterator.flatMap { j =>
-          (estimatedBytes(j.left), estimatedBytes(j.right)) match {
-            case (Some(l), Some(r)) if l < r => exchangeFrontier(j.left)
-            case (Some(l), Some(r)) if r < l => exchangeFrontier(j.right)
-            case _ => Nil
-          }
+          val l = selectiveBytes(j.left)
+          val r = selectiveBytes(j.right)
+          if (l < r * 0.9) exchangeFrontier(j.left)
+          else if (r < l * 0.9) exchangeFrontier(j.right)
+          else Nil
         }.toSet
       } else {
         Set.empty
