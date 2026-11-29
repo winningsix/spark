@@ -49,8 +49,8 @@ private[spark] class StreamingShuffleGroupAdmission(
   val enabled: Boolean = conf.get(STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED)
   private val minimumProducers = conf.get(STREAMING_SHUFFLE_GROUP_PRODUCER_WINDOW)
   private val maxGroups = conf.get(STREAMING_SHUFFLE_GROUP_MAX_CONCURRENT)
-  // The explicit group limit always applies. In capacity-driven mode an additional group
-  // can use the residual CPU only if every one of its placements fits in the current offer.
+  // The explicit group limit always applies. In capacity-driven mode, additional sibling groups
+  // can use residual CPU atomically when every one of their placements fits in the current offer.
   private val capacityAdmission =
     conf.getBoolean("spark.shuffle.streaming.groupAdmission.capacitySharing.enabled", false)
   private val groupLimit =
@@ -333,12 +333,17 @@ private[spark] class StreamingShuffleGroupAdmission(
           (capacityAdmission && offeredCpus >= minimumReservationCpus(g) &&
             followsAdmittedSibling(g, ordered))
       }
-    val active = groups.count(g => !g.failed && !g.allStagesFinished &&
+    var active = groups.count(g => !g.failed && !g.allStagesFinished &&
       (g.admitted || g.slots.nonEmpty))
-    // Accumulate one reservation at a time. The next offer re-evaluates pool entitlement
-    // after this reservation is charged, rather than selecting several groups from one pool.
+    // Accumulate one partial reservation at a time. When capacitySharing is active and residual
+    // CPUs fit multiple complete sibling groups, admit them in the same offer pass so sibling
+    // pipelined branches do not stall waiting for each other to finish.
     val partial = candidates.filter(_.slots.nonEmpty)
-    val targets = if (partial.nonEmpty) partial.take(1) else {
+    val targets = if (partial.nonEmpty) {
+      partial.take(1)
+    } else if (capacityAdmission) {
+      candidates.filter(_.slots.isEmpty).take(math.max(0, groupLimit - active))
+    } else {
       candidates.filter(_.slots.isEmpty).take(math.min(1, math.max(0, groupLimit - active)))
     }
     targets.foreach { g =>
@@ -362,6 +367,8 @@ private[spark] class StreamingShuffleGroupAdmission(
           g.slots.clear()
           g.liveKey = (-1, -1, -1)
           g.placementKey = -1
+        } else if (g.admitted || g.slots.nonEmpty) {
+          active += 1
         }
       }
     }

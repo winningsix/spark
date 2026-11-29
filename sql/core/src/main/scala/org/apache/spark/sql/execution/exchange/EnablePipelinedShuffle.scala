@@ -187,8 +187,34 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           case s: ShuffleExchangeExec if s.outputPartitioning.isInstanceOf[RangePartitioning] => s
         }.iterator.flatMap(s => s.pipelinedReuseKey +: exchangeFrontier(s.child)).toSet
       }
+    // Under AQE on a cluster, pipelining BOTH sides of an asymmetric SortMergeJoin hides the
+    // smaller side's post-filter size from AQE and prevents SortMergeJoin -> BroadcastHashJoin /
+    // ShuffledHashJoin conversion (multiplying join CPU by 2-3x while still sorting both sides).
+    // Keep only the immediate exchange frontier of the strictly smaller side regular so AQE can
+    // convert the join when that side turns out small, while keeping the larger side pipelined.
+    val smjRegularSmallKeys: Set[Int] =
+      if (conf.adaptiveExecutionEnabled && supportsUnmaterializedRegularBoundary &&
+          !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
+          !SparkContext.getActive.exists(_.isLocal)) {
+        def estimatedBytes(p: SparkPlan): Option[BigInt] =
+          p.logicalLink.map(_.stats.sizeInBytes).orElse {
+            p.children.headOption.flatMap(estimatedBytes)
+          }
+        plan.collectWithSubqueries {
+          case j: SortMergeJoinExec if j.joinType == Inner => j
+        }.iterator.flatMap { j =>
+          (estimatedBytes(j.left), estimatedBytes(j.right)) match {
+            case (Some(l), Some(r)) if l < r => exchangeFrontier(j.left)
+            case (Some(l), Some(r)) if r < l => exchangeFrontier(j.right)
+            case _ => Nil
+          }
+        }.toSet
+      } else {
+        Set.empty
+      }
     def canPipeline(exchange: ShuffleExchangeExec): Boolean =
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
+        !smjRegularSmallKeys.contains(exchange.pipelinedReuseKey) &&
         !exchange.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true))
 
     // A shuffled hash join retains its build relation while it consumes the streamed side. Keep

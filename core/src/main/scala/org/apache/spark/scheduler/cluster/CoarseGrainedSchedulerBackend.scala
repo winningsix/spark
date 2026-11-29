@@ -490,8 +490,11 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
           val (unlaunchedReady, readyStages) = scheduler.readyStartLoanAllowance(executorId)
           val allowedStages = parkedStages ++ readyStages
           val currentLoans = parkedLoans.getOrElse(executorId, BigDecimal(0))
+          val normalRunning = BigDecimal(executorData.totalCores) - executorData.freeCores
+          val maxActive = BigDecimal(executorData.totalCores + validParked)
+          val headroom = maxActive - normalRunning - currentLoans
           val maxLoan = BigDecimal(math.min(validParked + unlaunchedReady, executorData.totalCores))
-          val extra = maxLoan - currentLoans
+          val extra = (maxLoan - currentLoans).min(headroom)
           if (extra >= BigDecimal(1) && allowedStages.nonEmpty) {
             val resources = ExecutorResourcesAmounts(executorData.resourcesInfo)
             val offer = WorkerOffer(
