@@ -26,7 +26,7 @@ import org.apache.spark.internal.config
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -218,13 +218,24 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             leaf.logicalLink.map(_.stats.sizeInBytes.toDouble).getOrElse(Double.MaxValue)
         }
         plan.collectWithSubqueries {
-          case j: SortMergeJoinExec if j.joinType == Inner => j
+          case j: SortMergeJoinExec => j
         }.iterator.flatMap { j =>
-          val l = selectiveBytes(j.left)
-          val r = selectiveBytes(j.right)
-          if (l < r * 0.9) exchangeFrontier(j.left)
-          else if (r < l * 0.9) exchangeFrontier(j.right)
-          else Nil
+          val leftKeys = exchangeFrontier(j.left)
+          val rightKeys = exchangeFrontier(j.right)
+          // A self-join over the same ReusedExchange has one shared producer (leftKeys == rightKeys)
+          // and streams both readers together; distinct producer stages serialize behind Sort.
+          if (leftKeys.nonEmpty && leftKeys.toSet == rightKeys.toSet) {
+            Nil
+          } else {
+            j.joinType match {
+              case LeftSemi | LeftAnti | LeftOuter => rightKeys
+              case RightOuter => leftKeys
+              case _ =>
+                val l = selectiveBytes(j.left)
+                val r = selectiveBytes(j.right)
+                if (l <= r) leftKeys else rightKeys
+            }
+          }
         }.toSet
       } else {
         Set.empty
