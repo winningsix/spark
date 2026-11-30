@@ -312,17 +312,17 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       plan: SparkPlan,
       base: ShuffleExchangeExec => Boolean): ShuffleExchangeExec => Boolean = {
     val fraction = conf.getConf(SQLConf.PIPELINED_SHUFFLE_GROUP_SLOT_FRACTION)
-    val budget = if (fraction <= 0 ||
+    val clusterSlots = SparkContext.getActive.map { sc =>
+      sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+    }.getOrElse(0)
+    val rawBudget = if (fraction <= 0 ||
         SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor ||
         SparkContext.getActive.exists(_.isLocal)) {
       0
     } else {
-      SparkContext.getActive.map { sc =>
-        val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
-        math.floor(slots * fraction).toInt
-      }.getOrElse(0)
+      math.floor(clusterSlots * fraction).toInt
     }
-    if (budget <= 0) return base
+    if (rawBudget <= 0) return base
 
     // Assign stage ids by walking exchange boundaries. A stage is the plan root, a subquery
     // root, a broadcast build or an exchange's child; an exchange edge connects its producer
@@ -392,6 +392,30 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         }
     }
     visit(plan, newStage(), 0)
+
+    // When capacitySharing is active and the plan has >= 3 disjoint multi-partition pipelined
+    // subgraphs (e.g. TPC-DS Q4/Q11/Q74/Q49), cap per-group demand at half the cluster slots so
+    // at least two sibling groups can execute concurrently instead of serializing one at a time.
+    val capacitySharing = SparkEnv.get.conf.getBoolean(
+      "spark.shuffle.streaming.groupAdmission.capacitySharing.enabled", false)
+    val budget = if (capacitySharing && clusterSlots >= 4) {
+      val comp = mutable.HashMap.empty[Int, Int]
+      def cfind(x: Int): Int = {
+        val p = comp.getOrElse(x, x)
+        if (p == x) x else { val r = cfind(p); comp(x) = r; r }
+      }
+      val multiEdges = edges.filter { e =>
+        exchangeOf.get(e.key).exists(ex => base(ex) && ex.outputPartitioning.numPartitions > 1)
+      }
+      multiEdges.foreach { e =>
+        val (a, b) = (cfind(producerOf(e.key)), cfind(e.consumer))
+        if (a != b) comp(a) = b
+      }
+      val numComponents = multiEdges.map(e => cfind(e.consumer)).distinct.size
+      if (numComponents >= 3) math.min(rawBudget, clusterSlots / 2) else rawBudget
+    } else {
+      rawBudget
+    }
 
     val parent = mutable.HashMap.empty[Int, Int]
     def find(x: Int): Int = {
