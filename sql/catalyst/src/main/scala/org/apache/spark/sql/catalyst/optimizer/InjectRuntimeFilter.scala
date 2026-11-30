@@ -226,20 +226,18 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       if (rowCount.exists(_.longValue > 0L)) {
         new BloomFilterAggregate(hash, rowCount.get.longValue)
       } else if (conf.pipelinedHashJoinPolicyEnabled) {
-        // If this creation side only qualified via the widened pipelined-policy threshold, AQE is
-        // enabled, the creation side's selective estimate already fits AQE broadcast, and the
-        // application side has no inner shuffle/aggregate (e.g. TPC-H Q19 vs Q17), skip the extra
-        // single-partition bloom-filter scan so AQE BroadcastHashJoin runs both scans in parallel.
-        val adaptiveBroadcastThreshold =
-          conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
-            .getOrElse(conf.autoBroadcastJoinThreshold)
+        // When the creation side only qualified via the widened pipelined-policy threshold under
+        // AQE and its filter is disjunctive (Or, e.g. TPC-H Q19 vs conjunctive Q17), skip the
+        // single-partition bloom-filter scan so AQE BroadcastHashJoin builds the dimension once in
+        // parallel with the fact scan instead of adding a 1.8s duplicate scan + single-task merge.
+        val hasDisjunctiveCreationFilter = filterCreationSidePlan.exists {
+          case Filter(cond, _) => cond.exists(_.isInstanceOf[Or])
+          case _ => false
+        }
         if (conf.adaptiveExecutionEnabled &&
             filterCreationSide.sizeInBytes >
               conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD) &&
-            !probablyHasShuffle(filterApplicationSidePlan) &&
-            adaptiveBroadcastThreshold > 0 &&
-            pipelinedPolicyByteEstimate(filterCreationSidePlan, conf) <=
-              adaptiveBroadcastThreshold) {
+            hasDisjunctiveCreationFilter) {
           return filterApplicationSidePlan
         }
         // Without a row count the default sizing (1M items in 8M bits) saturates on a large

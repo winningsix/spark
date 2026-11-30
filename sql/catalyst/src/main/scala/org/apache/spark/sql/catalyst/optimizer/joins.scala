@@ -709,7 +709,14 @@ trait JoinSelectionHelper extends Logging {
         !plan.isStreaming && threshold > 0 && size < conf.defaultSizeInBytes &&
           size <= BigInt(threshold) * conf.numShufflePartitions
       case None =>
-        plan.stats.sizeInBytes < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+        val size = if (pipelinedHashJoinPolicy(conf)) {
+          hashJoinSizeEstimate(plan, conf)
+        } else {
+          plan.stats.sizeInBytes
+        }
+        (!pipelinedHashJoinPolicy(conf) || !conf.adaptiveExecutionEnabled ||
+          hasSelectiveReduction) &&
+          size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
     }
   }
 
@@ -825,6 +832,24 @@ trait JoinSelectionHelper extends Logging {
    * matches each reduce the estimate by a fixed factor.
    */
   private def filterSelectivity(condition: Expression): Double = {
+    def collectConjuncts(e: Expression): Seq[Expression] = e match {
+      case And(l, r) => collectConjuncts(l) ++ collectConjuncts(r)
+      case other => Seq(other)
+    }
+    val conjuncts = collectConjuncts(condition)
+    val lowerCols = conjuncts.collect {
+      case GreaterThan(a: Attribute, _: Literal) => a.exprId
+      case GreaterThanOrEqual(a: Attribute, _: Literal) => a.exprId
+      case LessThan(_: Literal, a: Attribute) => a.exprId
+      case LessThanOrEqual(_: Literal, a: Attribute) => a.exprId
+    }.toSet
+    val upperCols = conjuncts.collect {
+      case LessThan(a: Attribute, _: Literal) => a.exprId
+      case LessThanOrEqual(a: Attribute, _: Literal) => a.exprId
+      case GreaterThan(_: Literal, a: Attribute) => a.exprId
+      case GreaterThanOrEqual(_: Literal, a: Attribute) => a.exprId
+    }.toSet
+    val boundedCols = lowerCols.intersect(upperCols)
     def selectivity(e: Expression): Double = e match {
       case And(left, right) => selectivity(left) * selectivity(right)
       case Or(left, right) =>
@@ -840,6 +865,10 @@ trait JoinSelectionHelper extends Logging {
       case _: EqualTo | _: EqualNullSafe => 0.25
       case in: In => math.min(1.0, 0.25 * in.list.size)
       case in: InSet => math.min(1.0, 0.25 * in.hset.size)
+      case LessThan(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
+      case LessThanOrEqual(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
+      case GreaterThan(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
+      case GreaterThanOrEqual(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
       case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual => 0.5
       case _: Like | _: StartsWith | _: EndsWith | _: Contains => 0.25
       case _ => 1.0
