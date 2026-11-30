@@ -2263,6 +2263,8 @@ class StreamingShuffleWriter[K, V](
       shards.foreach(_.send())
       withTransportWait {
         while (!allocatedBufferBytesSemaphore.tryAcquire(BUFFER_SIZE, 10, TimeUnit.MILLISECONDS)) {
+          drainOwnedBuffers()
+          shards.foreach(_.send())
           val spilled = shards.iterator.map(_.spillOnePendingData()).exists(identity)
           if (!spilled) {
             throwErrorIfExists()
@@ -2284,6 +2286,10 @@ class StreamingShuffleWriter[K, V](
             buffer = withTransportWait {
               var b: ByteBuf = null
               while (b == null) {
+                if (singleThreadedBuffers != null) {
+                  drainOwnedBuffers()
+                  shards.foreach(_.send())
+                }
                 // Retiring a queued frame may return its raw owner to this writer's local deque.
                 // Prefer that immediately reusable buffer before waiting on a global pool slot.
                 val ownSpilled = shards.iterator.exists(_.spillOnePendingData())
