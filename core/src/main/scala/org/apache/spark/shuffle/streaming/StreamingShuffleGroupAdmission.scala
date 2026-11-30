@@ -565,12 +565,12 @@ private[spark] class StreamingShuffleGroupAdmission(
       .groupBy(m => byStage(m.stageId)).map { case (g, members) =>
         val depths = producerDepthToSink(g)
         // Ready readers first; among producers, prioritize deeper critical-path branches
-        // (farther from the group sink) and then fewer remaining partitions so upstream
-        // joins/builds unblock before shallower sibling inputs backpressure on the sink.
+        // (farther from the group sink) and tie-break by stageId (left-to-right join input
+        // consumption order) rather than round-robinning runningTasks across unread sibling
+        // inputs of a multi-way SortMergeJoin.
         g -> mutable.Queue.from(members.sortBy { m =>
-          if (m.taskSet.isPipelinedShuffleReader) (0, 0, 0, 0)
-          else (1, -depths.getOrElse(m.stageId, 0), m.numTasks - m.numCompletedTasks,
-            m.runningTasks)
+          if (m.taskSet.isPipelinedShuffleReader) (0, 0, 0)
+          else (1, -depths.getOrElse(m.stageId, 0), m.stageId)
         })
       }
     taskSets.map(m => byStage.get(m.stageId).map(queues(_).dequeue()).getOrElse(m))
