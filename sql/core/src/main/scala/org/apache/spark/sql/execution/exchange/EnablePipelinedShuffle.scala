@@ -192,12 +192,25 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // ShuffledHashJoin conversion (multiplying join CPU by 2-3x while still sorting both sides).
     // Keep only the immediate exchange frontier of the strictly smaller side regular so AQE can
     // convert the join when that side turns out small, while keeping the larger side pipelined.
+    val clusterAqeMode = conf.adaptiveExecutionEnabled &&
+      supportsUnmaterializedRegularBoundary &&
+      !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
+      !SparkContext.getActive.exists(_.isLocal)
+    // Under cluster AQE, pipelined exchanges bypass AQE's query-stage cache, causing multi-consumer
+    // multi-partition ReusedExchanges (e.g. TPC-DS Q14, Q47, Q57, Q95) to re-execute across
+    // subquery actions or replay/sort multiple times while hiding post-window broadcast sizes.
+    val clusterReusedKeys: Set[Int] =
+      if (clusterAqeMode) {
+        sameScopeReuseCountByExchangeKey.keySet.toSet ++
+          sequentialReplayCountByExchangeKey.keySet
+      } else {
+        Set.empty
+      }
     val smjRegularSmallKeys: Set[Int] =
-      if (conf.adaptiveExecutionEnabled && supportsUnmaterializedRegularBoundary &&
-          !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
-          !SparkContext.getActive.exists(_.isLocal)) {
+      if (clusterAqeMode) {
         // Estimate filtered subtree size without join-product inflation so filtered dimension
-        // joins (e.g. customer filtered by city) are recognized as smaller than large fact scans.
+        // joins (e.g. customer filtered by city) and coarser-grained aggregates (e.g. Q65 store
+        // average) are recognized as smaller than large fact/fine-grained streams.
         def selectiveBytes(p: SparkPlan): Double = p match {
           case j: BroadcastHashJoinExec =>
             val (streamed, build) = if (j.buildSide == BuildLeft) (j.right, j.left)
@@ -207,6 +220,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             selectiveBytes(streamed) * factor
           case j: BaseJoinExec if j.joinType == Inner =>
             math.min(selectiveBytes(j.left), selectiveBytes(j.right))
+          case a: HashAggregateExec
+              if a.groupingExpressions.nonEmpty &&
+                a.requiredChildDistributionExpressions.isDefined =>
+            selectiveBytes(a.child) * math.pow(0.1, math.max(1, 4 - a.groupingExpressions.size))
           case f: FilterExec =>
             val nonTrivial = !f.condition.toString.forall(_ != '=') ||
               f.condition.toString.contains("IN") || f.condition.toString.contains("<") ||
@@ -243,6 +260,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     def canPipeline(exchange: ShuffleExchangeExec): Boolean =
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
         !smjRegularSmallKeys.contains(exchange.pipelinedReuseKey) &&
+        !(exchange.outputPartitioning.numPartitions > 1 &&
+          clusterReusedKeys.contains(exchange.pipelinedReuseKey)) &&
         !exchange.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true))
 
     // A shuffled hash join retains its build relation while it consumes the streamed side. Keep
