@@ -725,7 +725,12 @@ private[spark] class TaskSchedulerImpl(
     }
   }
 
-  /** Offer slots temporarily vacated by parked tasks strictly to producers in `allowedStageIds`. */
+  /**
+   * Offer slots temporarily vacated by parked or unlaunched ready-start readers:
+   * Tier 0: producers in the lending group(s) (`allowedStageIds`),
+   * Tier 1: producers in other admitted pipelined groups,
+   * Tier 2: regular non-pipelined stages (all bounded by executor StreamingTaskPermitPool).
+   */
   private[spark] def resourceOffersForLoan(
       offers: IndexedSeq[WorkerOffer],
       allowedStageIds: Set[Int]): Seq[Seq[TaskDescription]] = synchronized {
@@ -735,11 +740,20 @@ private[spark] class TaskSchedulerImpl(
     val tasks = offers.map(o => new ArrayBuffer[TaskDescription](o.cores.toInt.max(1)))
     val availableResources = offers.map(_.resources).toArray
     val availableCpus = offers.map(_.cores).toArray
-    val sortedTaskSets = pipelinedAdmission.orderWithinGroups(
-      rootPool.getSortedTaskSetQueue.toSeq.filter { ts =>
-        ts.isActiveForScheduling && allowedStageIds.contains(ts.stageId) &&
-          !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier
-      })
+    val eligible = rootPool.getSortedTaskSetQueue.toSeq.filter { ts =>
+      ts.isActiveForScheduling && !ts.taskSet.isPipelinedShuffleReader && !ts.isBarrier &&
+        (allowedStageIds.contains(ts.stageId) ||
+          pipelinedAdmission.admitted(ts.stageId) ||
+          (!pipelinedAdmission.contains(ts.stageId) &&
+            !ts.taskSet.pipelinedGroupAdmissionRequired))
+    }
+    val ordered = pipelinedAdmission.orderWithinGroups(eligible)
+    val sortedTaskSets =
+      ordered.filter(ts => allowedStageIds.contains(ts.stageId)) ++
+        ordered.filter(ts => !allowedStageIds.contains(ts.stageId) &&
+          pipelinedAdmission.admitted(ts.stageId)) ++
+        ordered.filter(ts => !allowedStageIds.contains(ts.stageId) &&
+          !pipelinedAdmission.admitted(ts.stageId))
     for (taskSet <- sortedTaskSets) {
       for (currentMaxLocality <- taskSet.myLocalityLevels) {
         var launched = false
