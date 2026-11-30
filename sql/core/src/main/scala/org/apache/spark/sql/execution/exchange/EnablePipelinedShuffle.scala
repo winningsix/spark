@@ -315,7 +315,12 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Assign stage ids by walking exchange boundaries. A stage is the plan root, a subquery
     // root, a broadcast build or an exchange's child; an exchange edge connects its producer
     // stage (rooted at the exchange child) to the consumer stage that contains the exchange.
-    case class Edge(key: Int, consumer: Int, consumerTasks: Int, depth: Int)
+    case class Edge(
+        key: Int,
+        consumer: Int,
+        consumerTasks: Int,
+        depth: Int,
+        inSubquery: Boolean = false)
     val producerOf = mutable.HashMap.empty[Int, Int]
     val exchangeOf = mutable.HashMap.empty[Int, ShuffleExchangeExec]
     val edges = mutable.ArrayBuffer.empty[Edge]
@@ -342,27 +347,33 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     }
     var nextStage = 0
     def newStage(): Int = { nextStage += 1; nextStage }
-    def visit(node: SparkPlan, stage: Int, depth: Int): Unit = node match {
+    def visit(
+        node: SparkPlan,
+        stage: Int,
+        depth: Int,
+        inSubquery: Boolean = false): Unit = node match {
       case e: ShuffleExchangeExec =>
-        edges += Edge(e.pipelinedReuseKey, stage, e.outputPartitioning.numPartitions, depth)
+        edges += Edge(
+          e.pipelinedReuseKey, stage, e.outputPartitioning.numPartitions, depth, inSubquery)
         if (!producerOf.contains(e.pipelinedReuseKey)) {
           val producer = newStage()
           producerOf(e.pipelinedReuseKey) = producer
           exchangeOf(e.pipelinedReuseKey) = e
-          visit(e.child, producer, depth + 1)
+          visit(e.child, producer, depth + 1, inSubquery)
         }
       case ReusedExchangeExec(_, e: ShuffleExchangeExec) =>
-        edges += Edge(e.pipelinedReuseKey, stage, e.outputPartitioning.numPartitions, depth)
+        edges += Edge(
+          e.pipelinedReuseKey, stage, e.outputPartitioning.numPartitions, depth, inSubquery)
         if (!producerOf.contains(e.pipelinedReuseKey)) {
           val producer = newStage()
           producerOf(e.pipelinedReuseKey) = producer
           exchangeOf(e.pipelinedReuseKey) = e
-          visit(e.child, producer, depth + 1)
+          visit(e.child, producer, depth + 1, inSubquery)
         }
       case b: BroadcastExchangeLike =>
         val build = newStage()
         barriers += ((build, stage))
-        visit(b.child, build, depth + 1)
+        visit(b.child, build, depth + 1, inSubquery)
       case u: UnionExec =>
         branchMaxExchangeWidth(u) match {
           case Some(sumWidth) =>
@@ -370,20 +381,29 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           case None =>
             unboundedUnionStages += stage
         }
-        u.children.foreach(visit(_, stage, depth))
+        u.children.foreach(visit(_, stage, depth, inSubquery))
       case other =>
-        other.children.foreach(visit(_, stage, depth))
+        other.children.foreach(visit(_, stage, depth, inSubquery))
         other.subqueries.foreach { sub =>
           val subStage = newStage()
           barriers += ((subStage, stage))
-          visit(sub, subStage, depth + 1)
+          visit(sub, subStage, depth + 1, inSubquery = true)
         }
     }
     visit(plan, newStage(), 0)
 
-    // When capacitySharing is active and the plan has >= 3 disjoint multi-partition pipelined
-    // subgraphs (e.g. TPC-DS Q4/Q11/Q74/Q49), cap per-group demand at half the cluster slots so
-    // at least two sibling groups can execute concurrently instead of serializing one at a time.
+    // When capacitySharing is active and the main plan has >= 3 disjoint multi-partition
+    // pipelined subgraphs, or 2 concurrent (mutually unreachable) sibling subgraphs whose
+    // combined unconstrained demand exceeds clusterSlots (e.g. TPC-DS Q23/Q51/Q75/Q4/Q87),
+    // cap per-group demand at half the cluster slots so sibling branches overlap in parallel.
+    def hasImmediatePartialAgg(p: SparkPlan): Boolean = p match {
+      case a: HashAggregateExec => a.groupingExpressions.nonEmpty
+      case ProjectExec(_, child) => hasImmediatePartialAgg(child)
+      case WholeStageCodegenExec(child) => hasImmediatePartialAgg(child)
+      case InputAdapter(child) => hasImmediatePartialAgg(child)
+      case _ => false
+    }
+    val crowdedPartialAggKeys = mutable.HashSet.empty[Int]
     val capacitySharing = SparkEnv.get.conf.getBoolean(
       "spark.shuffle.streaming.groupAdmission.capacitySharing.enabled", false)
     val budget = if (capacitySharing && clusterSlots >= 4) {
@@ -393,14 +413,70 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         if (p == x) x else { val r = cfind(p); comp(x) = r; r }
       }
       val multiEdges = edges.filter { e =>
-        exchangeOf.get(e.key).exists(ex => base(ex) && ex.outputPartitioning.numPartitions > 1)
+        !e.inSubquery && !unboundedUnionStages.contains(e.consumer) &&
+          exchangeOf.get(e.key).exists(ex => base(ex) && ex.outputPartitioning.numPartitions > 1)
       }
       multiEdges.foreach { e =>
         val (a, b) = (cfind(producerOf(e.key)), cfind(e.consumer))
         if (a != b) comp(a) = b
       }
-      val numComponents = multiEdges.map(e => cfind(e.consumer)).distinct.size
-      if (numComponents >= 3) math.min(rawBudget, clusterSlots / 2) else rawBudget
+      val comps = multiEdges.map(e => cfind(e.consumer)).distinct
+      if (comps.size >= 4) {
+        multiEdges.foreach { e =>
+          exchangeOf.get(e.key).foreach { ex =>
+            if (3L * (ex.outputPartitioning.numPartitions + 1L) > clusterSlots &&
+                hasImmediatePartialAgg(ex.child)) {
+              crowdedPartialAggKeys += e.key
+            }
+          }
+        }
+      }
+      val shouldCapHalf = if (comps.size >= 3) {
+        true
+      } else if (comps.size == 2) {
+        val stagesByComp = comps.map { c =>
+          val es = multiEdges.filter(e => cfind(e.consumer) == c)
+          c -> es.flatMap(e => Seq(producerOf(e.key), e.consumer)).toSet
+        }.toMap
+        val adj = mutable.HashMap.empty[Int, mutable.ArrayBuffer[Int]]
+        edges.foreach { e =>
+          producerOf.get(e.key).foreach { p =>
+            adj.getOrElseUpdate(p, mutable.ArrayBuffer.empty) += e.consumer
+          }
+        }
+        barriers.foreach { case (p, c) =>
+          adj.getOrElseUpdate(p, mutable.ArrayBuffer.empty) += c
+        }
+        def reaches(srcStages: Set[Int], dstStages: Set[Int]): Boolean = {
+          val seen = mutable.HashSet.empty[Int] ++= srcStages
+          val queue = mutable.Queue.from(srcStages)
+          while (queue.nonEmpty) {
+            val cur = queue.dequeue()
+            if (dstStages.contains(cur) && !srcStages.contains(cur)) return true
+            adj.getOrElse(cur, Nil).foreach { nxt =>
+              if (seen.add(nxt)) queue.enqueue(nxt)
+            }
+          }
+          false
+        }
+        def compDemand(c: Int): Long = {
+          val es = multiEdges.filter(e => cfind(e.consumer) == c)
+          val widths = mutable.HashMap.empty[Int, Long]
+          es.foreach { e =>
+            val stageMin = unionBranchSums.getOrElse(e.consumer, 0L)
+            val w = math.max(e.consumerTasks.toLong, stageMin)
+            widths(e.consumer) = math.max(widths.getOrElse(e.consumer, 0L), w)
+          }
+          stagesByComp(c).iterator.map(s => widths.getOrElse(s, 1L)).sum
+        }
+        val (c0, c1) = (comps(0), comps(1))
+        !reaches(stagesByComp(c0), stagesByComp(c1)) &&
+          !reaches(stagesByComp(c1), stagesByComp(c0)) &&
+          compDemand(c0) + compDemand(c1) > clusterSlots
+      } else {
+        false
+      }
+      if (shouldCapHalf) math.min(rawBudget, clusterSlots / 2) else rawBudget
     } else {
       rawBudget
     }
@@ -417,7 +493,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Deepest exchanges first; each reuse key is decided once for all of its consumers.
     edges.groupBy(_.key).toSeq.sortBy { case (_, es) => -es.map(_.depth).max }.foreach {
       case (key, es) if exchangeOf.contains(key) && base(exchangeOf(key)) =>
-        if (es.exists(e => unboundedUnionStages.contains(e.consumer))) {
+        if (crowdedPartialAggKeys.contains(key) ||
+            es.exists(e => unboundedUnionStages.contains(e.consumer))) {
           rejected += key
         } else {
           val producer = producerOf(key)

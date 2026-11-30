@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.adaptive
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, BinaryExecNode, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -57,18 +57,51 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       val rewritten = EnablePipelinedShuffle.apply(
         ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan))
       // Unwrap any eagerly reused exchange that remained regular so AQE prepares it with
-      // columnar transitions and shares it through its own query-stage cache.
+      // columnar transitions and shares it through its own query-stage cache. Memoize
+      // unwrapped subquery plans by identity so ReusedSubqueryExec wrappers keep sharing
+      // the exact same target BaseSubqueryExec instance.
+      val pipelinedByCanonical = mutable.HashMap.empty[SparkPlan, Boolean]
+      rewritten.foreachWithSubqueries {
+        case s: ShuffleExchangeExec =>
+          pipelinedByCanonical.put(s.canonicalized, s.pipelined)
+        case _ =>
+      }
+      val subqueryMemo =
+        new java.util.IdentityHashMap[BaseSubqueryExec, BaseSubqueryExec]()
+      def unwrapSubquery(sub: BaseSubqueryExec): BaseSubqueryExec = {
+        val cached = subqueryMemo.get(sub)
+        if (cached != null) {
+          cached
+        } else {
+          val res = sub match {
+            case rs: ReusedSubqueryExec =>
+              val target = unwrapSubquery(rs.child)
+              if (target eq rs.child) rs else ReusedSubqueryExec(target)
+            case other =>
+              unwrapRegularReused(other).asInstanceOf[BaseSubqueryExec]
+          }
+          subqueryMemo.put(sub, res)
+          res
+        }
+      }
+      def syncUnwrapped(p: SparkPlan): SparkPlan = p.transformUp {
+        case s: ShuffleExchangeExec =>
+          pipelinedByCanonical.get(s.canonicalized) match {
+            case Some(want) if want != s.pipelined =>
+              if (want) s.withPipelinedShuffle else s.copy(pipelined = false)
+            case _ => s
+          }
+      }
       def unwrapRegularReused(p: SparkPlan): SparkPlan = {
         p.transformUp {
           case r @ ReusedExchangeExec(_, e: ShuffleExchangeExec) if !e.pipelined =>
             r.getTagValue(ReuseExchangeAndSubquery.ORIGINAL_EXCHANGE)
-              .map(unwrapRegularReused)
+              .map(orig => syncUnwrapped(unwrapRegularReused(orig)))
               .getOrElse(r)
           case other =>
             other.transformExpressionsUp {
-              case sub: org.apache.spark.sql.execution.ExecSubqueryExpression =>
-                sub.withNewPlan(unwrapRegularReused(sub.plan)
-                  .asInstanceOf[org.apache.spark.sql.execution.BaseSubqueryExec])
+              case sub: ExecSubqueryExpression =>
+                sub.withNewPlan(unwrapSubquery(sub.plan))
             }
         }
       }

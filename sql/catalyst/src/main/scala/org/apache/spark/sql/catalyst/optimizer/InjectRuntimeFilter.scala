@@ -227,9 +227,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         new BloomFilterAggregate(hash, rowCount.get.longValue)
       } else if (conf.pipelinedHashJoinPolicyEnabled) {
         // When the creation side only qualified via the widened pipelined-policy threshold under
-        // AQE and its filter is disjunctive (Or, e.g. TPC-H Q19 vs conjunctive Q17), skip the
-        // single-partition bloom-filter scan so AQE BroadcastHashJoin builds the dimension once in
-        // parallel with the fact scan instead of adding a 1.8s duplicate scan + single-task merge.
+        // AQE, skip the extra single-partition bloom-filter scan when the creation filter is
+        // disjunctive or unselective (>= 0.5, e.g. wide IN lists or single-sided inequalities).
         val hasDisjunctiveCreationFilter = filterCreationSidePlan.exists {
           case Filter(cond, _) => cond.exists(_.isInstanceOf[Or])
           case _ => false
@@ -237,7 +236,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         if (conf.adaptiveExecutionEnabled &&
             filterCreationSide.sizeInBytes >
               conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD) &&
-            hasDisjunctiveCreationFilter) {
+            (hasDisjunctiveCreationFilter ||
+              planFilterSelectivity(filterCreationSidePlan) >= 0.5)) {
           return filterApplicationSidePlan
         }
         // Without a row count the default sizing (1M items in 8M bits) saturates on a large

@@ -196,16 +196,17 @@ case class AdaptiveSparkPlanExec(
       // `RemoveRedundantSorts` runs after `OptimizeSkewedJoin` so that it can also clean up the
       // local sort left dangling right below the extra shuffle that skew join optimization may
       // insert between two joins.
-      RemoveRedundantSorts,
-      // Flips the final unmaterialized tail's exchanges to pipelined (SPARK-57399 pipelined
-      // channel, opt-in). Runs last so skew handling and sort cleanup have settled
-      // before placement is decided.
-      AQEEnablePipelinedShuffle
+      RemoveRedundantSorts
     ) ++ SnapshotUnionPreparationConf.before(
-      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) :+
+      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) ++ Seq(
+      // Flips the final unmaterialized tail's exchanges to pipelined (SPARK-57399 pipelined
+      // channel, opt-in). Runs after all prep rules (including injected extensions) so skew
+      // handling, sort cleanup, and custom rewrites have settled before placement is decided.
+      AQEEnablePipelinedShuffle,
       // A barrier for a `UnionExec` an injected prep rule just created. Decisions already stamped
       // above are kept.
       new StampUnionDecisions(unionConf)
+    )
   }
 
   // A list of physical optimizer rules to be applied to a new stage before its execution. These
@@ -939,11 +940,51 @@ case class AdaptiveSparkPlanExec(
     // here) plus a pipelined suffix group. Recurse through it so child stages still
     // materialize normally.
     case s: ShuffleExchangeExec if s.pipelined =>
-      val result = createNonResultQueryStages(s.child)
-      CreateStageResult(
-        newPlan = s.withNewChildren(Seq(result.newPlan)),
-        allChildStagesMaterialized = result.allChildStagesMaterialized,
-        newStages = result.newStages)
+      val quickReused = if (conf.exchangeReuseEnabled && !context.stageCache.isEmpty) {
+        withStageCacheEntry(s.canonicalized) {
+          _.map(reuseQueryStage(_, s))
+        }
+      } else {
+        None
+      }
+      quickReused match {
+        case Some(stage) =>
+          val isMaterialized = stage.isMaterialized
+          CreateStageResult(
+            newPlan = stage,
+            allChildStagesMaterialized = isMaterialized,
+            newStages = if (isMaterialized) Seq.empty else Seq(stage))
+        case None =>
+          val result = createNonResultQueryStages(s.child)
+          val cachedAfterOpt =
+            if (conf.exchangeReuseEnabled && result.allChildStagesMaterialized &&
+                !context.stageCache.isEmpty) {
+              val candidate = s.copy(pipelined = false)
+                .withNewChildren(Seq(optimizeQueryStage(result.newPlan, isFinalStage = false)))
+              val prepared = applyPhysicalRules(
+                candidate,
+                postStageCreationRules(outputsColumnar = s.supportsColumnar),
+                "AQE Post Stage Creation")
+              withStageCacheEntry(prepared.canonicalized) {
+                _.map(reuseQueryStage(_, s))
+              }
+            } else {
+              None
+            }
+          cachedAfterOpt match {
+            case Some(stage) =>
+              val isMaterialized = stage.isMaterialized
+              CreateStageResult(
+                newPlan = stage,
+                allChildStagesMaterialized = isMaterialized,
+                newStages = if (isMaterialized) Seq.empty else Seq(stage))
+            case None =>
+              CreateStageResult(
+                newPlan = s.withNewChildren(Seq(result.newPlan)),
+                allChildStagesMaterialized = result.allChildStagesMaterialized,
+                newStages = result.newStages)
+          }
+      }
 
     case e: Exchange =>
       // First have a quick check in the `stageCache` without having to traverse down the node.

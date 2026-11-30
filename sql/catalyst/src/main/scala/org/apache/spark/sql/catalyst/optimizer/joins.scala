@@ -362,12 +362,20 @@ trait JoinSelectionHelper extends Logging {
       join: Join,
       hintOnly: Boolean,
       conf: SQLConf): Option[BuildSide] = {
+    lazy val equiKeysOpt = join match {
+      case ExtractEquiJoinKeys(_, lKeys, rKeys, _, _, _, _, _) => Some((lKeys, rKeys))
+      case _ => None
+    }
     def shouldBuildLeft(): Boolean = {
       if (hintOnly) {
         hintToShuffleHashJoinLeft(join.hint)
       } else {
         (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.left, conf) &&
-          muchSmaller(join.left, join.right, conf)) || forceApplyShuffledHashJoin(conf)
+          muchSmaller(join.left, join.right, conf) &&
+          (!pipelinedHashJoinPolicy(conf) ||
+            !equiKeysOpt.exists { case (_, rKeys) =>
+              streamedSideAlreadyMergeSortedOnKeys(join.right, rKeys, conf)
+            })) || forceApplyShuffledHashJoin(conf)
       }
     }
     def shouldBuildRight(): Boolean = {
@@ -375,7 +383,11 @@ trait JoinSelectionHelper extends Logging {
         hintToShuffleHashJoinRight(join.hint)
       } else {
         (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.right, conf) &&
-          muchSmaller(join.right, join.left, conf)) || forceApplyShuffledHashJoin(conf)
+          muchSmaller(join.right, join.left, conf) &&
+          (!pipelinedHashJoinPolicy(conf) ||
+            !equiKeysOpt.exists { case (lKeys, _) =>
+              streamedSideAlreadyMergeSortedOnKeys(join.left, lKeys, conf)
+            })) || forceApplyShuffledHashJoin(conf)
       }
     }
     getBuildSide(
@@ -685,6 +697,20 @@ trait JoinSelectionHelper extends Logging {
     }
   }
 
+  private def hasSelectiveReduction(plan: LogicalPlan): Boolean = {
+    plan.exists {
+      case Filter(cond, _) =>
+        filterSelectivity(cond) < 1.0 ||
+          cond.exists {
+            case _: BloomFilterMightContain | _: DynamicPruning => true
+            case _ => false
+          }
+      case _: Join | _: Aggregate => true
+      case s: LogicalQueryStage => hasSelectiveReduction(s.logicalPlan)
+      case _ => false
+    }
+  }
+
   /**
    * Matches a plan whose single partition should be small enough to build a hash table.
    *
@@ -692,13 +718,9 @@ trait JoinSelectionHelper extends Logging {
    * dynamic.
    */
   private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val hasSelectiveReduction = plan.exists {
-      case Filter(cond, _) => filterSelectivity(cond) < 1.0
-      case _: Join | _: Aggregate => true
-      case _ => false
-    }
+    val selectiveReduction = hasSelectiveReduction(plan)
     val localMapThreshold = if (pipelinedHashJoinPolicy(conf) &&
-        (!conf.adaptiveExecutionEnabled || hasSelectiveReduction)) {
+        (!conf.adaptiveExecutionEnabled || selectiveReduction)) {
       Some(conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_LOCAL_MAP_THRESHOLD))
     } else {
       conf.getConf(SQLConf.MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD)
@@ -715,7 +737,7 @@ trait JoinSelectionHelper extends Logging {
           plan.stats.sizeInBytes
         }
         (!pipelinedHashJoinPolicy(conf) || !conf.adaptiveExecutionEnabled ||
-          hasSelectiveReduction) &&
+          selectiveReduction) &&
           size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
     }
   }
@@ -824,6 +846,35 @@ trait JoinSelectionHelper extends Logging {
     estimate(plan)
   }
 
+  private def streamedSideAlreadyMergeSortedOnKeys(
+      streamed: LogicalPlan,
+      streamedKeys: Seq[Expression],
+      conf: SQLConf): Boolean = streamed match {
+    case Project(projectList, child) =>
+      val aliasMap = AttributeMap(projectList.collect {
+        case a: Alias => a.toAttribute -> a.child
+      })
+      val mappedKeys = streamedKeys.map(_.transform {
+        case attr: Attribute => aliasMap.getOrElse(attr, attr)
+      })
+      streamedSideAlreadyMergeSortedOnKeys(child, mappedKeys, conf)
+    case Filter(_, child) =>
+      streamedSideAlreadyMergeSortedOnKeys(child, streamedKeys, conf)
+    case childJoin @ ExtractEquiJoinKeys(Inner, lKeys, rKeys, _, _, _, _, _) =>
+      def sameKeySeq(a: Seq[Expression], b: Seq[Expression]): Boolean =
+        a.size == b.size && a.zip(b).forall { case (x, y) => x.semanticEquals(y) }
+      (sameKeySeq(lKeys, streamedKeys) || sameKeySeq(rKeys, streamedKeys)) &&
+        !canPlanAsBroadcastHashJoin(childJoin, conf) &&
+        getShuffleHashJoinBuildSide(childJoin, hintOnly = false, conf).isEmpty
+    case _ => false
+  }
+
+  protected def planFilterSelectivity(plan: LogicalPlan): Double = plan match {
+    case Filter(cond, child) => planFilterSelectivity(child) * filterSelectivity(cond)
+    case Project(_, child) => planFilterSelectivity(child)
+    case _ => 1.0
+  }
+
   /**
    * Heuristic selectivity of a filter condition, used only by [[hashJoinSizeEstimate]].
    * Without column statistics, a filtered scan is otherwise estimated at its full size, which
@@ -863,6 +914,7 @@ trait JoinSelectionHelper extends Logging {
       case EqualTo(_, Literal(v: UTF8String, _: StringType)) if v.numChars() <= 1 => 0.5
       case EqualTo(Literal(v: UTF8String, _: StringType), _) if v.numChars() <= 1 => 0.5
       case _: EqualTo | _: EqualNullSafe => 0.25
+      case _: BloomFilterMightContain => 0.2
       case in: In => math.min(1.0, 0.25 * in.list.size)
       case in: InSet => math.min(1.0, 0.25 * in.hset.size)
       case LessThan(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
