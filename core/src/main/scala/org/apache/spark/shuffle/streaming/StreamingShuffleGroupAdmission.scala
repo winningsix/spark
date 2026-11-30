@@ -509,7 +509,10 @@ private[spark] class StreamingShuffleGroupAdmission(
         val reader = g.stage(manager.stageId).reader
         g.admitted && !g.failed && !reader && g.producerMayStart &&
           receiveExecutors(executorId) && freeCpus >= cpus
-      case None => false
+      case None =>
+        !manager.taskSet.pipelinedGroupAdmissionRequired &&
+          !manager.taskSet.isPipelinedShuffleReader &&
+          receiveExecutors(executorId) && freeCpus >= cpus
     }
   }
 

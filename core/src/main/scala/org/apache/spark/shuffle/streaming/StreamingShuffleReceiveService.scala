@@ -486,7 +486,17 @@ private[streaming] class StreamingShufflePreparedReceiveSession(
     clientCreationExecutor: ExecutorService,
     signalDrainReady: () => Unit) extends Logging {
   private val drainReady = new AtomicBoolean(false)
-  private val drainReadyBytes = conf.get(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES)
+  // Under ready-start group admission, wait for a 1 MiB batch (or producer stage completion /
+  // inbox spill) before launching reader compute tasks unless readyBytes is explicitly configured,
+  // avoiding first-frame wakeups that leave lightweight readers parked across producer waves.
+  private val drainReadyBytes =
+    if (conf.contains(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES.key)) {
+      conf.get(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES)
+    } else if (conf.getBoolean("spark.shuffle.streaming.groupAdmission.readyStart.enabled", false)) {
+      1048576L
+    } else {
+      conf.get(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES)
+    }
   private var lastPreTaskRepairNanos = System.nanoTime()
   private var perWriterByteLimit = 1L
   val shuffleId: Int = inbox.id.shuffleId
