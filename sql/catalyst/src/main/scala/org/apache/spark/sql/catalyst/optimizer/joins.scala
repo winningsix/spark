@@ -692,7 +692,13 @@ trait JoinSelectionHelper extends Logging {
    * dynamic.
    */
   private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val localMapThreshold = if (pipelinedHashJoinPolicy(conf)) {
+    val hasSelectiveReduction = plan.exists {
+      case Filter(cond, _) => filterSelectivity(cond) < 1.0
+      case _: Join | _: Aggregate => true
+      case _ => false
+    }
+    val localMapThreshold = if (pipelinedHashJoinPolicy(conf) &&
+        (!conf.adaptiveExecutionEnabled || hasSelectiveReduction)) {
       Some(conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_LOCAL_MAP_THRESHOLD))
     } else {
       conf.getConf(SQLConf.MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD)
@@ -743,6 +749,10 @@ trait JoinSelectionHelper extends Logging {
 
   private def preferSortMergeJoin(conf: SQLConf): Boolean =
     conf.preferSortMergeJoin && !pipelinedHashJoinPolicy(conf)
+
+  /** Byte size estimate used by the pipelined hash join policy (filter- and join-aware). */
+  def pipelinedPolicyByteEstimate(plan: LogicalPlan, conf: SQLConf): BigInt =
+    hashJoinSizeEstimate(plan, conf)
 
   /** Row estimate used by the pipelined hash join policy (filter- and join-aware). */
   def pipelinedPolicyRowEstimate(plan: LogicalPlan, conf: SQLConf): BigInt =

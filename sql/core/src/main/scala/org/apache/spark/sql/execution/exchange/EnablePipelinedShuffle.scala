@@ -26,7 +26,7 @@ import org.apache.spark.internal.config
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.expressions.SortOrder
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -208,50 +208,19 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
     val smjRegularSmallKeys: Set[Int] =
       if (clusterAqeMode) {
-        // Estimate filtered subtree size without join-product inflation so filtered dimension
-        // joins (e.g. customer filtered by city) and coarser-grained aggregates (e.g. Q65 store
-        // average) are recognized as smaller than large fact/fine-grained streams.
-        def selectiveBytes(p: SparkPlan): Double = p match {
-          case j: BroadcastHashJoinExec =>
-            val (streamed, build) = if (j.buildSide == BuildLeft) (j.right, j.left)
-              else (j.left, j.right)
-            val buildHasFilter = build.exists(_.isInstanceOf[FilterExec])
-            val factor = if (j.joinType == Inner && buildHasFilter) 0.25 else 1.0
-            selectiveBytes(streamed) * factor
-          case j: BaseJoinExec if j.joinType == Inner =>
-            math.min(selectiveBytes(j.left), selectiveBytes(j.right))
-          case a: HashAggregateExec
-              if a.groupingExpressions.nonEmpty &&
-                a.requiredChildDistributionExpressions.isDefined =>
-            selectiveBytes(a.child) * math.pow(0.1, math.max(1, 4 - a.groupingExpressions.size))
-          case f: FilterExec =>
-            val nonTrivial = !f.condition.toString.forall(_ != '=') ||
-              f.condition.toString.contains("IN") || f.condition.toString.contains("<") ||
-              f.condition.toString.contains(">")
-            selectiveBytes(f.child) * (if (nonTrivial) 0.25 else 1.0)
-          case other if other.children.size == 1 =>
-            selectiveBytes(other.children.head)
-          case leaf =>
-            leaf.logicalLink.map(_.stats.sizeInBytes.toDouble).getOrElse(Double.MaxValue)
-        }
         plan.collectWithSubqueries {
           case j: SortMergeJoinExec => j
         }.iterator.flatMap { j =>
           val leftKeys = exchangeFrontier(j.left)
           val rightKeys = exchangeFrontier(j.right)
           // A self-join over the same ReusedExchange has one shared producer (leftKeys == rightKeys)
-          // and streams both readers together; distinct producer stages serialize behind Sort.
+          // and streams both readers together. Distinct inputs into SortMergeJoin both block inside
+          // SortExec until EOF, so keeping both frontiers regular lets AQE execute both branches
+          // (and their subqueries) in parallel and convert small sides to Broadcast/ShuffledHash.
           if (leftKeys.nonEmpty && leftKeys.toSet == rightKeys.toSet) {
             Nil
           } else {
-            j.joinType match {
-              case LeftSemi | LeftAnti | LeftOuter => rightKeys
-              case RightOuter => leftKeys
-              case _ =>
-                val l = selectiveBytes(j.left)
-                val r = selectiveBytes(j.right)
-                if (l <= r) leftKeys else rightKeys
-            }
+            leftKeys ++ rightKeys
           }
         }.toSet
       } else {
