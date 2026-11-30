@@ -41,7 +41,8 @@ private[spark] case class StreamingShuffleReaderReadiness(
     executorId: String,
     ready: Boolean,
     failure: Option[String],
-    prepared: Boolean = false)
+    prepared: Boolean = false,
+    anyReady: Boolean = false)
 
 /**
  * Driver-side control plane for the streaming shuffle's executor-owned receive buffers.
@@ -95,10 +96,14 @@ private[spark] class StreamingShuffleReadinessCoordinator extends Logging {
 
   def snapshot: Map[StreamingShuffleReaderKey, StreamingShuffleReaderReadiness] = synchronized {
     entries.iterator.map { case (key, entry) =>
-      key -> StreamingShuffleReaderReadiness(entry.request.executorId,
-        entry.failure.isEmpty && entry.acknowledged &&
-          entry.inboxes.forall(entry.drainReady.contains), entry.failure,
-        prepared = entry.acknowledged && entry.failure.isEmpty)
+      val preparedOk = entry.acknowledged && entry.failure.isEmpty
+      key -> StreamingShuffleReaderReadiness(
+        entry.request.executorId,
+        preparedOk && entry.inboxes.forall(entry.drainReady.contains),
+        entry.failure,
+        prepared = preparedOk,
+        anyReady = preparedOk &&
+          (entry.inboxes.isEmpty || entry.inboxes.exists(entry.drainReady.contains)))
     }.toMap
   }
 
