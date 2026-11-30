@@ -143,19 +143,19 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
 
     // A fresh plan owns its shuffle dependencies and SQL metrics for this action.
     val pipelined = fullInput.clone()
+    var fallback: SparkPlan = null
     try {
       select(pipelined)
       collect(pipelined)
     } catch {
-      // DAGScheduler rejects before creating any stage. No task has executed or needs replay.
+      // Admission rejects before any pipelined stage runs. Reuse completed regular prefixes.
       case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
         logDebug("Pipelined group could not acquire enough free slots; using regular shuffle.", e)
-        val fallback = regularPlan.clone()
-        fallback.foreach(_.unsetTagValue(DistributedPipelinedShuffle.candidate))
+        fallback = DistributedPipelinedShuffle.regularize(pipelined)
         select(fallback)
         collect(fallback)
     } finally {
-      DistributedPipelinedShuffle.cleanup(pipelined)
+      DistributedPipelinedShuffle.cleanupAll(Seq(pipelined) ++ Option(fallback))
     }
   }
 

@@ -32,6 +32,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.execution.{QueryExecution, RangeExec, SQLExecution}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.functions.udf
 import org.apache.spark.sql.internal.SQLConf
@@ -829,6 +830,24 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  private val inputs = Seq(
+    "right build" ->
+      """SELECT /*+ SHUFFLE_HASH(b) */ observe(p.writer, p.id) AS id, b.id AS matched
+        |FROM (SELECT id, producer(id) AS writer FROM range(0, 20000, 1, 2)) p
+        |LEFT JOIN range(0, 100, 1, 2) b ON p.id % 101 = b.id""",
+    "left build" ->
+      """SELECT /*+ SHUFFLE_HASH(b) */ observe(p.writer, p.id) AS id, b.id AS matched
+        |FROM range(0, 100, 1, 2) b RIGHT JOIN
+        |  (SELECT id, producer(id) AS writer FROM range(0, 20000, 1, 2)) p
+        |ON p.id % 101 = b.id""")
+
+  inputs.foreach { case (name, sqlText) =>
+    test(s"$name drains a remote row before the last producer finishes") {
+      checkFullInput(sqlText.stripMargin, pipelinedExchanges = 1,
+        rightBuild = name == "right build")
+    }
+  }
+
   private def withCluster(cores: Int)(body: ClassicSparkSession => Unit): Unit = {
     val spark = ClassicSparkSession.builder().master(s"local-cluster[2,$cores,1536]")
       .appName(getClass.getSimpleName)
@@ -932,16 +951,49 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           })
           eventually(timeout(60.seconds)) { assert(Files.exists(Path.of(waiting))) }
           assert(df.collect().map(_.getLong(0)).sorted.sameElements(0L until 1000L))
+          // Also exercise fallback after a join's regular build prefix has already materialized.
+          val buildMetric = SQLLastAttemptMetrics.createMetric(spark.sparkContext, "build rows")
+          val probeMetric = SQLLastAttemptMetrics.createMetric(spark.sparkContext, "probe rows")
+          val countBuild = udf { id: Long =>
+            buildMetric.add(1)
+            id
+          }.asNondeterministic()
+          val countProbe = udf { id: Long =>
+            probeMetric.add(1)
+            id
+          }.asNondeterministic()
+          spark.udf.register("count_build", countBuild)
+          spark.udf.register("count_probe", countProbe)
+          val joinFallback = spark.sql(
+            """SELECT /*+ SHUFFLE_HASH(b) */ p.id, b.id AS matched
+              |FROM (SELECT count_probe(id) AS id FROM range(0, 8, 1, 2)) p
+              |LEFT JOIN (SELECT count_build(id) AS id FROM range(0, 4, 1, 2)) b
+              |ON p.id = b.id""".stripMargin)
+          val joinOwner = joinFallback.queryExecution
+          assert(joinOwner.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+          val joinRows = joinFallback.collect().sortBy(_.getLong(0))
+          assert(joinRows.map(_.getLong(0)).sameElements(0L until 8L))
+          assert(joinRows.take(4).forall(r => r.getLong(0) == r.getLong(1)))
+          assert(joinRows.drop(4).forall(_.isNullAt(1)))
+          // The build prefix ran once before suffix rejection and was reused by regular fallback.
+          assert(buildMetric.value == 4L)
+          assert(buildMetric.lastAttemptValueForDataset(joinFallback).contains(4L))
+          assert(probeMetric.lastAttemptValueForDataset(joinFallback).contains(8L))
+
           Files.createFile(Path.of(release))
           assert(first.get(60, TimeUnit.SECONDS).sameElements(0L until 1000L))
           allowCallbacks.countDown()
           spark.sparkContext.listenerBus.waitUntilEmpty(30000)
-          assert(observations.size() == 2)
+          assert(observations.size() == 3)
           assert(observations.remove() == ((owner, false, 1000L)))
+          assert(observations.remove() == ((joinOwner, false, 8L)))
           assert(observations.remove() == ((owner, true, 1000L)))
           assert(collectFirst(owner.executedPlan) {
             case r: RangeExec => r.longMetric("numOutputRows").value
           }.contains(1000L))
+          assert(collect(joinOwner.executedPlan) {
+            case r: RangeExec => r.longMetric("numOutputRows").value
+          } == Seq(8L, 4L))
         } finally {
           allowCallbacks.countDown()
           Files.writeString(Path.of(release), "")
@@ -951,7 +1003,69 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
-  private def checkFullInput(sqlText: String, pipelinedExchanges: Int): Unit = {
+  test("broadcast hash joins read a pipelined probe with empty and nonempty builds") {
+    withCluster(2) { spark =>
+      @volatile var executed = Seq.empty[ShuffleExchangeExec]
+      spark.listenerManager.register(new QueryExecutionListener {
+        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit =
+          executed = collect(qe.executedPlan) { case s: ShuffleExchangeExec => s }
+        override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      })
+      for {
+        codegen <- Seq(false, true)
+        predicate <- Seq("true", "spark_partition_id() < 0")
+        buildOnLeft <- Seq(false, true)
+        join <- Seq("INNER", if (buildOnLeft) "RIGHT OUTER" else "LEFT OUTER")
+      } {
+        spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, codegen)
+        val probe = "(SELECT id % 7 k, count(*) n FROM range(0, 2000, 1, 2) GROUP BY id % 7) a"
+        val build = s"(SELECT id FROM range(0, 3, 1, 2) WHERE $predicate) b"
+        val inputs = if (buildOnLeft) s"$build $join JOIN $probe" else s"$probe $join JOIN $build"
+        val sql = s"SELECT /*+ BROADCAST(b) */ a.k, a.n, b.id FROM $inputs ON a.k = b.id"
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, false)
+        val expected = spark.sql(sql).collect().map(_.toString).sorted.toSeq
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, true)
+        val df = spark.sql(sql)
+        val root = df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+        assert(root.exchangeIds.size == 1)
+        assert(df.collect().map(_.toString).sorted.toSeq == expected)
+        spark.sparkContext.listenerBus.waitUntilEmpty(30000)
+        assert(executed.size == 1 && executed.head.pipelined)
+        if (codegen || expected.nonEmpty) {
+          assert(executed.head.initializedShuffleId.isDefined)
+        } else {
+          assert(executed.head.initializedShuffleId.isEmpty)
+        }
+        assert(df.take(1).length == expected.take(1).length)
+      }
+    }
+  }
+
+  test("an empty interpreted broadcast hash join skips expressions on its pipelined probe") {
+    withCluster(2) { spark =>
+      spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, false)
+      val sql =
+        """SELECT /*+ BROADCAST(b) */ a.k, a.n FROM (
+          | SELECT id % 7 k, count(*) n FROM range(0, 2000, 1, 2) GROUP BY id % 7
+          | HAVING IF(spark_partition_id() >= 0, cast(raise_error('probe read') as boolean), true)
+          |) a JOIN (SELECT id FROM range(0, 3, 1, 2) WHERE spark_partition_id() < 0) b
+          | ON a.k = b.id""".stripMargin
+      for (enabled <- Seq(false, true)) {
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, enabled)
+        val df = spark.sql(sql)
+        if (enabled) {
+          assert(df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+            .exchangeIds.size == 1)
+        }
+        assert(df.collect().isEmpty)
+      }
+    }
+  }
+
+  private def checkFullInput(
+      sqlText: String,
+      pipelinedExchanges: Int,
+      rightBuild: Boolean = false): Unit = {
     withTempDir { dir =>
       val marker = dir.toPath.resolve("remote-reader").toString
       withCluster(pipelinedExchanges + 1) { spark =>
@@ -991,27 +1105,37 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         sc.listenerBus.waitUntilEmpty(30000)
         assert(sc.statusTracker.getJobIdsForGroup("full-input").length == 1)
         assert(actual.iterator.map(_.getLong(0)).sameElements(0L until 20000L))
-        assert(observed.size == pipelinedExchanges)
-        assert(observed.forall(_.pipelined))
+        if (pipelinedExchanges == 1) {
+          assert(observed.size == 2)
+          actual.zipWithIndex.foreach { case (row, id) =>
+            if (id % 101 == 100) assert(row.isNullAt(1)) else assert(row.getLong(1) == id % 101)
+          }
+        } else {
+          assert(observed.size == pipelinedExchanges)
+        }
+        val active = observed.filter(_.pipelined)
+        assert(active.size == pipelinedExchanges)
         val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
           .asInstanceOf[StreamingShuffleOutputTrackerMaster]
-        observed.foreach { exchange =>
+        active.foreach { exchange =>
           assert(exchange.shuffleDependency.isInstanceOf[PipelinedShuffleDependency[_, _, _]])
           assert(!tracker.containsShuffle(exchange.shuffleId))
         }
-        info(s"Shuffles ${observed.map(_.shuffleId)}: ${Files.readString(Path.of(marker))}")
-        if (pipelinedExchanges == 2) {
+        info(s"Shuffles ${active.map(_.shuffleId)}: ${Files.readString(Path.of(marker))}")
+        if (pipelinedExchanges == 2 || rightBuild) {
           val fail = Files.createFile(Path.of(marker + ".fail"))
           intercept[SparkException](query.collect())
           assert(!Files.exists(fail))
           sc.listenerBus.waitUntilEmpty(30000)
           val failed = observed.filter(_.pipelined).map(_.shuffleId)
-          assert(failed.size == 2 && !failed.exists(tracker.containsShuffle))
+          assert(failed.size == pipelinedExchanges && !failed.exists(tracker.containsShuffle))
           assert(query.collect().sortBy(_.getLong(0)).sameElements(actual))
           sc.listenerBus.waitUntilEmpty(30000)
           val retried = observed.filter(_.pipelined).map(_.shuffleId)
-          assert(retried.size == 2 && retried.intersect(failed).isEmpty)
+          assert(retried.size == pipelinedExchanges && retried.intersect(failed).isEmpty)
           assert(!retried.exists(tracker.containsShuffle))
+        }
+        if (pipelinedExchanges == 2) {
           for (sql <- Seq(singleSource(3, 2), singleSource(2, 2, "REPARTITION_BY_RANGE"))) {
             val fallback = spark.sql(sql)
             assert(!fallback.queryExecution.executedPlan.treeString.contains(
@@ -1033,9 +1157,53 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         sc.listenerBus.waitUntilEmpty(30000)
         assert(observed.count(_.pipelined) == pipelinedExchanges)
 
-        val join = spark.sql("SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 8) a " +
-          "LEFT JOIN range(0, 4) b ON a.id = b.id")
-        assert(!join.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+        if (rightBuild) {
+          val broadcast = spark.sql(
+            """SELECT /*+ REPARTITION(2, id) */ id, matched FROM (
+              |  SELECT /*+ BROADCAST(b) */ a.id, b.id AS matched FROM range(0, 8, 1, 2) a
+              |  LEFT JOIN range(0, 4, 1, 2) b ON a.id = b.id)""".stripMargin)
+          val broadcastPlan = broadcast.queryExecution.executedPlan
+          assert(exists(broadcastPlan)(_.isInstanceOf[BroadcastHashJoinExec]))
+          val rows = broadcast.collect().sortBy(_.getLong(0))
+          assert(rows.map(_.getLong(0)).toSeq == (0L until 8L))
+          assert(rows.take(4).forall(r => r.getLong(0) == r.getLong(1)))
+          assert(rows.drop(4).forall(_.isNullAt(1)))
+          sc.listenerBus.waitUntilEmpty(30000)
+          assert(observed.size == 1 && observed.head.pipelined)
+
+          val reused = spark.sql("SELECT /*+ MERGE(a, b) */ a.id FROM range(0, 8, 1, 2) a " +
+            "JOIN range(0, 8, 1, 2) b ON a.id % 17 = b.id % 17")
+          assert(exists(reused.queryExecution.executedPlan)(_.isInstanceOf[ReusedExchangeExec]))
+          assert(!reused.queryExecution.executedPlan.treeString.contains(
+            "batchPipelinedCandidate=true"))
+          assert(reused.collect().map(_.getLong(0)).sorted.toSeq == (0L until 8L))
+          sc.listenerBus.waitUntilEmpty(30000)
+          assert(observed.nonEmpty && !observed.exists(_.pipelined))
+
+          val inner = spark.sql("SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 8, 1, 2) a " +
+            "JOIN range(0, 4, 1, 2) b ON a.id % 5 = b.id")
+          val innerPlan = inner.queryExecution.executedPlan
+          assert(collect(innerPlan) { case s: ShuffleExchangeExec => s }.size == 2)
+          assert(!innerPlan.isInstanceOf[PipelinedShuffleResultExec])
+          assert(!innerPlan.treeString.contains("batchPipelinedCandidate=true"))
+
+          // The merge join has an empty buffered partition. Its streamed sort must still drain
+          // every row. The aggregate's input shuffle and the join sibling are ordinary prefixes.
+          for (codegen <- Seq(true, false)) {
+            spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, codegen)
+            val nested = spark.sql(
+              """SELECT /*+ MERGE(p, b) */ p.k
+                |FROM (SELECT id % 7 AS k, COUNT(*) AS n FROM range(0, 20, 1, 2)
+                |      GROUP BY id % 7) p
+                |JOIN range(3, 4, 1, 2) b ON p.n = b.id
+                |ORDER BY p.k DESC LIMIT 3""".stripMargin)
+            assert(nested.collect().map(_.getLong(0)).toSeq == Seq(5L, 4L, 3L))
+            sc.listenerBus.waitUntilEmpty(30000)
+            assert(observed.size >= 3)
+            assert(observed.count(_.pipelined) == 1)
+          }
+          spark.conf.unset(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key)
+        }
         spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, false)
         assert(query.collect().sortBy(_.getLong(0)).sameElements(actual))
         sc.listenerBus.waitUntilEmpty(30000)

@@ -26,6 +26,8 @@ import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2}
 import org.apache.spark.internal.config
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -33,6 +35,8 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -43,11 +47,10 @@ import org.apache.spark.util.Utils
  * pipelined channel manager and the concurrent-stage scheduler runs the map and reduce stages
  * together.
  *
- * The rewrite considers the whole group: the scheduler requires a job to
- * be all-pipelined (or a materialized prefix below a pipelined suffix), so choosing per exchange
- * would produce exactly the mixed shapes it rejects. What the rule does decide is ELIGIBILITY --
- * the environment gates in [[PipelinedShuffleEligibility]] and the plan shapes below that force the
- * whole plan back to regular.
+ * The rewrite considers the whole group. The scheduler can run a regular prefix before a
+ * pipelined suffix, but it rejects a pipelined producer below a regular exchange. The laptop
+ * rule therefore checks the environment gates in [[PipelinedShuffleEligibility]] and the plan
+ * shapes below that force the whole plan back to regular.
  *
  * Enabled only when `spark.sql.shuffle.localPipelined.enabled=true`. It runs in the non-AQE
  * `preparations` list, so it also requires AQE to be off (under AQE the plan is hidden behind
@@ -164,16 +167,20 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 }
 
-/** Plan a single-source, full-input pipelined group after exchange reuse. */
+/** Plan a single-source pipeline or a join with one pipelined probe after exchange reuse. */
 private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
+
+  val pipelinedProbe = TreeNodeTag[Int]("pipelinedBroadcastProbe")
 
   private val aqeWarned = new AtomicBoolean(false)
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) return plan
     if (plan.exists(p => p.isInstanceOf[DataWritingCommandExec] ||
-        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) return plan
+        p.logicalLink.exists(l => l.isStreaming || l.isInstanceOf[Command]))) {
+      return plan
+    }
 
     if (conf.adaptiveExecutionEnabled) {
       if (aqeWarned.compareAndSet(false, true)) {
@@ -188,11 +195,20 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    // Subqueries and reused exchanges can introduce another reader outside the unary chain.
-    if (plan.exists(p => p.subqueries.nonEmpty || p.isInstanceOf[ReusedExchangeExec])) return plan
+    if (plan.exists(p => p.subqueries.nonEmpty || p.isInstanceOf[ReusedExchangeExec])) {
+      logDebug("Skipping distributed pipelined shuffle: plan has subqueries or reused exchanges.")
+      return plan
+    }
 
     val consumer = consumerInput(plan)
-    val group = singleSourceGroup(consumer)
+    val group = if (plan.exists(_.isInstanceOf[BaseJoinExec])) {
+      // An exchange can also be referenced twice without a reuse wrapper.
+      val ids = plan.collect { case s: ShuffleExchangeExec => s.id }
+      probe(consumer).filter(s => !s.pipelined &&
+        s.outputPartitioning.isInstanceOf[HashPartitioning] && ids.count(_ == s.id) == 1).toList
+    } else {
+      singleSourceGroup(consumer)
+    }
     if (group.isEmpty) return plan
     val sc = plan.session.sparkContext
     val reason = if (sc.isLocal) {
@@ -232,10 +248,58 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     case other => other
   }
 
+  // Get the producer task count without executing joins (which could start broadcast jobs).
+  // Ordinary exchanges cut the stage. A shuffled join zips two equally partitioned RDDs.
   private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
+    case s: ShuffleExchangeExec => Some(s.outputPartitioning.numPartitions)
     case r: RangeExec => Some(r.outputPartitioning.numPartitions)
     case f: FileSourceScanExec => Some(f.inputRDD.getNumPartitions)
+    case j: BroadcastHashJoinExec =>
+      val (streamed, build) =
+        if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+      boundary(build) match {
+        case _: BroadcastExchangeExec => stageWidth(streamed)
+        case _ => None
+      }
+    case j @ (_: SortMergeJoinExec | _: ShuffledHashJoinExec) =>
+      stageWidth(j.children.head).filter(n => stageWidth(j.children.last).contains(n))
     case _ => None
+  }
+
+  private def exchange(plan: SparkPlan): Option[ShuffleExchangeExec] = boundary(plan) match {
+    case s: ShuffleExchangeExec => Some(s)
+    case _ => None
+  }
+
+  private def sortedInput(plan: SparkPlan): Option[ShuffleExchangeExec] = plan match {
+    case s: SortExec if !s.global => exchange(s.child)
+    case _: WholeStageCodegenExec | _: InputAdapter => sortedInput(plan.children.head)
+    case _ => None
+  }
+
+  private def probe(input: SparkPlan): Option[ShuffleExchangeExec] = boundary(input) match {
+    case j: BroadcastHashJoinExec if j.joinType == Inner ||
+        (j.joinType == LeftOuter && j.buildSide == BuildRight) ||
+        (j.joinType == RightOuter && j.buildSide == BuildLeft) =>
+      // The broadcast job materializes the build independently of the probe's full-group gate.
+      val (streamed, build) =
+        if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+      if (boundary(build).isInstanceOf[BroadcastExchangeExec]) probe(streamed) else None
+    case j: ShuffledHashJoinExec =>
+      // An outer join drains the preserved probe even when the build partition is empty.
+      // An inner hash join may skip the probe and leave its pipelined writer blocked.
+      (j.joinType, j.buildSide) match {
+        case (LeftOuter, BuildRight) if boundary(j.right).isInstanceOf[ShuffleExchangeExec] =>
+          exchange(j.left)
+        case (RightOuter, BuildLeft) if boundary(j.left).isInstanceOf[ShuffleExchangeExec] =>
+          exchange(j.right)
+        case _ => None
+      }
+    case j: SortMergeJoinExec if j.joinType == Inner && stageWidth(j.right).isDefined =>
+      // Inner merge joins request the streamed (left) input even for an empty right
+      // partition. Its local sort drains the reader before the join can stop early.
+      sortedInput(j.left)
+    case other => exchange(other)
   }
 
   // Walk from the final reader to the scan. One unsupported edge disqualifies the whole chain.
@@ -260,16 +324,41 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     case other => other
   }
 
-  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
-    PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
+  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan = {
+    val selected = PipelinedShuffleEligibility.markExchanges(plan)(
+      _.getTagValue(candidate).exists(ids.contains))
+    // Only the full-input plan needs the empty-build shortcut for a pipelined probe.
+    selected.foreach {
+      case j: BroadcastHashJoinExec if j.joinType == Inner =>
+        probe(j).filter(_.pipelined).foreach { s =>
+          j.setTagValue(pipelinedProbe, s.outputPartitioning.numPartitions)
+        }
+      case _ =>
+    }
+    selected
+  }
 
-  def cleanup(plan: SparkPlan): Unit = {
-    plan.session.sparkContext.cleaner.foreach { cleaner =>
-      plan.foreach {
-        case s: ShuffleExchangeExec =>
-          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
-        case _ =>
-      }
+  private[exchange] def regularize(plan: SparkPlan): SparkPlan = {
+    val converted = plan.transformUp {
+      case s: ShuffleExchangeExec if s.pipelined =>
+        val regular = s.copy(pipelined = false)
+        regular.copyTagsFrom(s)
+        regular
+    }
+    converted.foreach { p =>
+      p.unsetTagValue(candidate)
+      p.unsetTagValue(pipelinedProbe)
+    }
+    converted
+  }
+
+  def cleanup(plan: SparkPlan): Unit = cleanupAll(Seq(plan))
+
+  private[exchange] def cleanupAll(plans: Seq[SparkPlan]): Unit = {
+    plans.headOption.flatMap(_.session.sparkContext.cleaner).foreach { cleaner =>
+      plans.flatMap(_.collect {
+        case s: ShuffleExchangeExec => s.initializedShuffleId
+      }.flatten).distinct.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
     }
   }
 }
