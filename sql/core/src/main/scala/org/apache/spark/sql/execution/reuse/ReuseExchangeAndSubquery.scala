@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
-import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan, SubqueryAdaptiveBroadcastExec}
 import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeLike}
 
 /**
@@ -65,7 +65,11 @@ case object ReuseExchangeAndSubquery extends Rule[SparkPlan] {
             other.transformExpressionsUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
               case sub: ExecSubqueryExpression =>
                 val subquery = reuse(sub.plan).asInstanceOf[BaseSubqueryExec]
-                val newSubquery = if (conf.subqueryReuseEnabled) {
+                // SubqueryAdaptiveBroadcastExec is an un-executable placeholder that
+                // PlanAdaptiveDynamicPruningFilters rewrites per DPP site; wrapping it in
+                // ReusedSubqueryExec hides it from that rewrite and leaves doExecute() reachable.
+                val newSubquery = if (conf.subqueryReuseEnabled &&
+                    !subquery.isInstanceOf[SubqueryAdaptiveBroadcastExec]) {
                   val cachedSubquery = subqueries.getOrElseUpdate(subquery.canonicalized, subquery)
                   if (cachedSubquery.ne(subquery)) {
                     ReusedSubqueryExec(cachedSubquery)
