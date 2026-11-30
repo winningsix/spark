@@ -353,7 +353,17 @@ class StreamingShuffleWriter[K, V](
     conf.getBoolean("spark.shuffle.streaming.rawBufferPressureSpill.enabled", false)
   private val permitPool = Option(SparkEnv.get).flatMap(_.streamingTaskPermitPool)
   private val rawBufferReclaimer: () => Boolean = () => {
-    shards != null && shards.iterator.exists(_.spillOnePendingData())
+    val idle = bufferPool.pollFirst()
+    if (idle != null) {
+      recycleRawBuffer(idle)
+      true
+    } else if (shards != null && shards.iterator.exists(_.spillOnePendingData())) {
+      val spilled = bufferPool.pollFirst()
+      if (spilled != null) recycleRawBuffer(spilled)
+      true
+    } else {
+      false
+    }
   }
 
   private def withTransportWait[T](body: => T): T = permitPool match {
@@ -1949,7 +1959,13 @@ class StreamingShuffleWriter[K, V](
           releaseReplayEntryResources(replayEntry)
           true
         case None =>
-          false
+          replayHistory.find(e => e.buffer != null && e.activeUsers == 0) match {
+            case Some(replayEntry) =>
+              spillReplayEntry(replayEntry)
+              true
+            case None =>
+              false
+          }
       }
     }
 
