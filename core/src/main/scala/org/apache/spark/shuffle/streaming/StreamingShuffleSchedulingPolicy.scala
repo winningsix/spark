@@ -148,7 +148,7 @@ private[spark] class StreamingShuffleSchedulingPolicy(
         managersByStage.get((key.stageId, key.stageAttemptId)).foreach { manager =>
           val readyForLaunch =
             if (admission.exists(_.admitted(key.stageId))) {
-              if (admission.exists(_.waitsForData(key.stageId))) state.ready else state.prepared
+              if (admission.exists(_.waitsForData(key.stageId))) state.anyReady else state.prepared
             } else {
               state.ready
             }
