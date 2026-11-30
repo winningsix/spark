@@ -170,6 +170,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
 private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
 
+  val pipelinedProbe = TreeNodeTag[Unit]("pipelinedBroadcastProbe")
+
   val ownsShuffles = TreeNodeTag[Unit]("ownsDistributedPipelinedShuffles")
 
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -264,6 +266,12 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
   }
 
   private def probe(input: SparkPlan): Option[ShuffleExchangeExec] = boundary(input) match {
+    case j: BroadcastHashJoinExec if j.joinType == Inner ||
+        (j.joinType == LeftOuter && j.buildSide == BuildRight) ||
+        (j.joinType == RightOuter && j.buildSide == BuildLeft) =>
+      // The broadcast job materializes the build independently of the probe's full-group gate.
+      val (streamed, build) = if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+      if (boundary(build).isInstanceOf[BroadcastExchangeExec]) probe(streamed) else None
     case j: ShuffledHashJoinExec =>
       // An outer join drains the preserved probe even when the build partition is empty.
       // An inner hash join may skip the probe and leave its pipelined writer blocked.
@@ -304,8 +312,17 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     case other => other
   }
 
-  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
-    PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
+  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan = {
+    val selected = PipelinedShuffleEligibility.markExchanges(plan)(
+      _.getTagValue(candidate).exists(ids.contains))
+    // Only the full-input plan needs the empty-build shortcut for a pipelined probe.
+    selected.foreach {
+      case j: BroadcastHashJoinExec if j.joinType == Inner && probe(j).exists(_.pipelined) =>
+        j.setTagValue(pipelinedProbe, ())
+      case _ =>
+    }
+    selected
+  }
 
   def cleanup(plan: SparkPlan): Unit = {
     plan.session.sparkContext.cleaner.foreach { cleaner =>

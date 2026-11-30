@@ -901,6 +901,61 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite with Eventually {
     }
   }
 
+  test("broadcast hash joins read a pipelined probe with empty and nonempty builds") {
+    withCluster(2) { spark =>
+      @volatile var executed = Seq.empty[ShuffleExchangeExec]
+      spark.listenerManager.register(new QueryExecutionListener {
+        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit =
+          executed = qe.executedPlan.collect { case s: ShuffleExchangeExec => s }
+        override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      })
+      for {
+        codegen <- Seq(false, true)
+        predicate <- Seq("true", "spark_partition_id() < 0")
+        buildOnLeft <- Seq(false, true)
+        join <- Seq("INNER", if (buildOnLeft) "RIGHT OUTER" else "LEFT OUTER")
+      } {
+        spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, codegen)
+        val probe = "(SELECT id % 7 k, count(*) n FROM range(0, 2000, 1, 2) GROUP BY id % 7) a"
+        val build = s"(SELECT id FROM range(0, 3, 1, 2) WHERE $predicate) b"
+        val inputs = if (buildOnLeft) s"$build $join JOIN $probe" else s"$probe $join JOIN $build"
+        val sql = s"SELECT /*+ BROADCAST(b) */ a.k, a.n, b.id FROM $inputs ON a.k = b.id"
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, false)
+        val expected = spark.sql(sql).collect().map(_.toString).sorted.toSeq
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, true)
+        val df = spark.sql(sql)
+        val root = df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+        assert(root.exchangeIds.size == 1)
+        assert(df.collect().map(_.toString).sorted.toSeq == expected)
+        spark.sparkContext.listenerBus.waitUntilEmpty(30000)
+        assert(executed.size == 1 && executed.head.pipelined)
+        if (expected.nonEmpty) assert(executed.head.initializedShuffleId.isDefined)
+        assert(df.take(1).length == expected.take(1).length)
+      }
+    }
+  }
+
+  test("an empty interpreted broadcast hash join skips expressions on its pipelined probe") {
+    withCluster(2) { spark =>
+      spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, false)
+      val sql =
+        """SELECT /*+ BROADCAST(b) */ a.k, a.n FROM (
+          | SELECT id % 7 k, count(*) n FROM range(0, 2000, 1, 2) GROUP BY id % 7
+          | HAVING IF(spark_partition_id() >= 0, cast(raise_error('probe read') as boolean), true)
+          |) a JOIN (SELECT id FROM range(0, 3, 1, 2) WHERE spark_partition_id() < 0) b
+          | ON a.k = b.id""".stripMargin
+      for (enabled <- Seq(false, true)) {
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, enabled)
+        val df = spark.sql(sql)
+        if (enabled) {
+          assert(df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+            .exchangeIds.size == 1)
+        }
+        assert(df.collect().isEmpty)
+      }
+    }
+  }
+
   private def checkFullInput(
       sqlText: String,
       pipelinedExchanges: Int,
