@@ -150,8 +150,15 @@ private[adaptive] object SelfWitnessDomain extends Rule[LogicalPlan] with Predic
       case _ => None
     }
 
+  private def selfWitnessEnabled: Boolean =
+    conf.getConfString("spark.sql.optimizer.selfWitnessDomain.enabled", "false").toBoolean
+
   private def mergedMembers(inputs: Seq[InSubquery], scalar: ScalarSubquery): Option[InSubquery] = {
-    if (!conf.getConfString("spark.sql.optimizer.mergePositiveOrderDomains.enabled","false").toBoolean) return None
+    if (!conf.getConfString(
+        "spark.sql.optimizer.mergePositiveOrderDomains.enabled",
+        selfWitnessEnabled.toString).toBoolean) {
+      return None
+    }
     val classified = inputs.map(m => m -> witnessInput(m))
     for {
       (member,Some((child,key,v))) <- classified.find(_._2.isDefined)
@@ -198,8 +205,11 @@ private[adaptive] object SelfWitnessDomain extends Rule[LogicalPlan] with Predic
   // If K is already required by a separate IN conjunct on the same probe, the second
   // predicate only needs the other side of B INNER JOIN K. Keep all outer duplicates.
   private def simplifyPairMemberships(filter: Filter): Filter = {
-    if (!conf.getConfString("spark.sql.optimizer.mergePositiveOrderDomains.enabled", "false")
-        .toBoolean) return filter
+    if (!conf.getConfString(
+        "spark.sql.optimizer.mergePositiveOrderDomains.enabled",
+        selfWitnessEnabled.toString).toBoolean) {
+      return filter
+    }
     val terms = splitConjunctivePredicates(filter.condition)
     val members = terms.collect {
       case in @ InSubquery(Seq(_: Attribute), q) if q.outerAttrs.isEmpty &&
@@ -228,7 +238,12 @@ private[adaptive] object SelfWitnessDomain extends Rule[LogicalPlan] with Predic
   }
 
   def filterMembershipInputs(plan: LogicalPlan): LogicalPlan = {
-    if (plan.isStreaming || !conf.getConfString("spark.sql.optimizer.filterMembershipInputs.enabled","false").toBoolean) return plan
+    if (plan.isStreaming || !selfWitnessEnabled ||
+        !conf.getConfString(
+          "spark.sql.optimizer.filterMembershipInputs.enabled",
+          selfWitnessEnabled.toString).toBoolean) {
+      return plan
+    }
     plan.transformUp { case f: Filter =>
       val terms = splitConjunctivePredicates(f.condition)
       val members = terms.collect {
