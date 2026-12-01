@@ -240,11 +240,16 @@ case class AdaptiveSparkPlanExec(
   )
 
   private def optimizeQueryStage(plan: SparkPlan, isFinalStage: Boolean): SparkPlan = {
-    val rules = if (isFinalStage &&
+    val baseRules = if (isFinalStage &&
         !conf.getConf(SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS)) {
       queryStageOptimizerRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
     } else {
       queryStageOptimizerRules
+    }
+    val rules = if (isFinalStage) {
+      AQEPropagateBroadcastFilter +: baseRules
+    } else {
+      baseRules
     }
     val optimized = rules.foldLeft(plan) { case (latestPlan, rule) =>
       val applied = rule.apply(latestPlan)

@@ -20,10 +20,11 @@ package org.apache.spark.sql.execution.adaptive
 import org.apache.spark.SparkEnv
 import org.apache.spark.internal.config
 import org.apache.spark.sql.QueryTest
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BloomFilterMightContain, EqualTo, GreaterThan, In, Literal, Not}
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, InjectRuntimeFilter, JoinSelectionHelper}
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, JoinHint, LeafNode, Project, Statistics}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, BloomFilterMightContain, EqualTo, GreaterThan, In, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, InjectRuntimeFilter, JoinSelectionHelper}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LeafNode, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SparkPlan, SubqueryAdaptiveBroadcastExec, TakeOrderedAndProjectExec, UnionExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec,
@@ -328,6 +329,92 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       val parentJoin = Join(wr, wsWh, Inner, Some(EqualTo(kr, k1)), JoinHint.NONE)
 
       assert(Helper.getShuffleHashJoinBuildSide(parentJoin, hintOnly = false, SQLConf.get).isEmpty)
+    }
+  }
+
+  test("pipelined hash join policy recognizes post-aggregation HAVING selectivity") {
+    object Helper extends JoinSelectionHelper
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "240",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10m") {
+      val k1 = AttributeReference("k1", LongType)()
+      val q1 = AttributeReference("q1", LongType)()
+      val k2 = AttributeReference("k2", LongType)()
+      val q2 = AttributeReference("q2", LongType)()
+      val sumAttr = Alias(Sum(q2).toAggregateExpression(), "s")()
+
+      val factProbe = SizedLeaf(Seq(k1, q1), BigInt(22L * 1024 * 1024 * 1024))
+      val rawAggStage = SizedLeaf(Seq(k2, q2), BigInt(67L * 1024 * 1024 * 1024))
+      val agg = Aggregate(Seq(k2), Seq(k2, sumAttr), rawAggStage)
+      val having = Project(
+        Seq(k2),
+        Filter(GreaterThan(sumAttr.toAttribute, Literal(300L)), agg))
+      val semiJoin = Join(factProbe, having, LeftSemi, Some(EqualTo(k1, k2)), JoinHint.NONE)
+
+      assert(
+        Helper.getShuffleHashJoinBuildSide(semiJoin, hintOnly = false, SQLConf.get)
+          .contains(BuildRight))
+    }
+  }
+
+  test("AQEPropagateBroadcastFilter pushes bloom filter across LeftSemi and HashAggregate") {
+    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+      val dimDf = spark.range(10, 30, 10).selectExpr("id as dk")
+      val dimPlan = dimDf.queryExecution.sparkPlan
+      val bcEx = BroadcastExchangeExec(
+        HashedRelationBroadcastMode(
+          org.apache.spark.sql.catalyst.expressions.BindReferences
+            .bindReferences(Seq(dimPlan.output.head), dimPlan.output)),
+        dimPlan)
+      val bqs = BroadcastQueryStageExec(0, bcEx, bcEx.canonicalized)
+      val bcVal = org.apache.spark.util.ThreadUtils.awaitResult(
+        bcEx.submitBroadcastJob(), scala.concurrent.duration.Duration(10, "seconds"))
+      bqs.resultOption.set(Some(bcVal))
+
+      val lk = AttributeReference("lk", LongType)()
+      val bigStats = Statistics(sizeInBytes = BigInt(128L * 1024 * 1024))
+      val mockLogical = SizedLeaf(Seq(lk), bigStats.sizeInBytes)
+
+      val rkDf = spark.range(10, 40, 10).selectExpr("id as rk")
+      val rkPlan = rkDf.queryExecution.sparkPlan
+      val rk = rkPlan.output.head
+      val sqsEx = ShuffleExchangeExec(HashPartitioning(Seq(rk), 2), rkPlan)
+      val sqs = new ShuffleQueryStageExec(1, sqsEx, sqsEx.canonicalized) {
+        override def getRuntimeStatistics: Statistics = bigStats
+      }
+      sqs.resultOption.set(Some(new Object()))
+      val finalAgg = org.apache.spark.sql.execution.aggregate.HashAggregateExec(
+        requiredChildDistributionExpressions = Some(Seq(rk)),
+        isStreaming = false,
+        numShufflePartitions = None,
+        groupingExpressions = Seq(rk),
+        aggregateExpressions = Nil,
+        aggregateAttributes = Nil,
+        initialInputBufferOffset = 0,
+        resultExpressions = Seq(rk),
+        child = sqs)
+
+      val probeLeaf = ProjectExec(
+        Seq(Alias(dimPlan.output.head, "lk")(exprId = lk.exprId)), dimPlan)
+      probeLeaf.setLogicalLink(mockLogical)
+      val semi = ShuffledHashJoinExec(
+        Seq(lk), Seq(rk), LeftSemi, BuildRight, None, probeLeaf, finalAgg)
+      val bhj = org.apache.spark.sql.execution.joins.BroadcastHashJoinExec(
+        Seq(dimPlan.output.head), Seq(lk), Inner, BuildLeft, None, bqs, semi)
+
+      val rewritten = AQEPropagateBroadcastFilter.apply(bhj)
+      val blooms = rewritten.collect {
+        case FilterExec(bf: BloomFilterMightContain, _) => bf
+      }
+      assert(blooms.size === 1)
+      val bound = org.apache.spark.sql.catalyst.expressions.BindReferences
+        .bindReference(blooms.head, Seq(rk))
+      assert(bound.eval(org.apache.spark.sql.catalyst.InternalRow(10L)) === true)
+      assert(bound.eval(org.apache.spark.sql.catalyst.InternalRow(20L)) === true)
+      assert(bound.eval(org.apache.spark.sql.catalyst.InternalRow(999999L)) === false)
     }
   }
 }

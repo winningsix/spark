@@ -814,6 +814,19 @@ trait JoinSelectionHelper extends Logging {
     def scale(n: BigInt, f: Double): BigInt = (BigDecimal(n) * BigDecimal(f)).toBigInt.max(1)
     // Fraction of the underlying base rows that survive filters (and filtered dimension joins).
     // A foreign-key join keeps the larger side's rows scaled by the smaller side's fraction.
+    def extractGroupedAgg(p: LogicalPlan): Option[Aggregate] = p match {
+      case a: Aggregate if a.groupingExpressions.nonEmpty => Some(a)
+      case s: LogicalQueryStage => extractGroupedAgg(s.logicalPlan)
+      case _ => None
+    }
+    def isPostAggHavingFilter(condition: Expression, child: LogicalPlan): Boolean = {
+      extractGroupedAgg(child).exists { agg =>
+        val groupAttrs = AttributeSet(agg.groupingExpressions.collect {
+          case ne: NamedExpression => ne.toAttribute
+        })
+        condition.references.intersect(agg.outputSet -- groupAttrs).nonEmpty
+      }
+    }
     def fraction(p: LogicalPlan): Double = p match {
       case Filter(condition, child) => fraction(child) * filterSelectivity(condition)
       case Project(_, child) => fraction(child)
@@ -838,7 +851,18 @@ trait JoinSelectionHelper extends Logging {
           case _ => p.stats.sizeInBytes
         }
         case Project(_, child) => rows(child) * width(p)
+        case Filter(condition, child) if isPostAggHavingFilter(condition, child) =>
+          scale(rows(child), math.min(0.02, filterSelectivity(condition))) * width(p)
         case Filter(condition, child) => scale(rows(child), filterSelectivity(condition)) * width(p)
+        case a: Aggregate
+            if a.groupingExpressions.length >= 3 &&
+              !a.groupingExpressions.exists(_.dataType == StringType) =>
+          scale(rows(a.child), 0.5) * width(p)
+        case s: LogicalQueryStage
+            if extractGroupedAgg(s).exists(a =>
+              a.groupingExpressions.length >= 3 &&
+                !a.groupingExpressions.exists(_.dataType == StringType)) =>
+          scale((p.stats.sizeInBytes / width(p).max(1)).max(1), 0.5) * width(p)
         case _ => p.stats.sizeInBytes
       }
       estimated.min(p.stats.sizeInBytes)

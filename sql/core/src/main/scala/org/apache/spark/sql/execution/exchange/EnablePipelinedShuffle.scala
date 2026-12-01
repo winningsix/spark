@@ -37,8 +37,8 @@ import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
 import org.apache.spark.sql.execution.datasources.WriteFilesExec
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
-import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
-import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -55,6 +55,10 @@ import org.apache.spark.sql.internal.SQLConf
 object EnablePipelinedShuffle extends Rule[SparkPlan] {
 
   private[sql] val MATERIALIZE_FOR_REUSE = TreeNodeTag[Boolean]("materialize_for_shuffle_reuse")
+
+  private case class PlacementDecision(
+      shouldPipeline: ShuffleExchangeExec => Boolean,
+      elasticWidths: Map[Int, Int] = Map.empty)
 
 
   override def apply(plan: SparkPlan): SparkPlan = {
@@ -107,19 +111,32 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val supportsSequentialReplay =
       SparkEnv.get.pipelinedShuffleManager.supportsSequentialReplay
 
-    def rewriteExchanges(shouldPipeline: ShuffleExchangeExec => Boolean): SparkPlan = {
+    def rewriteExchanges(decision: PlacementDecision): SparkPlan = {
       val rewrittenByExchangeKey = mutable.HashMap.empty[Int, ShuffleExchangeExec]
       def rewritten(exchange: ShuffleExchangeExec): ShuffleExchangeExec = {
         rewrittenByExchangeKey.getOrElseUpdate(exchange.pipelinedReuseKey, {
-          val asPipelined = shouldPipeline(exchange)
-          val copied = if (exchange.pipelined == asPipelined) {
-            exchange
-          } else if (asPipelined) {
-            exchange.withPipelinedShuffle
+          val asPipelined = decision.shouldPipeline(exchange)
+          val resized = if (asPipelined) {
+            val newWidthOpt = decision.elasticWidths.get(exchange.pipelinedReuseKey)
+            (newWidthOpt, exchange.outputPartitioning) match {
+              case (Some(newW), hp: HashPartitioning) if hp.numPartitions != newW =>
+                val upd = exchange.copy(outputPartitioning = hp.copy(numPartitions = newW))
+                upd.copyTagsFrom(exchange)
+                upd.copyPipelinedTransportStateFrom(exchange)
+                upd
+              case _ => exchange
+            }
           } else {
-            val result = exchange.copy(pipelined = false)
-            result.copyTagsFrom(exchange)
-            result.copyPipelinedTransportStateFrom(exchange)
+            exchange
+          }
+          val copied = if (resized.pipelined == asPipelined) {
+            resized
+          } else if (asPipelined) {
+            resized.withPipelinedShuffle
+          } else {
+            val result = resized.copy(pipelined = false)
+            result.copyTagsFrom(resized)
+            result.copyPipelinedTransportStateFrom(resized)
             result
           }
           if (asPipelined) {
@@ -152,7 +169,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       // rather than WARN, which would fire on every reuse-bearing query and read as a fault.
       logDebug("EnablePipelinedShuffle: plan has a reused shuffle exchange but the configured " +
         "manager lacks fan-out or sequential replay; leaving it regular.")
-      return rewriteExchanges(_ => false)
+      return rewriteExchanges(PlacementDecision(_ => false))
     }
 
     // An operator that would read a shuffle in a way the configured transport cannot serve, or that
@@ -164,12 +181,12 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       logDebug("EnablePipelinedShuffle: a shuffle is read through an operator the configured " +
         "transport cannot serve (coalesce / cartesian product / a limit operator that builds a " +
         "hidden shuffle); leaving the plan regular.")
-      return rewriteExchanges(_ => false)
+      return rewriteExchanges(PlacementDecision(_ => false))
     }
 
     if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
         !PipelinedShuffleEligibility.fitsLocalCapacity(plan, shuffles.map(_.id).toSet)) {
-      return rewriteExchanges(_ => false)
+      return rewriteExchanges(PlacementDecision(_ => false))
     }
 
     // A regular range-partitioned exchange samples its child in a separate job (RangePartitioner
@@ -208,15 +225,22 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
     val smjRegularSmallKeys: Set[Int] =
       if (clusterAqeMode) {
+        def smjDirectFrontier(node: SparkPlan): Seq[Int] = node match {
+          case e: ShuffleExchangeExec => Seq(e.pipelinedReuseKey)
+          case ReusedExchangeExec(_, e: ShuffleExchangeExec) => Seq(e.pipelinedReuseKey)
+          case _: ShuffledHashJoinExec => Nil
+          case other => other.children.flatMap(smjDirectFrontier)
+        }
         plan.collectWithSubqueries {
           case j: SortMergeJoinExec => j
         }.iterator.flatMap { j =>
-          val leftKeys = exchangeFrontier(j.left)
-          val rightKeys = exchangeFrontier(j.right)
-          // A self-join over the same ReusedExchange has one shared producer (leftKeys == rightKeys)
-          // and streams both readers together. Distinct inputs into SortMergeJoin both block inside
-          // SortExec until EOF, so keeping both frontiers regular lets AQE execute both branches
-          // (and their subqueries) in parallel and convert small sides to Broadcast/ShuffledHash.
+          val leftKeys = smjDirectFrontier(j.left)
+          val rightKeys = smjDirectFrontier(j.right)
+          // A self-join over the same ReusedExchange has one shared producer
+          // (leftKeys == rightKeys) and streams both readers together. Distinct inputs into
+          // SortMergeJoin both block inside SortExec until EOF, so keeping both frontiers regular
+          // lets AQE execute both branches (and their subqueries) in parallel and convert small
+          // sides to Broadcast/ShuffledHash.
           if (leftKeys.nonEmpty && leftKeys.toSet == rightKeys.toSet) {
             Nil
           } else {
@@ -226,8 +250,17 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       } else {
         Set.empty
       }
+    val unionReaderKeys: Set[Int] =
+      if (clusterAqeMode) {
+        plan.collectWithSubqueries {
+          case u: UnionExec => u
+        }.iterator.flatMap(_.children.flatMap(exchangeFrontier)).toSet
+      } else {
+        Set.empty
+      }
     def canPipeline(exchange: ShuffleExchangeExec): Boolean =
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
+        !unionReaderKeys.contains(exchange.pipelinedReuseKey) &&
         !smjRegularSmallKeys.contains(exchange.pipelinedReuseKey) &&
         !(exchange.outputPartitioning.numPartitions > 1 &&
           clusterReusedKeys.contains(exchange.pipelinedReuseKey)) &&
@@ -298,7 +331,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
    */
   private def capacityLimited(
       plan: SparkPlan,
-      base: ShuffleExchangeExec => Boolean): ShuffleExchangeExec => Boolean = {
+      base: ShuffleExchangeExec => Boolean): PlacementDecision = {
     val fraction = conf.getConf(SQLConf.PIPELINED_SHUFFLE_GROUP_SLOT_FRACTION)
     val clusterSlots = SparkContext.getActive.map { sc =>
       sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
@@ -310,7 +343,17 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     } else {
       math.floor(clusterSlots * fraction).toInt
     }
-    if (rawBudget <= 0) return base
+    if (rawBudget <= 0) return PlacementDecision(base)
+
+    val fixedWidthKeys: Set[Int] = (
+      plan.collectWithSubqueries { case j: ShuffledJoin => j }
+        .iterator.flatMap(j => exchangeFrontier(j.left) ++ exchangeFrontier(j.right)) ++
+      plan.collectWithSubqueries { case u: UnionExec => u }
+        .iterator.flatMap(_.children.flatMap(exchangeFrontier))
+    ).toSet
+    val expandStages = mutable.HashSet.empty[Int]
+    val smallWindowStages = mutable.HashSet.empty[Int]
+    val finalAggStages = mutable.HashSet.empty[Int]
 
     // Assign stage ids by walking exchange boundaries. A stage is the plan root, a subquery
     // root, a broadcast build or an exchange's child; an exchange edge connects its producer
@@ -383,6 +426,14 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         }
         u.children.foreach(visit(_, stage, depth, inSubquery))
       case other =>
+        other match {
+          case e: ExpandExec if e.projections.size >= 6 => expandStages += stage
+          case w: WindowExec if w.partitionSpec.nonEmpty && w.partitionSpec.size <= 2 =>
+            smallWindowStages += stage
+          case a: HashAggregateExec if a.requiredChildDistributionExpressions.isDefined =>
+            finalAggStages += stage
+          case _ =>
+        }
         other.children.foreach(visit(_, stage, depth, inSubquery))
         other.subqueries.foreach { sub =>
           val subStage = newStage()
@@ -406,6 +457,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val crowdedPartialAggKeys = mutable.HashSet.empty[Int]
     val capacitySharing = SparkEnv.get.conf.getBoolean(
       "spark.shuffle.streaming.groupAdmission.capacitySharing.enabled", false)
+    var singleMainComponent = false
     val budget = if (capacitySharing && clusterSlots >= 4) {
       val comp = mutable.HashMap.empty[Int, Int]
       def cfind(x: Int): Int = {
@@ -431,9 +483,13 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           }
         }
       }
+      val halfSlots = clusterSlots / 2
+      def canFitSingleHopInHalf(c: Int): Boolean = {
+        multiEdges.exists(e => cfind(e.consumer) == c && e.consumerTasks + 1 <= halfSlots)
+      }
       val shouldCapHalf = if (comps.size >= 3) {
-        true
-      } else if (comps.size == 2) {
+        comps.count(canFitSingleHopInHalf) >= 2
+      } else if (comps.size == 2 && comps.forall(canFitSingleHopInHalf)) {
         val stagesByComp = comps.map { c =>
           val es = multiEdges.filter(e => cfind(e.consumer) == c)
           c -> es.flatMap(e => Seq(producerOf(e.key), e.consumer)).toSet
@@ -476,10 +532,20 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       } else {
         false
       }
+      singleMainComponent = comps.size == 1 && !shouldCapHalf
       if (shouldCapHalf) math.min(rawBudget, clusterSlots / 2) else rawBudget
     } else {
       rawBudget
     }
+    val supportsElasticCap =
+      budget == rawBudget && clusterSlots >= 64 &&
+        SparkEnv.get.pipelinedShuffleManager.supportsUnmaterializedRegularBoundary
+    val elasticCap = if (supportsElasticCap) {
+      math.max(budget, math.floor(clusterSlots * 0.90).toInt)
+    } else {
+      budget
+    }
+    val elasticWidths = mutable.HashMap.empty[Int, Int]
 
     val parent = mutable.HashMap.empty[Int, Int]
     def find(x: Int): Int = {
@@ -502,25 +568,77 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           val roots = stages.map(find).distinct
           // Tentatively merge: demand over the union of the affected groups.
           val merged = roots.flatMap(r => (1 to nextStage).filter(find(_) == r)).distinct
+          val ex = exchangeOf(key)
+          val canResize = es.size == 1 &&
+            !es.head.inSubquery &&
+            !fixedWidthKeys.contains(key) &&
+            edges.count(_.consumer == es.head.consumer) == 1 &&
+            ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
+            ex.outputPartitioning.isInstanceOf[HashPartitioning] &&
+            es.head.consumerTasks > 1
+          val hasProducerGroupLimit = ex.child match {
+            case _: WindowGroupLimitExec => true
+            case WholeStageCodegenExec(c) => c.isInstanceOf[WindowGroupLimitExec]
+            case ProjectExec(_, c) => c.isInstanceOf[WindowGroupLimitExec]
+            case _ => false
+          }
+          val prefTasks = if (!canResize) {
+            es.head.consumerTasks
+          } else if (smallWindowStages.contains(es.head.consumer) && hasProducerGroupLimit) {
+            math.min(es.head.consumerTasks, 24)
+          } else if (singleMainComponent && clusterSlots >= 192 &&
+              expandStages.contains(producer) && finalAggStages.contains(es.head.consumer)) {
+            val target = ((math.floor(clusterSlots * 0.75).toInt - 25) / 8) * 8
+            math.max(es.head.consumerTasks, math.min(192, target))
+          } else {
+            es.head.consumerTasks
+          }
           val widths = mutable.HashMap.empty[Int, Int] ++=
             merged.flatMap(s => readerTasks.get(s).map(s -> _))
           es.foreach { e =>
+            val effTasks = if (canResize) prefTasks else e.consumerTasks
             val stageMin = unionBranchSums.getOrElse(e.consumer, 0L)
             val w = math.max(widths.getOrElse(e.consumer, 0).toLong,
-              math.max(e.consumerTasks.toLong, stageMin))
+              math.max(effTasks.toLong, stageMin))
             widths(e.consumer) = math.min(Int.MaxValue.toLong, w).toInt
           }
-          val total = (merged ++ es.map(_.consumer)).distinct.iterator
+          val allStages = (merged ++ es.map(_.consumer)).distinct
+          val total = allStages.iterator
             .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum
-          if (total <= budget) {
+          val capForPref = if (canResize && prefTasks != es.head.consumerTasks) {
+            elasticCap
+          } else {
+            budget
+          }
+          if (total <= capForPref) {
             kept += key
+            if (canResize && prefTasks != es.head.consumerTasks) {
+              elasticWidths(key) = prefTasks
+            }
             es.foreach { e =>
+              val effTasks = if (canResize) prefTasks else e.consumerTasks
               val stageMin = unionBranchSums.getOrElse(e.consumer, 0L)
               val w = math.max(readerTasks.getOrElse(e.consumer, 0).toLong,
-                math.max(e.consumerTasks.toLong, stageMin))
+                math.max(effTasks.toLong, stageMin))
               readerTasks(e.consumer) = math.min(Int.MaxValue.toLong, w).toInt
             }
             stages.tail.foreach(s => parent(find(s)) = find(stages.head))
+          } else if (canResize && supportsElasticCap) {
+            val consumerStage = es.head.consumer
+            val otherTotal = allStages.iterator.filter(_ != consumerStage)
+              .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum
+            val avail = elasticCap - otherTotal
+            if (avail >= 24L) {
+              val compressed = math.min(es.head.consumerTasks, (avail.toInt / 8) * 8)
+              kept += key
+              if (compressed != es.head.consumerTasks) {
+                elasticWidths(key) = compressed
+              }
+              readerTasks(consumerStage) = compressed
+              stages.tail.foreach(s => parent(find(s)) = find(stages.head))
+            } else {
+              rejected += key
+            }
           } else {
             rejected += key
           }
@@ -553,7 +671,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         def walk(s: Int, crossed: Boolean): Boolean = {
           if (!seen.add((s, crossed))) return false
           (crossed && members(s) && root(s) == root(stage)) ||
-            inputs.getOrElse(s, Nil).exists { case (p, pipelined) => walk(p, crossed || !pipelined) }
+            inputs.getOrElse(s, Nil).exists {
+              case (p, pipelined) => walk(p, crossed || !pipelined)
+            }
         }
         inputs.getOrElse(stage, Nil).exists { case (p, pipelined) => walk(p, !pipelined) }
       }
@@ -565,6 +685,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           edges.filter(e => kept(e.key) && producerOf.get(e.key).contains(stage)).map(_.key)
         }
         kept --= detach
+        detach.foreach(elasticWidths.remove)
         rejected ++= detach
       }
     }
@@ -572,7 +693,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       logDebug(s"EnablePipelinedShuffle: ${rejected.size} exchange(s) kept regular so every " +
         s"pipelined group fits $budget concurrent slots.")
     }
-    exchange => base(exchange) && kept.contains(exchange.pipelinedReuseKey)
+    PlacementDecision(
+      exchange => base(exchange) && kept.contains(exchange.pipelinedReuseKey),
+      elasticWidths.toMap)
   }
 
   /** Check all child branches for a shuffle read through an unsupported consumer. */
