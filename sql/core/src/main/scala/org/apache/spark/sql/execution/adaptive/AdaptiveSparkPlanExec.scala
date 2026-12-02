@@ -202,6 +202,7 @@ case class AdaptiveSparkPlanExec(
       // Flips the final unmaterialized tail's exchanges to pipelined (SPARK-57399 pipelined
       // channel, opt-in). Runs after all prep rules (including injected extensions) so skew
       // handling, sort cleanup, and custom rewrites have settled before placement is decided.
+      AQEEliminateSmallRangeSort,
       AQEEnablePipelinedShuffle,
       // A barrier for a `UnionExec` an injected prep rule just created. Decisions already stamped
       // above are kept.

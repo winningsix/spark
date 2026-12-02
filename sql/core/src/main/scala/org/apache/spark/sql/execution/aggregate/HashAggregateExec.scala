@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, UnsafeRowUtils}
@@ -208,6 +209,19 @@ case class HashAggregateExec(
       requiredChildDistributionExpressions.isEmpty
   }
 
+  private lazy val pipelinedEpochFlushEnabled: Boolean = {
+    !adaptivePartialAggEnabled &&
+      testFallbackStartsAt.isEmpty &&
+      getTagValue(HashAggregateExec.PIPELINED_EPOCH_FLUSH).contains(true) &&
+      groupingExpressions.nonEmpty &&
+      !isStreaming &&
+      !groupingExpressions.exists(_.metadata.contains(SessionWindow.marker)) &&
+      aggregateExpressions.forall(a => a.mode == Partial || a.mode == PartialMerge) &&
+      (aggregateExpressions.exists(_.mode == Partial) || aggregateExpressions.isEmpty) &&
+      requiredChildDistributionExpressions.isEmpty &&
+      !conf.enableVectorizedHashMap
+  }
+
   // The number of rows between two compaction-ratio evaluations, and the ratios below which the
   // partial aggregation is considered ineffective: at the periodic check, and when the map is
   // about to spill. Keeping the aggregation past that point means aggregating the rest of the
@@ -278,6 +292,15 @@ case class HashAggregateExec(
   // passed-through rows a child emits before it honours `shouldStop()` (see
   // `handlePassThroughRow`).
   private var adaptivePendingRowsTerm: String = _
+  private var epochFlushPendingTerm: String = _
+  private var epochChildrenConsumedTerm: String = _
+  private var epochFinalSetupDoneTerm: String = _
+  private var epochRowsTerm: String = _
+  private var epochFlushesTerm: String = _
+  private var flushingMapTerm: String = _
+  private var flushingIterTerm: String = _
+  private var drainFlushingEpochFuncName: String = _
+  private var aggHelperTerm: String = _
   // The initial aggregation buffer, and the reusable buffer each passed-through row starts from.
   // The reusable buffer is reset with `copyFrom`, as on the interpreted path, so the per-row reset
   // is a single call however many buffer slots there are. Both are created once per task and
@@ -481,6 +504,20 @@ case class HashAggregateExec(
         "java.util.LinkedList<UnsafeRow[]>", "adaptivePendingRows",
         v => s"$v = new java.util.LinkedList<UnsafeRow[]>();", forceInline = true)
     }
+    if (pipelinedEpochFlushEnabled) {
+      epochFlushPendingTerm =
+        ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "epochFlushPending")
+      epochChildrenConsumedTerm =
+        ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "epochChildrenConsumed")
+      epochFinalSetupDoneTerm =
+        ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "epochFinalSetupDone")
+      epochRowsTerm = ctx.addMutableState(CodeGenerator.JAVA_LONG, "epochRows")
+      epochFlushesTerm = ctx.addMutableState(CodeGenerator.JAVA_INT, "epochFlushes")
+      flushingMapTerm = ctx.addMutableState(
+        classOf[UnsafeFixedWidthAggregationMap].getName, "flushingMap", forceInline = true)
+      flushingIterTerm = ctx.addMutableState(
+        classOf[KVIterator[UnsafeRow, UnsafeRow]].getName, "flushingIter", forceInline = true)
+    }
     if (conf.enableTwoLevelAggMap) {
       enableTwoLevelHashMap()
     } else if (conf.enableVectorizedHashMap) {
@@ -503,6 +540,7 @@ case class HashAggregateExec(
     // node would serialize its whole child subtree into every task binary (see
     // `HashAggregateCodegenHelper`).
     val aggHelper = ctx.addReferenceObj("aggHelper", createCodegenHelper())
+    aggHelperTerm = aggHelper
 
     if (adaptivePartialAggEnabled) {
       adaptiveEmptyBufferTerm = ctx.addMutableState("UnsafeRow", "adaptiveEmptyBuffer",
@@ -599,20 +637,14 @@ case class HashAggregateExec(
     // change the codegen layout for plans the feature never touches.
     val keyTerm = ctx.freshName("aggKey")
     val bufferTerm = ctx.freshName("aggBuffer")
-    if (adaptivePartialAggEnabled) {
+    if (adaptivePartialAggEnabled || pipelinedEpochFlushEnabled) {
       outputFunc = generateResultFunction(ctx)
     }
 
-    // After the child input is consumed, finish the build: with adaptive partial aggregation mark
-    // that the child is fully consumed (to support re-entry; the map iterators are set up inside
-    // the map-output function), otherwise set up the map iterators for the output below.
-    // A child may leave its produce loop early rather than exhausting its input: `UnionExec` runs
-    // each child inside its own helper, so a streamed row that fills the output buffer returns
-    // only as far as here. Reaching the end of `produce` therefore does not by itself mean the
-    // input is consumed -- pending output says the child parked instead, and the build resumes on
-    // re-entry. Without this the rest of that partition is silently dropped.
     val postChildProduce = if (adaptivePartialAggEnabled) {
       s"if (!shouldStop()) { $adaptiveChildrenConsumedTerm = true; }"
+    } else if (pipelinedEpochFlushEnabled) {
+      s"if (!shouldStop()) { $epochChildrenConsumedTerm = true; }"
     } else {
       finishHashMap
     }
@@ -735,6 +767,33 @@ case class HashAggregateExec(
       ""
     }
 
+    drainFlushingEpochFuncName = if (pipelinedEpochFlushEnabled) {
+      val name = ctx.freshName("drainFlushingEpoch")
+      val eKey = ctx.freshName("epochKey")
+      val eBuf = ctx.freshName("epochBuf")
+      ctx.addNewFunction(name,
+        s"""
+           |private void $name() throws java.io.IOException {
+           |  if ($flushingIterTerm != null) {
+           |    while ($limitNotReachedCondition $flushingIterTerm.next()) {
+           |      UnsafeRow $eKey = (UnsafeRow) $flushingIterTerm.getKey();
+           |      UnsafeRow $eBuf = (UnsafeRow) $flushingIterTerm.getValue();
+           |      $outputFunc($eKey, $eBuf);
+           |      if (shouldStop()) return;
+           |    }
+           |    $flushingIterTerm.close();
+           |    $flushingIterTerm = null;
+           |    $peakMemory.add($flushingMapTerm.getPeakMemoryUsedBytes());
+           |    $flushingMapTerm.free();
+           |    $flushingMapTerm = null;
+           |  }
+           |  $epochFlushPendingTerm = false;
+           |}
+         """.stripMargin)
+    } else {
+      ""
+    }
+
     val doAggFuncName = ctx.addNewFunction(doAgg,
       s"""
          |private void $doAgg(int partitionIndex) throws java.io.IOException {
@@ -745,7 +804,7 @@ case class HashAggregateExec(
     // For a non-adaptive plan, generate the output function only after `doAgg` so its
     // `consume(...)` cannot reorder the codegen layout (see above). It must still land before
     // `adaptiveFinalOutput` reads it below.
-    if (!adaptivePartialAggEnabled) {
+    if (!adaptivePartialAggEnabled && !pipelinedEpochFlushEnabled) {
       outputFunc = generateResultFunction(ctx)
     }
 
@@ -811,47 +870,58 @@ case class HashAggregateExec(
          |$outputFromRegularHashMap
        """.stripMargin
     }
-    s"""
-       |if (!$initAgg) {
-       |  $initAgg = true;
-       |  $createFastHashMap
-       |  $addHookToCloseFastHashMap
-       |  $hashMapTerm = $aggHelper.createHashMap();
-       |  $startBuildTimer
-       |  $doAggFuncName(partitionIndex);
-       |  $stopBuildTimer
-       |  $adaptiveStopCheck
-       |}
-       |$adaptiveResumeBuild
-       |$adaptiveFinalOutput
-     """.stripMargin
+    if (pipelinedEpochFlushEnabled) {
+      s"""
+         |if (!$initAgg) {
+         |  $initAgg = true;
+         |  $createFastHashMap
+         |  $addHookToCloseFastHashMap
+         |  $hashMapTerm = $aggHelper.createHashMap();
+         |  $doAggFuncName(partitionIndex);
+         |  if (shouldStop()) return;
+         |}
+         |while (!$epochChildrenConsumedTerm) {
+         |  if ($epochFlushPendingTerm) {
+         |    $drainFlushingEpochFuncName();
+         |    if (shouldStop()) return;
+         |  }
+         |  $doAggFuncName(partitionIndex);
+         |  if (shouldStop()) return;
+         |}
+         |if ($epochFlushPendingTerm) {
+         |  $drainFlushingEpochFuncName();
+         |  if (shouldStop()) return;
+         |}
+         |if (!$epochFinalSetupDoneTerm) {
+         |  $finishHashMap
+         |  $epochFinalSetupDoneTerm = true;
+         |}
+         |$outputFromFastHashMap
+         |$outputFromRegularHashMap
+       """.stripMargin
+    } else {
+      s"""
+         |if (!$initAgg) {
+         |  $initAgg = true;
+         |  $createFastHashMap
+         |  $addHookToCloseFastHashMap
+         |  $hashMapTerm = $aggHelper.createHashMap();
+         |  $startBuildTimer
+         |  $doAggFuncName(partitionIndex);
+         |  $stopBuildTimer
+         |  $adaptiveStopCheck
+         |}
+         |$adaptiveResumeBuild
+         |$adaptiveFinalOutput
+       """.stripMargin
+    }
   }
 
-  // Blocking operators normally suppress the child's `shouldStop()` check because they buffer all
-  // output. With adaptive partial aggregation, pass-through rows are appended to the output buffer
-  // while consuming child input, so the stop check is re-enabled to let the child yield between
-  // rows.
-  //
-  // This bounds the buffer only as far as the child honours it. Each passed-through row queues a
-  // copy and advances the frozen-map output by one row, and that one appended map row makes
-  // `shouldStop()` true, so a child that checks between rows never queues more than one row. A
-  // one-to-many child that does not check `shouldStop()` inside its fan-out (`GenerateExec` emits
-  // `for (index ...) { consume }` and `while (iterator.hasNext()) { consume }` with no check)
-  // appends every row produced from one input row before it can yield: the fan-out batch lands in
-  // `BufferedRowIterator.currentRows` (which is not spillable), and the map advances one row per
-  // queued row, so the buffer grows to roughly the batch width rather than `minRows`.
-  override def needStopCheck: Boolean = adaptivePartialAggEnabled
+  override def needStopCheck: Boolean = adaptivePartialAggEnabled || pipelinedEpochFlushEnabled
 
-  // Blocking operators normally do not copy their result because every output row is drained (via
-  // `shouldStop()`) before the next one is produced. Adaptive pass-through breaks that assumption:
-  // `outputFunc` writes every output row into the same reusable result `UnsafeRow`, and under a
-  // fan-out child several such rows are appended without an intervening drain - the frozen-map
-  // rows, emitted one per queued row inside the child's fan-out loop, and the held pass-through
-  // batch, flushed from `outputMapAndFlush` after the maps drain. Without a copy they would all
-  // alias the single result row. Such children report `needCopyResult` themselves, so propagate
-  // their requirement rather than copying for every adaptive aggregate.
-  override def needCopyResult: Boolean = adaptivePartialAggEnabled &&
-    child.asInstanceOf[CodegenSupport].needCopyResult
+  override def needCopyResult: Boolean =
+    (adaptivePartialAggEnabled || pipelinedEpochFlushEnabled) &&
+      child.asInstanceOf[CodegenSupport].needCopyResult
 
   protected override def doConsumeWithKeys(ctx: CodegenContext, input: Seq[ExprCode]): String = {
     // create grouping key
@@ -987,6 +1057,28 @@ case class HashAggregateExec(
            |    } else {
            |      $spillAndRestartEpoch
            |    }
+           |  }
+           |}
+         """.stripMargin
+      } else if (pipelinedEpochFlushEnabled) {
+        s"""
+           |// generate grouping key
+           |${unsafeRowKeyCode.code}
+           |$probeRegularMap
+           |if ($unsafeRowBuffer == null) {
+           |  if (!$epochFlushPendingTerm && $sorterTerm == null &&
+           |      $hashMapTerm.getNumKeys() > 0) {
+           |    $flushingMapTerm = $hashMapTerm;
+           |    $flushingIterTerm = $flushingMapTerm.iterator();
+           |    $hashMapTerm = $aggHelperTerm.createHashMap();
+           |    $epochRowsTerm = 0L;
+           |    $epochFlushPendingTerm = true;
+           |    $unsafeRowBuffer = $lookupBuffer;
+           |    if ($unsafeRowBuffer == null) {
+           |      throw QueryExecutionErrors.aggregateOutOfMemoryError();
+           |    }
+           |  } else {
+           |    $spillMap
            |  }
            |}
          """.stripMargin
@@ -1288,12 +1380,22 @@ case class HashAggregateExec(
     } else {
       ""
     }
+    val handleEpochFlush = if (pipelinedEpochFlushEnabled) {
+      s"""
+         |if ($epochFlushPendingTerm && !shouldStop()) {
+         |  $drainFlushingEpochFuncName();
+         |}
+       """.stripMargin
+    } else {
+      ""
+    }
     s"""
        |$declareRowBuffer
        |$findOrInsertHashMap
        |$incCounter
        |$updateRowInHashMap
        |$handlePassThroughRow
+       |$handleEpochFlush
      """.stripMargin
   }
 
@@ -1322,4 +1424,8 @@ case class HashAggregateExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExec =
     copy(child = newChild)
+}
+
+object HashAggregateExec {
+  private[sql] val PIPELINED_EPOCH_FLUSH = TreeNodeTag[Boolean]("pipelined_epoch_flush")
 }

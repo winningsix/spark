@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.adaptive
 
 import scala.collection.mutable
 
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BaseSubqueryExec, BinaryExecNode, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
@@ -60,10 +61,18 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       // columnar transitions and shares it through its own query-stage cache. Memoize
       // unwrapped subquery plans by identity so ReusedSubqueryExec wrappers keep sharing
       // the exact same target BaseSubqueryExec instance.
-      val pipelinedByCanonical = mutable.HashMap.empty[SparkPlan, Boolean]
+      val defaultParts = conf.numShufflePartitions
+      val decisionByCanonical = mutable.HashMap.empty[SparkPlan, (Boolean, Int)]
       rewritten.foreachWithSubqueries {
         case s: ShuffleExchangeExec =>
-          pipelinedByCanonical.put(s.canonicalized, s.pipelined)
+          val entry = (s.pipelined, s.outputPartitioning.numPartitions)
+          decisionByCanonical.put(s.canonicalized, entry)
+          s.outputPartitioning match {
+            case hp: HashPartitioning if hp.numPartitions != defaultParts =>
+              val preResize = s.copy(outputPartitioning = hp.copy(numPartitions = defaultParts))
+              decisionByCanonical.put(preResize.canonicalized, entry)
+            case _ =>
+          }
         case _ =>
       }
       val subqueryMemo =
@@ -84,19 +93,44 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
           res
         }
       }
+      def applyDecision(s: ShuffleExchangeExec, wantPipe: Boolean, wantParts: Int): SparkPlan = {
+        val resized = s.outputPartitioning match {
+          case hp: HashPartitioning if hp.numPartitions != wantParts =>
+            val upd = s.copy(outputPartitioning = hp.copy(numPartitions = wantParts))
+            upd.copyTagsFrom(s)
+            upd
+          case _ => s
+        }
+        if (resized.pipelined == wantPipe) {
+          resized
+        } else if (wantPipe) {
+          resized.withPipelinedShuffle
+        } else {
+          val upd = resized.copy(pipelined = false)
+          upd.copyTagsFrom(resized)
+          upd
+        }
+      }
       def syncUnwrapped(p: SparkPlan): SparkPlan = p.transformUp {
         case s: ShuffleExchangeExec =>
-          pipelinedByCanonical.get(s.canonicalized) match {
-            case Some(want) if want != s.pipelined =>
-              if (want) s.withPipelinedShuffle else s.copy(pipelined = false)
-            case _ => s
+          decisionByCanonical.get(s.canonicalized) match {
+            case Some((wantPipe, wantParts)) =>
+              applyDecision(s, wantPipe, wantParts)
+            case None => s
           }
       }
       def unwrapRegularReused(p: SparkPlan): SparkPlan = {
         p.transformUp {
           case r @ ReusedExchangeExec(_, e: ShuffleExchangeExec) if !e.pipelined =>
             r.getTagValue(ReuseExchangeAndSubquery.ORIGINAL_EXCHANGE)
-              .map(orig => syncUnwrapped(unwrapRegularReused(orig)))
+              .map { orig =>
+                val synced = syncUnwrapped(unwrapRegularReused(orig))
+                synced match {
+                  case s: ShuffleExchangeExec =>
+                    applyDecision(s, e.pipelined, e.outputPartitioning.numPartitions)
+                  case other => other
+                }
+              }
               .getOrElse(r)
           case other =>
             other.transformExpressionsUp {

@@ -417,4 +417,62 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       assert(bound.eval(org.apache.spark.sql.catalyst.InternalRow(999999L)) === false)
     }
   }
+
+  test("DeduplicateSemiAntiRight pre-aggregates fact-to-dim expanded semi-join right side") {
+    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+      val lk = AttributeReference("lk", LongType)()
+      val fk = AttributeReference("fk", LongType)()
+      val dk = AttributeReference("dk", LongType)()
+      val cat = AttributeReference("cat", LongType)()
+
+      val leftRel = SizedLeaf(Seq(lk), BigInt(10L * 1024 * 1024))
+      val factRel = SizedLeaf(Seq(fk), BigInt(512L * 1024 * 1024))
+      val dimRel = SizedLeaf(Seq(dk, cat), BigInt(8L * 1024 * 1024))
+      val expandedRight = Project(
+        Seq(cat),
+        Join(factRel, dimRel, Inner, Some(EqualTo(fk, dk)), JoinHint.NONE))
+      val semi = Join(
+        leftRel, expandedRight, LeftSemi,
+        Some(org.apache.spark.sql.catalyst.expressions.EqualNullSafe(lk, cat)),
+        JoinHint.NONE)
+
+      val rewritten = org.apache.spark.sql.catalyst.optimizer.DeduplicateSemiAntiRight.apply(semi)
+      rewritten match {
+        case Join(_, a: Aggregate, LeftSemi, _, _) =>
+          assert(a.groupingExpressions === Seq(cat))
+        case other =>
+          fail(s"Expected right side wrapped in Aggregate, got: $other")
+      }
+    }
+  }
+
+  test("AQEEliminateSmallRangeSort replaces small RangePartitioning with SinglePartition") {
+    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+      val rkDf = spark.range(0, 10).selectExpr("id as rk")
+      val rkPlan = rkDf.queryExecution.sparkPlan
+      val rk = rkPlan.output.head
+      val sqsEx = ShuffleExchangeExec(HashPartitioning(Seq(rk), 4), rkPlan)
+      val smallStats = Statistics(sizeInBytes = BigInt(1024 * 1024))
+      val sqs = new ShuffleQueryStageExec(2, sqsEx, sqsEx.canonicalized) {
+        override def getRuntimeStatistics: Statistics = smallStats
+      }
+      sqs.resultOption.set(Some(new Object()))
+      val order = Seq(
+        org.apache.spark.sql.catalyst.expressions.SortOrder(
+          rk, org.apache.spark.sql.catalyst.expressions.Ascending))
+      val rangeEx = ShuffleExchangeExec(
+        org.apache.spark.sql.catalyst.plans.physical.RangePartitioning(order, 4), sqs)
+      val globalSort = org.apache.spark.sql.execution.SortExec(
+        order, global = true, child = rangeEx)
+
+      val rewritten = AQEEliminateSmallRangeSort.apply(globalSort)
+      rewritten match {
+        case org.apache.spark.sql.execution.SortExec(_, true, ex: ShuffleExchangeExec, _) =>
+          assert(ex.outputPartitioning ===
+            org.apache.spark.sql.catalyst.plans.physical.SinglePartition)
+        case other =>
+          fail(s"Expected SinglePartition exchange under SortExec, got: $other")
+      }
+    }
+  }
 }

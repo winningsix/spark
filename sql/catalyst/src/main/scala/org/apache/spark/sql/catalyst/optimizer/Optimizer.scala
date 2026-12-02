@@ -298,7 +298,8 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ColumnPruning,
       CollapseProject,
       RemoveRedundantAliases,
-      RemoveNoopOperators),
+      RemoveNoopOperators,
+      DeduplicateSemiAntiRight),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
@@ -4102,5 +4103,82 @@ object RemoveRepetitionFromGroupExpressions extends Rule[LogicalPlan] {
       } else {
         a.copy(groupingExpressions = newGrouping)
       }
+  }
+}
+
+/**
+ * Pre-aggregates the right side of a pure equi/null-safe-equi LeftSemi or LeftAnti join onto its
+ * join keys when those keys originate from a small dimension relation joined against a large fact
+ * relation (e.g. multi-fact INTERSECT / IN subqueries on low-cardinality item/category attributes).
+ * Duplicate right-side keys do not affect semi/anti join results, and map-side partial aggregation
+ * collapses hundreds of millions of duplicate fact rows before shuffling or sorting.
+ */
+object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
+  private val MAX_DIM_BYTES = BigInt(64L * 1024 * 1024)
+  private val MIN_FACT_BYTES = BigInt(256L * 1024 * 1024)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+      return plan
+    }
+    plan.transformUpWithSubqueries {
+      case j @ Join(left, right, joinType @ (LeftSemi | LeftAnti), Some(cond), _)
+          if !isAlreadyDeduplicated(right) =>
+        val conjuncts = splitConjunctivePredicates(cond)
+        val pureEqui = conjuncts.nonEmpty && conjuncts.forall {
+          case EqualTo(a, b) =>
+            (a.references.subsetOf(left.outputSet) && b.references.subsetOf(right.outputSet)) ||
+              (b.references.subsetOf(left.outputSet) && a.references.subsetOf(right.outputSet))
+          case EqualNullSafe(a, b) =>
+            (a.references.subsetOf(left.outputSet) && b.references.subsetOf(right.outputSet)) ||
+              (b.references.subsetOf(left.outputSet) && a.references.subsetOf(right.outputSet))
+          case _ => false
+        }
+        val rightKeys = right.output.filter(cond.references.contains)
+        if (pureEqui &&
+            rightKeys.nonEmpty &&
+            rightKeys.length <= 4 &&
+            AttributeSet(rightKeys) == cond.references.intersect(right.outputSet) &&
+            rightKeys.forall(a =>
+              org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(a.dataType)) &&
+            hasFactToDimExpansion(right, AttributeSet(rightKeys))) {
+          j.copy(right = Aggregate(rightKeys, rightKeys, right))
+        } else {
+          j
+        }
+    }
+  }
+
+  private def isAlreadyDeduplicated(p: LogicalPlan): Boolean = p match {
+    case _: Aggregate | _: Distinct | _: Deduplicate | _: LocalRelation | _: Range => true
+    case Project(projectList, child) if projectList.forall(_.isInstanceOf[Attribute]) =>
+      isAlreadyDeduplicated(child)
+    case SubqueryAlias(_, child) => isAlreadyDeduplicated(child)
+    case _ => false
+  }
+
+  private def hasFactToDimExpansion(p: LogicalPlan, keySet: AttributeSet): Boolean = p match {
+    case Project(projectList, child) =>
+      val innerKeys = AttributeSet(
+        projectList.filter(ne => keySet.contains(ne.toAttribute)).flatMap(_.references))
+      innerKeys.nonEmpty && hasFactToDimExpansion(child, innerKeys)
+    case Filter(_, child) =>
+      keySet.subsetOf(child.outputSet) && hasFactToDimExpansion(child, keySet)
+    case SubqueryAlias(_, child) =>
+      keySet.subsetOf(child.outputSet) && hasFactToDimExpansion(child, keySet)
+    case Join(jl, jr, Inner | LeftSemi, _, _) =>
+      val leftHasKeys = keySet.subsetOf(jl.outputSet)
+      val rightHasKeys = keySet.subsetOf(jr.outputSet)
+      val matchHere =
+        (leftHasKeys &&
+          jl.stats.sizeInBytes <= MAX_DIM_BYTES &&
+          jr.stats.sizeInBytes >= MIN_FACT_BYTES) ||
+        (rightHasKeys &&
+          jr.stats.sizeInBytes <= MAX_DIM_BYTES &&
+          jl.stats.sizeInBytes >= MIN_FACT_BYTES)
+      matchHere ||
+        (leftHasKeys && hasFactToDimExpansion(jl, keySet)) ||
+        (rightHasKeys && hasFactToDimExpansion(jr, keySet))
+    case _ => false
   }
 }

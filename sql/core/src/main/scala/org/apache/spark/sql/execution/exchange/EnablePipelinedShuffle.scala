@@ -60,6 +60,17 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       shouldPipeline: ShuffleExchangeExec => Boolean,
       elasticWidths: Map[Int, Int] = Map.empty)
 
+  private def tagPipelinedEpochFlush(node: SparkPlan): Unit = node match {
+    case a: HashAggregateExec
+        if a.requiredChildDistributionExpressions.isEmpty && a.groupingExpressions.nonEmpty =>
+      a.setTagValue(HashAggregateExec.PIPELINED_EPOCH_FLUSH, true)
+    case ProjectExec(_, child) => tagPipelinedEpochFlush(child)
+    case FilterExec(_, child) => tagPipelinedEpochFlush(child)
+    case WholeStageCodegenExec(child) => tagPipelinedEpochFlush(child)
+    case InputAdapter(child) => tagPipelinedEpochFlush(child)
+    case _ =>
+  }
+
 
   override def apply(plan: SparkPlan): SparkPlan = {
     // Shared environment gate (opt-in flag and manager-specific deployment requirements),
@@ -116,18 +127,14 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       def rewritten(exchange: ShuffleExchangeExec): ShuffleExchangeExec = {
         rewrittenByExchangeKey.getOrElseUpdate(exchange.pipelinedReuseKey, {
           val asPipelined = decision.shouldPipeline(exchange)
-          val resized = if (asPipelined) {
-            val newWidthOpt = decision.elasticWidths.get(exchange.pipelinedReuseKey)
-            (newWidthOpt, exchange.outputPartitioning) match {
-              case (Some(newW), hp: HashPartitioning) if hp.numPartitions != newW =>
-                val upd = exchange.copy(outputPartitioning = hp.copy(numPartitions = newW))
-                upd.copyTagsFrom(exchange)
-                upd.copyPipelinedTransportStateFrom(exchange)
-                upd
-              case _ => exchange
-            }
-          } else {
-            exchange
+          val newWidthOpt = decision.elasticWidths.get(exchange.pipelinedReuseKey)
+          val resized = (newWidthOpt, exchange.outputPartitioning) match {
+            case (Some(newW), hp: HashPartitioning) if hp.numPartitions != newW =>
+              val upd = exchange.copy(outputPartitioning = hp.copy(numPartitions = newW))
+              upd.copyTagsFrom(exchange)
+              upd.copyPipelinedTransportStateFrom(exchange)
+              upd
+            case _ => exchange
           }
           val copied = if (resized.pipelined == asPipelined) {
             resized
@@ -140,6 +147,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             result
           }
           if (asPipelined) {
+            if (copied.outputPartitioning.numPartitions > 1) {
+              tagPipelinedEpochFlush(copied.child)
+            }
             copied.setPipelinedReaderRouteMultiplicity(
               1 + sameScopeReuseCountByExchangeKey.getOrElse(exchange.pipelinedReuseKey, 0))
             sequentialReplayCountByExchangeKey.get(exchange.pipelinedReuseKey).foreach {
@@ -693,9 +703,73 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       logDebug(s"EnablePipelinedShuffle: ${rejected.size} exchange(s) kept regular so every " +
         s"pipelined group fits $budget concurrent slots.")
     }
-    PlacementDecision(
-      exchange => base(exchange) && kept.contains(exchange.pipelinedReuseKey),
-      elasticWidths.toMap)
+
+    val shouldPipelineFn: ShuffleExchangeExec => Boolean =
+      exchange => base(exchange) && kept.contains(exchange.pipelinedReuseKey)
+
+    // Widen standalone regular co-partitioned fact shuffles (e.g. heavy SortMergeJoins on 120
+    // partitions over a 336-slot cluster) in lockstep when no member is pipelined, reused, or
+    // tied to an already-materialized ShuffleQueryStage.
+    if (clusterSlots >= 192) {
+      val wideTarget = math.min(288, ((clusterSlots * 6 / 7) / 8) * 8)
+      val eqParent = mutable.HashMap.empty[Int, Int]
+      def eqFind(x: Int): Int = {
+        val p = eqParent.getOrElse(x, x)
+        if (p == x) x else { val r = eqFind(p); eqParent(x) = r; r }
+      }
+      def reachesMaterializedShuffle(n: SparkPlan): Boolean = n match {
+        case _: ShuffleExchangeExec | _: BroadcastExchangeLike => false
+        case _: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec => true
+        case other => other.children.exists(reachesMaterializedShuffle)
+      }
+      val lockedClasses = mutable.HashSet.empty[Int]
+      def linkGroup(keys: Seq[Int], locked: Boolean): Unit = {
+        if (keys.nonEmpty) {
+          val r0 = eqFind(keys.head)
+          keys.tail.foreach(k => eqParent(eqFind(k)) = r0)
+          if (locked) lockedClasses += eqFind(r0)
+        }
+      }
+      plan.collectWithSubqueries { case j: ShuffledJoin => j }.foreach { j =>
+        val keys = exchangeFrontier(j.left) ++ exchangeFrontier(j.right)
+        val hasMat = reachesMaterializedShuffle(j.left) || reachesMaterializedShuffle(j.right)
+        linkGroup(keys, hasMat)
+      }
+      plan.collectWithSubqueries { case u: UnionExec => u }.foreach { u =>
+        val keys = u.children.flatMap(exchangeFrontier)
+        val hasMat = u.children.exists(reachesMaterializedShuffle)
+        linkGroup(keys, hasMat)
+      }
+      val allKeys = exchangeOf.keys.toSeq
+      val byClass = allKeys.groupBy(eqFind)
+      val lockedRoots = lockedClasses.map(eqFind)
+      def hasLargeFactInput(ex: ShuffleExchangeExec): Boolean = {
+        ex.child.exists {
+          case f: FileSourceScanExec =>
+            f.logicalLink.exists(_.stats.sizeInBytes >= 2L * 1024 * 1024 * 1024)
+          case _ => false
+        }
+      }
+      byClass.foreach { case (clsRoot, keys) =>
+        val eligible = !lockedRoots.contains(clsRoot) &&
+          keys.forall { k =>
+            val ex = exchangeOf(k)
+            !shouldPipelineFn(ex) &&
+              !edges.exists(e => e.key == k && e.inSubquery) &&
+              ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
+              ex.outputPartitioning.isInstanceOf[HashPartitioning] &&
+              ex.outputPartitioning.numPartitions > 1 &&
+              ex.outputPartitioning.numPartitions < wideTarget
+          } &&
+          keys.map(k => exchangeOf(k).outputPartitioning.numPartitions).distinct.size == 1 &&
+          keys.exists(k => hasLargeFactInput(exchangeOf(k)))
+        if (eligible) {
+          keys.foreach(k => elasticWidths(k) = wideTarget)
+        }
+      }
+    }
+
+    PlacementDecision(shouldPipelineFn, elasticWidths.toMap)
   }
 
   /** Check all child branches for a shuffle read through an unsupported consumer. */
