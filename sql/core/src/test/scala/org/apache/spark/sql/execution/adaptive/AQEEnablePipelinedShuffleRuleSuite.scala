@@ -475,4 +475,35 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       }
     }
   }
+
+  test("PushBroadcastBelowShuffleJoin and EagerAggregateBeforeJoin pre-aggregate fact side") {
+    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+      val cSk = AttributeReference("c_sk", LongType)()
+      val cId = AttributeReference("c_id", LongType)()
+      val ssSk = AttributeReference("ss_sk", LongType)()
+      val ssDate = AttributeReference("ss_date", LongType)()
+      val ssAmt = AttributeReference("ss_amt", LongType)()
+      val dSk = AttributeReference("d_sk", LongType)()
+      val dYear = AttributeReference("d_year", LongType)()
+
+      val cust = SizedLeaf(Seq(cSk, cId), BigInt(128L * 1024 * 1024))
+      val sales = SizedLeaf(Seq(ssSk, ssDate, ssAmt), BigInt(2L * 1024 * 1024 * 1024))
+      val dates = Filter(
+        EqualTo(dYear, Literal(2001L)),
+        SizedLeaf(Seq(dSk, dYear), BigInt(1L * 1024 * 1024)))
+
+      val j1 = Join(cust, sales, Inner, Some(EqualTo(cSk, ssSk)), JoinHint.NONE)
+      val j2 = Join(j1, dates, Inner, Some(EqualTo(ssDate, dSk)), JoinHint.NONE)
+      val sumAlias = Alias(
+        org.apache.spark.sql.catalyst.expressions.aggregate.Sum(ssAmt).toAggregateExpression(),
+        "total")()
+      val agg = Aggregate(Seq(cId, dYear), Seq(cId, sumAlias), j2)
+
+      val pushed = org.apache.spark.sql.catalyst.optimizer.PushBroadcastBelowShuffleJoin(agg)
+      val eager = org.apache.spark.sql.catalyst.optimizer.EagerAggregateBeforeJoin(pushed)
+      val aggs = eager.collect { case a: Aggregate => a }
+      assert(aggs.size === 2)
+      assert(aggs.last.groupingExpressions.toSet === Set(ssSk, dYear))
+    }
+  }
 }

@@ -759,6 +759,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
               ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
               ex.outputPartitioning.isInstanceOf[HashPartitioning] &&
               ex.outputPartitioning.numPartitions > 1 &&
+              ex.outputPartitioning.numPartitions <= 200 &&
               ex.outputPartitioning.numPartitions < wideTarget
           } &&
           keys.map(k => exchangeOf(k).outputPartitioning.numPartitions).distinct.size == 1 &&

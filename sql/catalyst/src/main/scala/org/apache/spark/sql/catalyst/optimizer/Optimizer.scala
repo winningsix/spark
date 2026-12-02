@@ -299,7 +299,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators,
-      DeduplicateSemiAntiRight),
+      DeduplicateSemiAntiRight,
+      PushBroadcastBelowShuffleJoin,
+      EagerAggregateBeforeJoin),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
@@ -4180,5 +4182,267 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
         (leftHasKeys && hasFactToDimExpansion(jl, keySet)) ||
         (rightHasKeys && hasFactToDimExpansion(jr, keySet))
     case _ => false
+  }
+}
+
+/**
+ * Pushes an inner join with a broadcast-sized relation (<= autoBroadcastJoinThreshold) below an
+ * inner join between two non-broadcast relations when the broadcast condition references only one
+ * branch of the larger join (e.g. `(customer JOIN store_sales) JOIN date_dim` =>
+ * `customer JOIN (store_sales JOIN date_dim)`). This filters the fact stream in its scan stage
+ * before shuffling and exposes `(fact JOIN small_dim)` for eager pre-aggregation.
+ */
+object PushBroadcastBelowShuffleJoin extends Rule[LogicalPlan] with PredicateHelper {
+  private def hasSelectiveFilter(p: LogicalPlan): Boolean = p.exists {
+    case Filter(cond, _) =>
+      splitConjunctivePredicates(cond).exists {
+        case _: IsNotNull => false
+        case _ => true
+      }
+    case _ => false
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+      return plan
+    }
+    val bcThreshold = BigInt(conf.autoBroadcastJoinThreshold.max(0L))
+    if (bcThreshold <= 0) return plan
+
+    plan.transformUpWithSubqueries {
+      case outer @ Join(leftPlan, dSmall, Inner, Some(c2), JoinHint.NONE)
+          if dSmall.stats.sizeInBytes <= bcThreshold &&
+            dSmall.output.length <= 4 &&
+            hasSelectiveFilter(dSmall) =>
+        val unwrappedOpt: Option[(Seq[Attribute], LogicalPlan, LogicalPlan, Expression)] =
+          leftPlan match {
+            case Join(a, b, Inner, Some(c1), JoinHint.NONE) =>
+              Some((leftPlan.output, a, b, c1))
+            case Project(projList, Join(a, b, Inner, Some(c1), JoinHint.NONE))
+                if projList.forall(_.isInstanceOf[Attribute]) =>
+              Some((projList.map(_.toAttribute), a, b, c1))
+            case _ => None
+          }
+        unwrappedOpt match {
+          case Some((_, a, b, c1))
+              if a.stats.sizeInBytes > bcThreshold * 2 &&
+                b.stats.sizeInBytes > bcThreshold * 2 =>
+            if (c2.references.subsetOf(b.outputSet ++ dSmall.outputSet) &&
+                c2.references.intersect(b.outputSet).nonEmpty) {
+              val newRight = Join(b, dSmall, Inner, Some(c2), JoinHint.NONE)
+              val newJoin = Join(a, newRight, Inner, Some(c1), JoinHint.NONE)
+              if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
+            } else if (c2.references.subsetOf(a.outputSet ++ dSmall.outputSet) &&
+                c2.references.intersect(a.outputSet).nonEmpty) {
+              val newLeft = Join(a, dSmall, Inner, Some(c2), JoinHint.NONE)
+              val newJoin = Join(newLeft, b, Inner, Some(c1), JoinHint.NONE)
+              if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
+            } else {
+              outer
+            }
+          case _ => outer
+        }
+    }
+  }
+}
+
+/**
+ * Eagerly pre-aggregates a large fact branch on `(factJoinKeys ++ factGroupingAttrs)` before an
+ * inner equi-join with a non-broadcast dimension relation (e.g. `customer JOIN (store_sales JOIN
+ * date_dim)` grouped by customer attributes and `d_year` in Q4/Q11/Q74). Map-side partial
+ * aggregation collapses billions of fact rows on compact integer keys before shuffling or hashing
+ * wide string grouping columns.
+ */
+object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
+  private val PRE_AGG_DONE = TreeNodeTag[Boolean]("eager_fact_pre_agg_done")
+  private val MIN_FACT_BYTES = BigInt(512L * 1024 * 1024)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+      return plan
+    }
+    plan.transformUpWithSubqueries {
+      case agg @ Aggregate(groupingExprs, resultExprs, child, _)
+          if groupingExprs.nonEmpty && !agg.getTagValue(PRE_AGG_DONE).contains(true) =>
+        tryPreAggregate(agg, groupingExprs, resultExprs, child).getOrElse(agg)
+    }
+  }
+
+  private def unwrapProjects(
+      p: LogicalPlan): Option[(Expression => Expression, Join)] = p match {
+    case j @ Join(_, _, Inner, Some(_), JoinHint.NONE) =>
+      Some((identity, j))
+    case Project(projList, inner) if projList.forall(_.deterministic) =>
+      val m = projList.collect { case a: Alias => a.exprId -> a.child }.toMap
+      unwrapProjects(inner).map { case (innerSubst, j) =>
+        val combined: Expression => Expression = { expr =>
+          val step1 = expr.transformUp {
+            case a: Attribute if m.contains(a.exprId) => m(a.exprId)
+          }
+          innerSubst(step1)
+        }
+        (combined, j)
+      }
+    case _ => None
+  }
+
+  private def isSimpleFactInput(p: LogicalPlan, maxBroadcastBytes: BigInt): Boolean = p match {
+    case _: LeafNode =>
+      !p.expressions.exists(SubqueryExpression.hasSubquery)
+    case Project(projList, child) =>
+      !projList.exists(SubqueryExpression.hasSubquery) &&
+        isSimpleFactInput(child, maxBroadcastBytes)
+    case Filter(cond, child) =>
+      !SubqueryExpression.hasSubquery(cond) &&
+        isSimpleFactInput(child, maxBroadcastBytes)
+    case SubqueryAlias(_, child) =>
+      isSimpleFactInput(child, maxBroadcastBytes)
+    case Join(jl, jr, Inner, condOpt, JoinHint.NONE)
+        if !condOpt.exists(SubqueryExpression.hasSubquery) =>
+      (jl.stats.sizeInBytes <= maxBroadcastBytes &&
+        isSimpleFactInput(jl, maxBroadcastBytes) &&
+        isSimpleFactInput(jr, maxBroadcastBytes)) ||
+      (jr.stats.sizeInBytes <= maxBroadcastBytes &&
+        isSimpleFactInput(jl, maxBroadcastBytes) &&
+        isSimpleFactInput(jr, maxBroadcastBytes))
+    case _ => false
+  }
+
+  private def tryPreAggregate(
+      agg: Aggregate,
+      groupingExprs: Seq[Expression],
+      resultExprs: Seq[NamedExpression],
+      child: LogicalPlan): Option[LogicalPlan] = {
+    val (subst, join) = unwrapProjects(child) match {
+      case Some(pair) => pair
+      case None => return None
+    }
+    val minDimBytes = BigInt(conf.autoBroadcastJoinThreshold.max(0L)) + 1
+    val Join(left, right, _, Some(cond), _) = join
+    val conjuncts = splitConjunctivePredicates(cond)
+    if (conjuncts.isEmpty || conjuncts.length > 2) return None
+
+    val equiPairs = conjuncts.map {
+      case EqualTo(a: Attribute, b: Attribute)
+          if left.outputSet.contains(a) && right.outputSet.contains(b) =>
+        Some((a, b))
+      case EqualTo(a: Attribute, b: Attribute)
+          if right.outputSet.contains(a) && left.outputSet.contains(b) =>
+        Some((b, a))
+      case _ => None
+    }
+    if (equiPairs.exists(_.isEmpty)) return None
+    val (leftKeys, rightKeys) = equiPairs.flatten.unzip
+
+    val (leftSize, rightSize) = (left.stats.sizeInBytes, right.stats.sizeInBytes)
+    val (factIsLeft, factPlan, dimPlan, factJoinKeys) =
+      if (leftSize >= MIN_FACT_BYTES && rightSize >= minDimBytes && leftSize >= rightSize * 3) {
+        (true, left, right, leftKeys)
+      } else if (
+          rightSize >= MIN_FACT_BYTES && leftSize >= minDimBytes && rightSize >= leftSize * 3) {
+        (false, right, left, rightKeys)
+      } else {
+        return None
+      }
+    if (factPlan.isInstanceOf[Aggregate] ||
+        !isSimpleFactInput(factPlan, minDimBytes - 1)) {
+      return None
+    }
+
+    val substGrouping = groupingExprs.map(subst)
+    val factGroupAttrs = mutable.ArrayBuffer.empty[Attribute]
+    val allGroupingClean = substGrouping.forall {
+      case a: Attribute if factPlan.outputSet.contains(a) =>
+        factGroupAttrs += a
+        true
+      case e if e.references.nonEmpty && e.references.subsetOf(dimPlan.outputSet) =>
+        true
+      case _ => false
+    }
+    if (!allGroupingClean) return None
+
+    val substResults = resultExprs.map(r => subst(r).asInstanceOf[NamedExpression])
+    val aggExprs = substResults.flatMap(_.collect { case ae: AggregateExpression => ae })
+    if (aggExprs.isEmpty) return None
+
+    val preAggOutputs = mutable.ArrayBuffer.empty[NamedExpression]
+    val rewriteMap = mutable.HashMap.empty[AggregateExpression, Expression]
+    val allAggSupported = aggExprs.forall { ae =>
+      if (rewriteMap.contains(ae)) {
+        true
+      } else if (ae.mode != Complete || ae.isDistinct || ae.filter.isDefined) {
+        false
+      } else {
+        ae.aggregateFunction match {
+          case s @ Sum(arg, _)
+              if (arg.dataType.isInstanceOf[DecimalType] ||
+                arg.dataType.isInstanceOf[IntegralType]) &&
+                arg.references.nonEmpty && arg.references.subsetOf(factPlan.outputSet) =>
+            val preAlias = Alias(s.toAggregateExpression(), "_pre_sum")()
+            preAggOutputs += preAlias
+            val outerSum = s.copy(child = preAlias.toAttribute).toAggregateExpression()
+            val casted = if (outerSum.dataType == ae.dataType) {
+              outerSum
+            } else {
+              Cast(outerSum, ae.dataType)
+            }
+            rewriteMap(ae) = casted
+            true
+          case m @ Min(arg)
+              if arg.references.nonEmpty && arg.references.subsetOf(factPlan.outputSet) =>
+            val preAlias = Alias(m.toAggregateExpression(), "_pre_min")()
+            preAggOutputs += preAlias
+            rewriteMap(ae) = Min(preAlias.toAttribute).toAggregateExpression()
+            true
+          case m @ Max(arg)
+              if arg.references.nonEmpty && arg.references.subsetOf(factPlan.outputSet) =>
+            val preAlias = Alias(m.toAggregateExpression(), "_pre_max")()
+            preAggOutputs += preAlias
+            rewriteMap(ae) = Max(preAlias.toAttribute).toAggregateExpression()
+            true
+          case Count(Seq(lit @ Literal(v, _))) if v != null =>
+            val preAlias = Alias(Count(Seq(lit)).toAggregateExpression(), "_pre_cnt")()
+            preAggOutputs += preAlias
+            rewriteMap(ae) = Sum(preAlias.toAttribute).toAggregateExpression()
+            true
+          case _ => false
+        }
+      }
+    }
+    if (!allAggSupported) return None
+
+    val preKeys = (factJoinKeys ++ factGroupAttrs).distinct
+    if (!preKeys.forall(k =>
+        org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(k.dataType))) {
+      return None
+    }
+
+    val newResults = substResults.map { r =>
+      val rewritten = r.transformDown {
+        case ae: AggregateExpression if rewriteMap.contains(ae) => rewriteMap(ae)
+      }
+      rewritten match {
+        case ne: NamedExpression if ne.exprId == r.exprId => ne
+        case other => Alias(other, r.name)(exprId = r.exprId)
+      }
+    }
+    // Check that no non-grouped fact attributes remain referenced outside AggregateExpressions
+    val preKeySet = AttributeSet(preKeys ++ preAggOutputs.map(_.toAttribute))
+    val allowedAttrs = dimPlan.outputSet ++ preKeySet
+    if (!substGrouping.forall(_.references.subsetOf(allowedAttrs)) ||
+        !newResults.forall(_.references.subsetOf(allowedAttrs))) {
+      return None
+    }
+
+    val preAgg = Aggregate(preKeys, preKeys ++ preAggOutputs, factPlan)
+    preAgg.setTagValue(PRE_AGG_DONE, true)
+    val newJoin = if (factIsLeft) {
+      join.copy(left = preAgg)
+    } else {
+      join.copy(right = preAgg)
+    }
+    val outerAgg = Aggregate(substGrouping, newResults, newJoin)
+    outerAgg.setTagValue(PRE_AGG_DONE, true)
+    Some(outerAgg)
   }
 }
