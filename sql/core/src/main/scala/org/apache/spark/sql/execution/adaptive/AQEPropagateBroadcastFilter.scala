@@ -26,11 +26,12 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, BloomFilterM
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
+import org.apache.spark.sql.catalyst.plans.physical.{RangePartitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, ProjectExec, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, LeafExecNode, ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode, HashedRelationWithAllNullKeys}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, LongType}
@@ -353,5 +354,48 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
         new XxHash64(Seq(attr)))
       FilterExec(bfPred, target)
     }
+  }
+}
+
+/**
+ * Replaces a global SortExec's RangePartitioning shuffle with SinglePartition when all leaf
+ * inputs of the sort's child are already materialized query stages whose combined runtime size is
+ * small (<= 16 MiB). This eliminates the separate RangePartitioner sketch sampling job and allows
+ * the final global sort to fuse into a single-pass pipelined stage.
+ */
+object AQEEliminateSmallRangeSort extends Rule[SparkPlan] {
+  private val MAX_SINGLE_SORT_BYTES = BigInt(16L * 1024 * 1024)
+
+  override def apply(plan: SparkPlan): SparkPlan = {
+    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+      return plan
+    }
+    plan match {
+      case s @ SortExec(_, true, ex: ShuffleExchangeExec, _)
+          if ex.outputPartitioning.isInstanceOf[RangePartitioning] &&
+            ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
+            isBoundedMaterializedInput(ex.child) =>
+        val singleEx = ex.copy(outputPartitioning = SinglePartition)
+        singleEx.copyTagsFrom(ex)
+        s.copy(child = singleEx)
+      case p @ ProjectExec(_, s: SortExec) =>
+        val newSort = apply(s)
+        if (newSort eq s) p else p.copy(child = newSort)
+      case _ => plan
+    }
+  }
+
+  private def isBoundedMaterializedInput(plan: SparkPlan): Boolean = {
+    val hasUnmaterializedSource = plan.exists {
+      case _: ShuffleExchangeExec => true
+      case qs: QueryStageExec => !qs.isMaterialized
+      case _: LeafExecNode => true
+      case _ => false
+    }
+    if (hasUnmaterializedSource) return false
+
+    val shuffleStages = plan.collect { case sqs: ShuffleQueryStageExec => sqs }
+    shuffleStages.nonEmpty &&
+      shuffleStages.map(_.getRuntimeStatistics.sizeInBytes).sum <= MAX_SINGLE_SORT_BYTES
   }
 }
