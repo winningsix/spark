@@ -54,7 +54,8 @@ import org.apache.spark.sql.internal.SQLConf
  */
 object EnablePipelinedShuffle extends Rule[SparkPlan] {
 
-  private[sql] val MATERIALIZE_FOR_REUSE = TreeNodeTag[Boolean]("materialize_for_shuffle_reuse")
+  private[sql] val MATERIALIZE_FOR_REUSE =
+    org.apache.spark.sql.catalyst.optimizer.ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE
 
   private case class PlacementDecision(
       shouldPipeline: ShuffleExchangeExec => Boolean,
