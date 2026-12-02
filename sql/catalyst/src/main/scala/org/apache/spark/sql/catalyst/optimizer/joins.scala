@@ -896,6 +896,8 @@ trait JoinSelectionHelper extends Logging {
   protected def planFilterSelectivity(plan: LogicalPlan): Double = plan match {
     case Filter(cond, child) => planFilterSelectivity(child) * filterSelectivity(cond)
     case Project(_, child) => planFilterSelectivity(child)
+    case Join(l, r, Inner | LeftSemi, _, _) =>
+      planFilterSelectivity(l) * planFilterSelectivity(r)
     case _ => 1.0
   }
 

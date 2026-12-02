@@ -21,10 +21,11 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterScopeReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
+import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterScopeReference, ScalarSubquery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef, Filter, Join, LeafNode, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
@@ -61,10 +62,17 @@ case class InlineCTE(
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.isInstanceOf[Subquery] && plan.containsPattern(CTE)) {
+      val unfilteredScalarCTEs: Set[Long] =
+        if (!isAnalysis && !alwaysInline &&
+            conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+          collectUnfilteredScalarSubqueryCTEs(plan)
+        } else {
+          Set.empty
+        }
       val cteMap = mutable.SortedMap.empty[Long, CTEReferenceInfo]
       buildCTEMap(plan, cteMap)
       cleanCTEMap(cteMap)
-      val inlined = inlineCTE(plan, cteMap)
+      val inlined = inlineCTE(plan, cteMap, unfilteredScalarCTEs)
       // A CTE that opts out of inlining must be self-contained: it cannot carry an outer
       // reference across its boundary, because after the CTE is materialized there is no
       // surrounding operator to resolve that reference against. A MATERIALIZED definition is
@@ -82,19 +90,61 @@ case class InlineCTE(
     }
   }
 
-  private def shouldInline(cteDef: CTERelationDef, refCount: Int): Boolean = {
+  private def collectUnfilteredScalarSubqueryCTEs(plan: LogicalPlan): Set[Long] = {
+    val ids = mutable.HashSet.empty[Long]
+    def collectUnfilteredRefs(p: LogicalPlan): Unit = p match {
+      case ref: CTERelationRef => ids += ref.cteId
+      case _: Filter => // filtered reference does not force full CTE materialization
+      case Aggregate(_, _, child, _) => collectUnfilteredRefs(child)
+      case Project(_, child) => collectUnfilteredRefs(child)
+      case _ =>
+    }
+    plan.foreachWithSubqueries { node =>
+      node.expressions.foreach(_.foreach {
+        case s: ScalarSubquery if s.outerAttrs.isEmpty =>
+          collectUnfilteredRefs(s.plan)
+        case _ =>
+      })
+    }
+    ids.toSet
+  }
+
+  private def isHeavyGroupedJoinCTE(p: LogicalPlan): Boolean = {
+    val minFactBytes = BigInt(256L * 1024 * 1024)
+    val isGroupedAgg = p match {
+      case a: Aggregate => a.groupingExpressions.nonEmpty
+      case Project(_, a: Aggregate) => a.groupingExpressions.nonEmpty
+      case _ => false
+    }
+    isGroupedAgg &&
+      p.collect { case _: Join => 1 }.size >= 2 &&
+      p.exists {
+        case l: LeafNode => l.stats.sizeInBytes >= minFactBytes
+        case _ => false
+      }
+  }
+
+  private def shouldInline(
+      cteDef: CTERelationDef,
+      refCount: Int,
+      unfilteredScalarCTEs: Set[Long]): Boolean = {
     val kept = InlineCTE.keepsDefinition(cteDef, alwaysInline)
     !kept && (alwaysInline || (cteDef.materialized match {
       // The user-specified MATERIALIZED / NOT MATERIALIZED option overrides the default decision.
       case Some(materialized) => !materialized
       case None =>
-        // We do not need to check enclosed `CTERelationRef`s for `deterministic` or
-        // `OuterReference`, because:
-        // 1) It is fine to inline a CTE if it references another CTE that is non-deterministic;
-        // 2) Any `CTERelationRef` that contains `OuterReference` would have been inlined first.
-        refCount == 1 ||
-          cteDef.deterministic ||
+        val hasOuterRef =
           cteDef.child.exists(_.expressions.exists(_.isInstanceOf[OuterReference]))
+        val materializeForSharedScalar =
+          refCount >= 2 &&
+            cteDef.deterministic &&
+            !hasOuterRef &&
+            unfilteredScalarCTEs.contains(cteDef.id) &&
+            isHeavyGroupedJoinCTE(cteDef.child)
+        !materializeForSharedScalar && (
+          refCount == 1 ||
+            cteDef.deterministic ||
+            hasOuterRef)
     }))
   }
 
@@ -236,14 +286,16 @@ case class InlineCTE(
 
   private def inlineCTE(
       plan: LogicalPlan,
-      cteMap: mutable.Map[Long, CTEReferenceInfo]): LogicalPlan = {
+      cteMap: mutable.Map[Long, CTEReferenceInfo],
+      unfilteredScalarCTEs: Set[Long] = Set.empty): LogicalPlan = {
     plan match {
       case WithCTE(child, cteDefs) =>
         val notInlined = cteDefs.flatMap {cteDef =>
           val refInfo = cteMap(cteDef.id)
           if (refInfo.refCount > 0) {
-            val newDef = refInfo.cteDef.copy(child = inlineCTE(refInfo.cteDef.child, cteMap))
-            val inlineDecision = shouldInline(newDef, refInfo.refCount)
+            val newDef = refInfo.cteDef.copy(
+              child = inlineCTE(refInfo.cteDef.child, cteMap, unfilteredScalarCTEs))
+            val inlineDecision = shouldInline(newDef, refInfo.refCount, unfilteredScalarCTEs)
             cteMap(cteDef.id) = cteMap(cteDef.id).copy(
               cteDef = newDef, shouldInline = inlineDecision
             )
@@ -258,7 +310,7 @@ case class InlineCTE(
             Nil
           }
         }
-        val inlined = inlineCTE(child, cteMap)
+        val inlined = inlineCTE(child, cteMap, unfilteredScalarCTEs)
         if (notInlined.isEmpty) {
           inlined
         } else {
@@ -293,10 +345,11 @@ case class InlineCTE(
 
       case _ if plan.containsPattern(CTE) =>
         plan
-          .withNewChildren(plan.children.map(child => inlineCTE(child, cteMap)))
+          .withNewChildren(
+            plan.children.map(child => inlineCTE(child, cteMap, unfilteredScalarCTEs)))
           .transformExpressionsWithPruning(_.containsAllPatterns(PLAN_EXPRESSION, CTE)) {
             case e: SubqueryExpression =>
-              e.withNewPlan(inlineCTE(e.plan, cteMap))
+              e.withNewPlan(inlineCTE(e.plan, cteMap, unfilteredScalarCTEs))
           }
 
       case _ => plan

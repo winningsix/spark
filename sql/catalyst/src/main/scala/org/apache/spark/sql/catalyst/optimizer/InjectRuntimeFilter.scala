@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
+import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
@@ -352,6 +353,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             } else {
               None
             }
+          }.orElse {
+            extractSnowflakeCreationSide(p, joinType, left, right, rkeys, targetKey,
+              targetInLeft = true)
           }
         } else if (right.output.exists(_.semanticEquals(targetKey))) {
           extract(right, AttributeSet.empty, hasHitFilter = false, hasHitSelectiveFilter = false,
@@ -371,6 +375,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             } else {
               None
             }
+          }.orElse {
+            extractSnowflakeCreationSide(p, joinType, right, left, lkeys, targetKey,
+              targetInLeft = false)
           }
         } else {
           None
@@ -551,7 +558,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         applicationDistinctCount = None,
         onMaterializedLeaf = { sawMaterializedLeaf = true })
       selectiveCreationSide
-        .filter(_.plan.stats.sizeInBytes <= conf.runtimeFilterCreationSideThreshold)
+        .filter(_.sizeInBytes <= conf.runtimeFilterCreationSideThreshold)
         .orElse {
           if (sawMaterializedLeaf) {
             extractSelectiveFilterOverScan(
@@ -565,6 +572,46 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         }
     } else {
       None
+    }
+  }
+
+  private def extractSnowflakeCreationSide(
+      joinPlan: LogicalPlan,
+      joinType: JoinType,
+      keySide: LogicalPlan,
+      filterSide: LogicalPlan,
+      filterSideJoinKeys: Seq[Expression],
+      targetKey: Expression,
+      targetInLeft: Boolean): Option[FilterCreationSide] = {
+    val allowedJoin = joinType == Inner || (targetInLeft && joinType == LeftSemi)
+    if (!allowedJoin ||
+        filterSideJoinKeys.isEmpty ||
+        !conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+      return None
+    }
+    val maxSnowflakeBytes = BigInt(conf.autoBroadcastJoinThreshold.max(10485760L)) * 3
+    val estBytes = pipelinedPolicyByteEstimate(joinPlan, conf)
+    if (estBytes > maxSnowflakeBytes || planFilterSelectivity(filterSide) >= 0.5) {
+      return None
+    }
+    val safeTarget = findExpressionAndTrackLineageDown(targetKey, keySide).exists {
+      case (tracked, _: LeafNode) => isSimpleExpression(tracked)
+      case _ => false
+    }
+    if (!safeTarget) return None
+
+    extractSelectiveFilterOverScan(
+      filterSide,
+      filterSideJoinKeys.head,
+      allowMaterializedCache = false,
+      applicationDistinctCount = None
+    ).map { _ =>
+      FilterCreationSide(
+        targetKey,
+        joinPlan,
+        useMaterializedThreshold = false,
+        materializedSizeInBytes =
+          Some(estBytes.min(BigInt(conf.runtimeFilterCreationSideThreshold))))
     }
   }
 

@@ -506,4 +506,37 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       assert(aggs.last.groupingExpressions.toSet === Set(ssSk, dYear))
     }
   }
+
+  test("InjectRuntimeFilter extracts Snowflake dimension filter across inner join") {
+    withTempPath { dir =>
+      withTempView("sf_li", "sf_sup", "sf_nat") {
+        withSQLConf(
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE.key -> "true",
+            SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
+          val p = dir.getCanonicalPath
+          spark.range(0, 200).selectExpr("id as l_suppkey").write.parquet(s"$p/lineitem")
+          spark.range(0, 50).selectExpr("id as s_suppkey", "id % 5 as s_nationkey")
+            .write.parquet(s"$p/supplier")
+          spark.range(0, 5).selectExpr("id as n_nationkey", "concat('N', id) as n_name")
+            .write.parquet(s"$p/nation")
+
+          spark.read.parquet(s"$p/lineitem").createOrReplaceTempView("sf_li")
+          spark.read.parquet(s"$p/supplier").createOrReplaceTempView("sf_sup")
+          spark.read.parquet(s"$p/nation").createOrReplaceTempView("sf_nat")
+          val df = spark.sql(
+            "SELECT l_suppkey FROM sf_li JOIN " +
+              "(SELECT s_suppkey FROM sf_sup JOIN sf_nat ON s_nationkey = n_nationkey " +
+              "WHERE n_name = 'N1') d ON l_suppkey = s_suppkey")
+          val opt = df.queryExecution.optimizedPlan
+          val blooms = opt.collect {
+            case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
+          }
+          assert(blooms.nonEmpty)
+        }
+      }
+    }
+  }
 }

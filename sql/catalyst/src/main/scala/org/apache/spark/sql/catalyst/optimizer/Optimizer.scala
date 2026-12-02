@@ -4124,8 +4124,7 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
       return plan
     }
     plan.transformUpWithSubqueries {
-      case j @ Join(left, right, joinType @ (LeftSemi | LeftAnti), Some(cond), _)
-          if !isAlreadyDeduplicated(right) =>
+      case j @ Join(left, right, joinType @ (LeftSemi | LeftAnti), Some(cond), _) =>
         val conjuncts = splitConjunctivePredicates(cond)
         val pureEqui = conjuncts.nonEmpty && conjuncts.forall {
           case EqualTo(a, b) =>
@@ -4137,18 +4136,34 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
           case _ => false
         }
         val rightKeys = right.output.filter(cond.references.contains)
-        if (pureEqui &&
-            rightKeys.nonEmpty &&
-            rightKeys.length <= 4 &&
-            AttributeSet(rightKeys) == cond.references.intersect(right.outputSet) &&
-            rightKeys.forall(a =>
-              org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(a.dataType)) &&
+        val validKeys = pureEqui &&
+          rightKeys.nonEmpty &&
+          rightKeys.length <= 4 &&
+          AttributeSet(rightKeys) == cond.references.intersect(right.outputSet) &&
+          rightKeys.forall(a =>
+            org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(a.dataType))
+        if (validKeys && !isAlreadyDeduplicated(right) &&
             hasFactToDimExpansion(right, AttributeSet(rightKeys))) {
           j.copy(right = Aggregate(rightKeys, rightKeys, right))
+        } else if (validKeys && joinType == LeftSemi &&
+            left.stats.sizeInBytes >= MIN_FACT_BYTES &&
+            !right.isInstanceOf[RepartitionOperation] &&
+            isScalarFilteredAggregate(right)) {
+          val repart = RepartitionByExpression(rightKeys, right, None)
+          repart.setTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE, true)
+          j.copy(right = repart)
         } else {
           j
         }
     }
+  }
+
+  private def isScalarFilteredAggregate(p: LogicalPlan): Boolean = p match {
+    case Project(projList, inner) if projList.forall(_.isInstanceOf[Attribute]) =>
+      isScalarFilteredAggregate(inner)
+    case Filter(cond, _: Aggregate | Project(_, _: Aggregate)) =>
+      cond.exists(_.isInstanceOf[ScalarSubquery])
+    case _ => false
   }
 
   private def isAlreadyDeduplicated(p: LogicalPlan): Boolean = p match {
@@ -4192,7 +4207,8 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
  * `customer JOIN (store_sales JOIN date_dim)`). This filters the fact stream in its scan stage
  * before shuffling and exposes `(fact JOIN small_dim)` for eager pre-aggregation.
  */
-object PushBroadcastBelowShuffleJoin extends Rule[LogicalPlan] with PredicateHelper {
+object PushBroadcastBelowShuffleJoin
+  extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
   private def hasSelectiveFilter(p: LogicalPlan): Boolean = p.exists {
     case Filter(cond, _) =>
       splitConjunctivePredicates(cond).exists {
@@ -4209,40 +4225,59 @@ object PushBroadcastBelowShuffleJoin extends Rule[LogicalPlan] with PredicateHel
     val bcThreshold = BigInt(conf.autoBroadcastJoinThreshold.max(0L))
     if (bcThreshold <= 0) return plan
 
-    plan.transformUpWithSubqueries {
+    def est(p: LogicalPlan): BigInt = pipelinedPolicyByteEstimate(p, conf)
+
+    def tryPush(
+        outer: Join,
+        bigSide: LogicalPlan,
+        dSmall: LogicalPlan,
+        c2: Expression): LogicalPlan = {
+      val unwrappedOpt: Option[(JoinType, LogicalPlan, LogicalPlan, Expression)] =
+        bigSide match {
+          case Join(a, b, jt @ (Inner | LeftOuter), Some(c1), JoinHint.NONE) =>
+            Some((jt, a, b, c1))
+          case Project(
+              projList,
+              Join(a, b, jt @ (Inner | LeftOuter), Some(c1), JoinHint.NONE))
+              if projList.forall(_.isInstanceOf[Attribute]) =>
+            Some((jt, a, b, c1))
+          case _ => None
+        }
+      unwrappedOpt match {
+        case Some((jt, a, b, c1)) =>
+          if (jt == Inner &&
+              est(a) > bcThreshold * 2 &&
+              c2.references.subsetOf(b.outputSet ++ dSmall.outputSet) &&
+              c2.references.intersect(b.outputSet).nonEmpty) {
+            val newRight = Join(b, dSmall, Inner, Some(c2), JoinHint.NONE)
+            val newJoin = Join(a, newRight, Inner, Some(c1), JoinHint.NONE)
+            if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
+          } else if (est(b) > bcThreshold * 2 &&
+              c2.references.subsetOf(a.outputSet ++ dSmall.outputSet) &&
+              c2.references.intersect(a.outputSet).nonEmpty) {
+            val newLeft = Join(a, dSmall, Inner, Some(c2), JoinHint.NONE)
+            val newJoin = Join(newLeft, b, jt, Some(c1), JoinHint.NONE)
+            if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
+          } else {
+            outer
+          }
+        case _ => outer
+      }
+    }
+
+    def pushOnce(p: LogicalPlan): LogicalPlan = p.transformUpWithSubqueries {
       case outer @ Join(leftPlan, dSmall, Inner, Some(c2), JoinHint.NONE)
-          if dSmall.stats.sizeInBytes <= bcThreshold &&
+          if est(dSmall) <= bcThreshold &&
             dSmall.output.length <= 4 &&
             hasSelectiveFilter(dSmall) =>
-        val unwrappedOpt: Option[(Seq[Attribute], LogicalPlan, LogicalPlan, Expression)] =
-          leftPlan match {
-            case Join(a, b, Inner, Some(c1), JoinHint.NONE) =>
-              Some((leftPlan.output, a, b, c1))
-            case Project(projList, Join(a, b, Inner, Some(c1), JoinHint.NONE))
-                if projList.forall(_.isInstanceOf[Attribute]) =>
-              Some((projList.map(_.toAttribute), a, b, c1))
-            case _ => None
-          }
-        unwrappedOpt match {
-          case Some((_, a, b, c1))
-              if a.stats.sizeInBytes > bcThreshold * 2 &&
-                b.stats.sizeInBytes > bcThreshold * 2 =>
-            if (c2.references.subsetOf(b.outputSet ++ dSmall.outputSet) &&
-                c2.references.intersect(b.outputSet).nonEmpty) {
-              val newRight = Join(b, dSmall, Inner, Some(c2), JoinHint.NONE)
-              val newJoin = Join(a, newRight, Inner, Some(c1), JoinHint.NONE)
-              if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
-            } else if (c2.references.subsetOf(a.outputSet ++ dSmall.outputSet) &&
-                c2.references.intersect(a.outputSet).nonEmpty) {
-              val newLeft = Join(a, dSmall, Inner, Some(c2), JoinHint.NONE)
-              val newJoin = Join(newLeft, b, Inner, Some(c1), JoinHint.NONE)
-              if (newJoin.output == outer.output) newJoin else Project(outer.output, newJoin)
-            } else {
-              outer
-            }
-          case _ => outer
-        }
+        tryPush(outer, leftPlan, dSmall, c2)
+      case outer @ Join(dSmall, rightPlan, Inner, Some(c2), JoinHint.NONE)
+          if est(dSmall) <= bcThreshold &&
+            dSmall.output.length <= 4 &&
+            hasSelectiveFilter(dSmall) =>
+        tryPush(outer, rightPlan, dSmall, c2)
     }
+    pushOnce(pushOnce(plan))
   }
 }
 

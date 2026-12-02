@@ -24,7 +24,9 @@ import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Replaces CTE references that have not been previously inlined with [[Repartition]] operations
@@ -34,6 +36,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
  * that CTE repartition shuffles are reused.
  */
 object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
+  private[sql] val MATERIALIZE_FOR_REUSE = TreeNodeTag[Boolean]("materialize_for_shuffle_reuse")
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan match {
     case _: Subquery => plan
@@ -59,7 +62,11 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
             // scalar subquery, we do not need to add an extra repartition shuffle.
             inlined
           } else {
-            RepartitionByExpression(Seq.empty, inlined, None)
+            val r = RepartitionByExpression(Seq.empty, inlined, None)
+            if (conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+              r.setTagValue(MATERIALIZE_FOR_REUSE, true)
+            }
+            r
           }
         cteMap.put(cteDef.id, withRepartition)
       }
