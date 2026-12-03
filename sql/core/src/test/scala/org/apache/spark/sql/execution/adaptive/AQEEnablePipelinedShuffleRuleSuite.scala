@@ -539,4 +539,31 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       }
     }
   }
+
+  test("InjectRuntimeFilter supports string Contains filter under distributed pipelining") {
+    withTempPath { dir =>
+      withTempView("q9_li", "q9_part") {
+        withSQLConf(
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
+          val p = dir.getCanonicalPath
+          spark.range(0, 200).selectExpr("id as l_partkey").write.parquet(s"$p/li")
+          spark.range(0, 40).selectExpr("id as p_partkey", "concat('part_', id) as p_name")
+            .write.parquet(s"$p/part")
+          spark.read.parquet(s"$p/li").createOrReplaceTempView("q9_li")
+          spark.read.parquet(s"$p/part").createOrReplaceTempView("q9_part")
+
+          val df = spark.sql(
+            "SELECT l_partkey FROM q9_li JOIN q9_part ON l_partkey = p_partkey " +
+              "WHERE p_name LIKE '%_1%'")
+          val blooms = df.queryExecution.optimizedPlan.collect {
+            case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
+          }
+          assert(blooms.nonEmpty)
+        }
+      }
+    }
+  }
 }

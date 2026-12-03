@@ -596,11 +596,11 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           val prefTasks = if (!canResize) {
             es.head.consumerTasks
           } else if (smallWindowStages.contains(es.head.consumer) && hasProducerGroupLimit) {
-            math.min(es.head.consumerTasks, 24)
+            math.min(es.head.consumerTasks, 12)
           } else if (singleMainComponent && clusterSlots >= 192 &&
               expandStages.contains(producer) && finalAggStages.contains(es.head.consumer)) {
-            val target = ((math.floor(clusterSlots * 0.75).toInt - 25) / 8) * 8
-            math.max(es.head.consumerTasks, math.min(192, target))
+            val target = ((math.floor(clusterSlots * 0.75).toInt - 16) / 8) * 8
+            math.max(es.head.consumerTasks, math.min(232, target))
           } else {
             es.head.consumerTasks
           }
@@ -713,6 +713,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // tied to an already-materialized ShuffleQueryStage.
     if (clusterSlots >= 192) {
       val wideTarget = math.min(288, ((clusterSlots * 6 / 7) / 8) * 8)
+      val fullTarget = math.min(336, (clusterSlots / 8) * 8)
       val eqParent = mutable.HashMap.empty[Int, Int]
       def eqFind(x: Int): Int = {
         val p = eqParent.getOrElse(x, x)
@@ -752,21 +753,25 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         }
       }
       byClass.foreach { case (clsRoot, keys) =>
+        val distinctWidths =
+          keys.map(k => exchangeOf(k).outputPartitioning.numPartitions).distinct
+        val initWidth = if (distinctWidths.size == 1) distinctWidths.head else -1
+        val targetW = if (initWidth > 200 && keys.size >= 3) fullTarget else wideTarget
+        val maxInitAllowed = if (keys.size >= 3) 240 else 200
         val eligible = !lockedRoots.contains(clsRoot) &&
+          initWidth > 1 &&
+          initWidth <= maxInitAllowed &&
+          initWidth < targetW &&
           keys.forall { k =>
             val ex = exchangeOf(k)
             !shouldPipelineFn(ex) &&
               !edges.exists(e => e.key == k && e.inSubquery) &&
               ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
-              ex.outputPartitioning.isInstanceOf[HashPartitioning] &&
-              ex.outputPartitioning.numPartitions > 1 &&
-              ex.outputPartitioning.numPartitions <= 200 &&
-              ex.outputPartitioning.numPartitions < wideTarget
+              ex.outputPartitioning.isInstanceOf[HashPartitioning]
           } &&
-          keys.map(k => exchangeOf(k).outputPartitioning.numPartitions).distinct.size == 1 &&
           keys.exists(k => hasLargeFactInput(exchangeOf(k)))
         if (eligible) {
-          keys.foreach(k => elasticWidths(k) = wideTarget)
+          keys.foreach(k => elasticWidths(k) = targetW)
         }
       }
     }
