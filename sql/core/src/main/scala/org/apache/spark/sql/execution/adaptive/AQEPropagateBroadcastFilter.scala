@@ -33,7 +33,6 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, LeafExecN
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode, HashedRelationWithAllNullKeys}
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, LongType}
 import org.apache.spark.util.sketch.BloomFilter
 
@@ -56,7 +55,7 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
     Collections.synchronizedMap(new WeakHashMap[SparkPlan, Map[DataType, Array[Byte]]]())
 
   override def apply(plan: SparkPlan): SparkPlan = {
-    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+    if (!conf.pipelinedHashJoinPolicyEnabled) {
       return plan
     }
     plan.transformDown {
@@ -367,7 +366,7 @@ object AQEEliminateSmallRangeSort extends Rule[SparkPlan] {
   private val MAX_SINGLE_SORT_BYTES = BigInt(16L * 1024 * 1024)
 
   override def apply(plan: SparkPlan): SparkPlan = {
-    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+    if (!conf.pipelinedHashJoinPolicyEnabled) {
       return plan
     }
     plan match {

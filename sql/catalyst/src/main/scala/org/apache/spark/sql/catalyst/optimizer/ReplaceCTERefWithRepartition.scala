@@ -368,7 +368,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
       inlined
     } else {
       val r = RepartitionByExpression(Seq.empty, inlined, None)
-      if (conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+      if (!inlined.isStreaming && conf.pipelinedHashJoinPolicyEnabled) {
         r.setTagValue(MATERIALIZE_FOR_REUSE, true)
       }
       r

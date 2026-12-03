@@ -25,7 +25,6 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, OuterSc
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef, Filter, Join, LeafNode, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
-import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
@@ -63,8 +62,8 @@ case class InlineCTE(
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.isInstanceOf[Subquery] && plan.containsPattern(CTE)) {
       val unfilteredScalarCTEs: Set[Long] =
-        if (!isAnalysis && !alwaysInline &&
-            conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+        if (!isAnalysis && !alwaysInline && !plan.isStreaming &&
+            conf.pipelinedHashJoinPolicyEnabled) {
           collectUnfilteredScalarSubqueryCTEs(plan)
         } else {
           Set.empty
