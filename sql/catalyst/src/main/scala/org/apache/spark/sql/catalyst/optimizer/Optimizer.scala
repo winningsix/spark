@@ -4120,7 +4120,7 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
   private val MIN_FACT_BYTES = BigInt(256L * 1024 * 1024)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
       return plan
     }
     plan.transformUpWithSubqueries {
@@ -4219,7 +4219,7 @@ object PushBroadcastBelowShuffleJoin
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
       return plan
     }
     val bcThreshold = BigInt(conf.autoBroadcastJoinThreshold.max(0L))
@@ -4293,7 +4293,7 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
   private val MIN_FACT_BYTES = BigInt(512L * 1024 * 1024)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) || plan.isStreaming) {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
       return plan
     }
     plan.transformUpWithSubqueries {

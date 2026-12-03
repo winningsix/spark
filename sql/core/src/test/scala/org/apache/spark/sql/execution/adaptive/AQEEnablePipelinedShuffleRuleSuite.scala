@@ -361,7 +361,9 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
   }
 
   test("AQEPropagateBroadcastFilter pushes bloom filter across LeftSemi and HashAggregate") {
-    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
       val dimDf = spark.range(10, 30, 10).selectExpr("id as dk")
       val dimPlan = dimDf.queryExecution.sparkPlan
       val bcEx = BroadcastExchangeExec(
@@ -419,7 +421,9 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
   }
 
   test("DeduplicateSemiAntiRight pre-aggregates fact-to-dim expanded semi-join right side") {
-    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
       val lk = AttributeReference("lk", LongType)()
       val fk = AttributeReference("fk", LongType)()
       val dk = AttributeReference("dk", LongType)()
@@ -447,7 +451,9 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
   }
 
   test("AQEEliminateSmallRangeSort replaces small RangePartitioning with SinglePartition") {
-    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
       val rkDf = spark.range(0, 10).selectExpr("id as rk")
       val rkPlan = rkDf.queryExecution.sparkPlan
       val rk = rkPlan.output.head
@@ -477,7 +483,9 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
   }
 
   test("PushBroadcastBelowShuffleJoin and EagerAggregateBeforeJoin pre-aggregate fact side") {
-    withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
       val cSk = AttributeReference("c_sk", LongType)()
       val cId = AttributeReference("c_id", LongType)()
       val ssSk = AttributeReference("ss_sk", LongType)()
@@ -512,9 +520,11 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       withTempView("sf_li", "sf_sup", "sf_nat") {
         withSQLConf(
             SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
             SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE.key -> "true",
             SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
             SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
             SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
           val p = dir.getCanonicalPath
           spark.range(0, 200).selectExpr("id as l_suppkey").write.parquet(s"$p/lineitem")
@@ -545,8 +555,10 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       withTempView("q9_li", "q9_part") {
         withSQLConf(
             SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
             SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
             SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
             SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
           val p = dir.getCanonicalPath
           spark.range(0, 200).selectExpr("id as l_partkey").write.parquet(s"$p/li")

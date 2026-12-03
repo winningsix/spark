@@ -26,7 +26,6 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
-import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Replaces CTE references that have not been previously inlined with [[Repartition]] operations
@@ -63,7 +62,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
             inlined
           } else {
             val r = RepartitionByExpression(Seq.empty, inlined, None)
-            if (conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+            if (!plan.isStreaming && conf.pipelinedHashJoinPolicyEnabled) {
               r.setTagValue(MATERIALIZE_FOR_REUSE, true)
             }
             r

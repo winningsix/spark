@@ -447,7 +447,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   }
 
   private def isSimpleExpression(e: Expression): Boolean = {
-    if (conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+    if (conf.pipelinedHashJoinPolicyEnabled) {
       !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT,
         REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF)
     } else {
@@ -591,7 +591,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val allowedJoin = joinType == Inner || (targetInLeft && joinType == LeftSemi)
     if (!allowedJoin ||
         filterSideJoinKeys.isEmpty ||
-        !conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED)) {
+        !conf.pipelinedHashJoinPolicyEnabled) {
       return None
     }
     val maxSnowflakeBytes = BigInt(conf.autoBroadcastJoinThreshold.max(10485760L)) * 3
@@ -866,8 +866,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             //    has a shuffle below it
             // 3. There is no bloom filter on the right key yet
             val canPruneRightSide = canPruneRight(joinType) ||
-              (conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) &&
-                joinType == LeftAnti)
+              (conf.pipelinedHashJoinPolicyEnabled && joinType == LeftAnti)
             lazy val rightCreationSide = if (canPruneRightSide &&
                 (hasShuffle || probablyHasShuffle(right)) && !hasBloomFilter(newRight, r)) {
               creationSide(right, r, left, l)

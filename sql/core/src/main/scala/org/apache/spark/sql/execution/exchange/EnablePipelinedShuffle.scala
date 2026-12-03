@@ -148,7 +148,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             result
           }
           if (asPipelined) {
-            if (copied.outputPartitioning.numPartitions > 1) {
+            if (copied.outputPartitioning.numPartitions > 1 &&
+                conf.pipelinedHashJoinPolicyEnabled &&
+                !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor) {
               tagPipelinedEpochFlush(copied.child)
             }
             copied.setPipelinedReaderRouteMultiplicity(
@@ -208,7 +210,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // The range exchange itself also stays regular: its partitioner is built from that same
     // sample, and a columnar transport may not support range partitioning on a pipelined route.
     val rangeSampledKeys: Set[Int] =
-      if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor) {
+      if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor ||
+          (supportsSequentialReplay && !conf.pipelinedHashJoinPolicyEnabled)) {
         Set.empty
       } else {
         plan.collectWithSubqueries {
@@ -221,6 +224,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Keep only the immediate exchange frontier of the strictly smaller side regular so AQE can
     // convert the join when that side turns out small, while keeping the larger side pipelined.
     val clusterAqeMode = conf.adaptiveExecutionEnabled &&
+      conf.pipelinedHashJoinPolicyEnabled &&
       supportsUnmaterializedRegularBoundary &&
       !SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
       !SparkContext.getActive.exists(_.isLocal)
@@ -347,7 +351,11 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val clusterSlots = SparkContext.getActive.map { sc =>
       sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
     }.getOrElse(0)
+    val groupAdmissionEnabled =
+      SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission ||
+        SparkEnv.get.conf.getBoolean("spark.shuffle.streaming.groupAdmission.enabled", false)
     val rawBudget = if (fraction <= 0 ||
+        !groupAdmissionEnabled ||
         SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor ||
         SparkContext.getActive.exists(_.isLocal)) {
       0
@@ -570,8 +578,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Deepest exchanges first; each reuse key is decided once for all of its consumers.
     edges.groupBy(_.key).toSeq.sortBy { case (_, es) => -es.map(_.depth).max }.foreach {
       case (key, es) if exchangeOf.contains(key) && base(exchangeOf(key)) =>
-        if (crowdedPartialAggKeys.contains(key) ||
-            es.exists(e => unboundedUnionStages.contains(e.consumer))) {
+        if (rawBudget > 0 && (crowdedPartialAggKeys.contains(key) ||
+            es.exists(e => unboundedUnionStages.contains(e.consumer)))) {
           rejected += key
         } else {
           val producer = producerOf(key)
@@ -580,7 +588,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           // Tentatively merge: demand over the union of the affected groups.
           val merged = roots.flatMap(r => (1 to nextStage).filter(find(_) == r)).distinct
           val ex = exchangeOf(key)
-          val canResize = es.size == 1 &&
+          val canResize = conf.pipelinedHashJoinPolicyEnabled &&
+            clusterSlots >= 192 &&
+            es.size == 1 &&
             !es.head.inSubquery &&
             !fixedWidthKeys.contains(key) &&
             edges.count(_.consumer == es.head.consumer) == 1 &&
@@ -711,7 +721,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // Widen standalone regular co-partitioned fact shuffles (e.g. heavy SortMergeJoins on 120
     // partitions over a 336-slot cluster) in lockstep when no member is pipelined, reused, or
     // tied to an already-materialized ShuffleQueryStage.
-    if (clusterSlots >= 192) {
+    if (clusterSlots >= 192 && conf.pipelinedHashJoinPolicyEnabled) {
       val wideTarget = math.min(288, ((clusterSlots * 6 / 7) / 8) * 8)
       val fullTarget = math.min(336, (clusterSlots / 8) * 8)
       val eqParent = mutable.HashMap.empty[Int, Int]
