@@ -227,8 +227,24 @@ private[spark] class DiskBlockManager(
     (blockId, getFile(blockId))
   }
 
+  @volatile private[spark] var shmTempDirResolver: String => Option[File] = _
+  private val shmTempSeq = new java.util.concurrent.atomic.AtomicLong(0L)
+
   /** Produces a unique block id and File suitable for storing shuffled intermediate results. */
   def createTempShuffleBlock(): (TempShuffleBlockId, File) = {
+    val resolver = shmTempDirResolver
+    if (resolver != null) {
+      val seq = shmTempSeq.incrementAndGet()
+      val blockId = TempShuffleBlockId(new UUID(Thread.currentThread().threadId(), seq))
+      resolver(blockId.name) match {
+        case Some(shmFile) =>
+          if (permissionChangingRequired) {
+            createWorldReadableFile(shmFile)
+          }
+          return (blockId, shmFile)
+        case None =>
+      }
+    }
     var blockId = TempShuffleBlockId(UUID.randomUUID())
     while (getFile(blockId).exists()) {
       blockId = TempShuffleBlockId(UUID.randomUUID())

@@ -36,6 +36,8 @@ import org.apache.spark.shuffle.api.ShufflePartitionWriter;
 import org.apache.spark.shuffle.api.WritableByteChannelWrapper;
 import org.apache.spark.internal.config.package$;
 import org.apache.spark.shuffle.IndexShuffleBlockResolver;
+import org.apache.spark.shuffle.ShuffleExchangeStore;
+import org.apache.spark.shuffle.ShuffleExchangeStore$;
 import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage;
 
 /**
@@ -58,10 +60,13 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
   private long bytesWrittenToMergedFile = 0L;
 
   private final File outputFile;
+  private final SparkConf sparkConfField;
   private File outputTempFile;
   private FileOutputStream outputFileStream;
   private FileChannel outputFileChannel;
   private BufferedOutputStream outputBufferedFileStream;
+  private ShuffleExchangeStore.InMemoryMapOutputBuffer memBuffer;
+  private final long maxMemMapBytes;
 
   public LocalDiskShuffleMapOutputWriter(
       int shuffleId,
@@ -72,12 +77,77 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
     this.shuffleId = shuffleId;
     this.mapId = mapId;
     this.blockResolver = blockResolver;
+    this.sparkConfField = sparkConf;
     this.bufferSize =
       (int) (long) sparkConf.get(
         package$.MODULE$.SHUFFLE_LOCAL_DISK_FILE_OUTPUT_BUFFER_SIZE()) * 1024;
     this.partitionLengths = new long[numPartitions];
     this.outputFile = blockResolver.getDataFile(shuffleId, mapId);
     this.outputTempFile = null;
+    if (ShuffleExchangeStore$.MODULE$.isConfigured(sparkConf)) {
+      ShuffleExchangeStore store = blockResolver.exchangeStore();
+      this.maxMemMapBytes = store != null ? store.maxMapOutputBytes() : 0L;
+      this.memBuffer =
+        (store != null && store.canStartBuffering(0L)) ? store.createBuffer() : null;
+    } else {
+      this.maxMemMapBytes = 0L;
+      this.memBuffer = null;
+    }
+  }
+
+  public boolean isBufferingInMemory() {
+    return memBuffer != null;
+  }
+
+  public void appendMemoryPartition(
+      int reducePartitionId,
+      ShuffleExchangeStore.InMemoryMapOutputBuffer partBuf) throws IOException {
+    if (reducePartitionId <= lastPartitionId) {
+      throw new IllegalArgumentException("Partitions should be requested in increasing order.");
+    }
+    lastPartitionId = reducePartitionId;
+    long len = partBuf != null ? partBuf.totalBytes() : 0L;
+    partitionLengths[reducePartitionId] = len;
+    if (len <= 0L) {
+      return;
+    }
+    if (memBuffer != null) {
+      if (memBuffer.totalBytes() + len <= maxMemMapBytes) {
+        memBuffer.appendFrom(partBuf);
+        bytesWrittenToMergedFile += len;
+        return;
+      } else {
+        spillMemBufferToDisk();
+      }
+    }
+    ensureTempFile();
+    initStream();
+    partBuf.writeToStream(outputBufferedFileStream);
+    bytesWrittenToMergedFile += len;
+  }
+
+  private void ensureTempFile() {
+    if (outputTempFile == null) {
+      if (ShuffleExchangeStore$.MODULE$.isConfigured(
+          blockResolver != null ? sparkConfField : null)) {
+        outputTempFile = blockResolver.getPreferredTempDataFile(shuffleId, mapId);
+      } else {
+        outputTempFile = blockResolver.createTempFile(outputFile);
+      }
+    }
+  }
+
+  private void spillMemBufferToDisk() throws IOException {
+    if (memBuffer == null) {
+      return;
+    }
+    ensureTempFile();
+    initStream();
+    if (memBuffer.totalBytes() > 0L) {
+      memBuffer.writeToStream(outputBufferedFileStream);
+    }
+    memBuffer.discard();
+    memBuffer = null;
   }
 
   @Override
@@ -86,8 +156,8 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
       throw new IllegalArgumentException("Partitions should be requested in increasing order.");
     }
     lastPartitionId = reducePartitionId;
-    if (outputTempFile == null) {
-      outputTempFile = blockResolver.createTempFile(outputFile);
+    if (memBuffer == null) {
+      ensureTempFile();
     }
     if (outputFileChannel != null) {
       currChannelPosition = outputFileChannel.position();
@@ -99,6 +169,12 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
 
   @Override
   public MapOutputCommitMessage commitAllPartitions(long[] checksums) throws IOException {
+    if (memBuffer != null) {
+      ShuffleExchangeStore.InMemoryMapOutputBuffer toCommit = memBuffer;
+      memBuffer = null;
+      blockResolver.commitToMemoryOrDisk(shuffleId, mapId, partitionLengths, checksums, toCommit);
+      return MapOutputCommitMessage.of(partitionLengths);
+    }
     // Check the position after transferTo loop to see if it is in the right position and raise a
     // exception if it is incorrect. The position will not be increased to the expected length
     // after calling transferTo in kernel version 2.6.32. This issue is described at
@@ -122,6 +198,10 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
 
   @Override
   public void abort(Throwable error) throws IOException {
+    if (memBuffer != null) {
+      memBuffer.discard();
+      memBuffer = null;
+    }
     cleanUp();
     if (outputTempFile != null && outputTempFile.exists() && !outputTempFile.delete()) {
       log.warn("Failed to delete temporary shuffle file at {}",
@@ -176,7 +256,10 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
               " now an output stream has been requested. Should not be using both channels" +
               " and streams to write.");
         }
-        initStream();
+        if (memBuffer == null) {
+          ensureTempFile();
+          initStream();
+        }
         partStream = new PartitionWriterStream(partitionId);
       }
       return partStream;
@@ -190,7 +273,16 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
               " now an output channel has been requested. Should not be using both channels" +
               " and streams to write.");
         }
+        if (memBuffer != null) {
+          if (memBuffer.totalBytes() > 0L) {
+            throw new IllegalStateException("Cannot switch from memory stream to NIO channel.");
+          }
+          memBuffer.discard();
+          memBuffer = null;
+        }
+        ensureTempFile();
         initChannel();
+        currChannelPosition = outputFileChannel.position();
         partChannel = new PartitionWriterChannel(partitionId);
       }
       return Optional.of(partChannel);
@@ -229,6 +321,14 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
     @Override
     public void write(int b) throws IOException {
       verifyNotClosed();
+      if (memBuffer != null) {
+        if (memBuffer.totalBytes() + 1L <= maxMemMapBytes) {
+          memBuffer.write(b);
+          count++;
+          return;
+        }
+        spillMemBufferToDisk();
+      }
       outputBufferedFileStream.write(b);
       count++;
     }
@@ -236,6 +336,14 @@ public class LocalDiskShuffleMapOutputWriter implements ShuffleMapOutputWriter {
     @Override
     public void write(byte[] buf, int pos, int length) throws IOException {
       verifyNotClosed();
+      if (memBuffer != null) {
+        if (memBuffer.totalBytes() + length <= maxMemMapBytes) {
+          memBuffer.write(buf, pos, length);
+          count += length;
+          return;
+        }
+        spillMemBufferToDisk();
+      }
       outputBufferedFileStream.write(buf, pos, length);
       count += length;
     }
