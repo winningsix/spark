@@ -437,7 +437,19 @@ private[spark] class BlockManager(
     }
   }
 
-  override def getLocalDiskDirs: Array[String] = diskBlockManager.localDirsString
+  private def localDirsWithExchangeStore: Array[String] = {
+    if (org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(conf)) {
+      val store = org.apache.spark.shuffle.ShuffleExchangeStore.forBlockManager(this, conf)
+      store.shmHostLocalDirEntry match {
+        case Some(shmEntry) => diskBlockManager.localDirsString :+ shmEntry
+        case None => diskBlockManager.localDirsString
+      }
+    } else {
+      diskBlockManager.localDirsString
+    }
+  }
+
+  override def getLocalDiskDirs: Array[String] = localDirsWithExchangeStore
 
   /**
    * Diagnose the possible cause of the shuffle data corruption by verifying the shuffle checksums
@@ -729,9 +741,17 @@ private[spark] class BlockManager(
 
     // The idFromMaster has just additional topology information. Otherwise, it has the same
     // executor id/host/port of idWithoutTopologyInfo which is not expected to be changed.
+    if (org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(conf)) {
+      val exStore = org.apache.spark.shuffle.ShuffleExchangeStore.forBlockManager(this, conf)
+      if (exStore.hasShmTier) {
+        diskBlockManager.shmTempDirResolver = { blockName =>
+          if (exStore.canUseShmForTemp(0L)) exStore.resolveShmFile(blockName) else None
+        }
+      }
+    }
     val idFromMaster = master.registerBlockManager(
       id,
-      diskBlockManager.localDirsString,
+      localDirsWithExchangeStore,
       maxOnHeapMemory,
       maxOffHeapMemory,
       storageEndpoint)
@@ -743,7 +763,11 @@ private[spark] class BlockManager(
     }
 
     hostLocalDirManager = {
+      val canHostLocalExchangeStore =
+        !org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(conf) ||
+          org.apache.spark.shuffle.ShuffleExchangeStore.forBlockManager(this, conf).hasShmTier
       if ((conf.get(config.SHUFFLE_HOST_LOCAL_DISK_READING_ENABLED) &&
+          canHostLocalExchangeStore &&
           !conf.get(config.SHUFFLE_USE_OLD_FETCH_PROTOCOL)) ||
           Utils.isPushBasedShuffleEnabled(conf, isDriver)) {
         Some(new HostLocalDirManager(
@@ -837,7 +861,7 @@ private[spark] class BlockManager(
   def reregister(): Unit = {
     // TODO: We might need to rate limit re-registering.
     logInfo(log"BlockManager ${MDC(BLOCK_MANAGER_ID, blockManagerId)} re-registering with master")
-    val id = master.registerBlockManager(blockManagerId, diskBlockManager.localDirsString,
+    val id = master.registerBlockManager(blockManagerId, localDirsWithExchangeStore,
       maxOnHeapMemory, maxOffHeapMemory, storageEndpoint, isReRegister = true)
     if (id.executorId != BlockManagerId.INVALID_EXECUTOR_ID) {
       reportAllBlocks()

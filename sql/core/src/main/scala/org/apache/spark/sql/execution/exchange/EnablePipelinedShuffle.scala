@@ -238,6 +238,14 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       } else {
         Set.empty
       }
+    val objectAggKeys: Set[Int] =
+      if (clusterAqeMode) {
+        plan.collectWithSubqueries {
+          case o: org.apache.spark.sql.execution.aggregate.ObjectHashAggregateExec => o
+        }.iterator.flatMap(o => exchangeFrontier(o.child)).toSet
+      } else {
+        Set.empty
+      }
     val smjRegularSmallKeys: Set[Int] =
       if (clusterAqeMode) {
         def smjDirectFrontier(node: SparkPlan): Seq[Int] = node match {
@@ -277,6 +285,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
         !unionReaderKeys.contains(exchange.pipelinedReuseKey) &&
         !smjRegularSmallKeys.contains(exchange.pipelinedReuseKey) &&
+        !objectAggKeys.contains(exchange.pipelinedReuseKey) &&
         !(exchange.outputPartitioning.numPartitions > 1 &&
           clusterReusedKeys.contains(exchange.pipelinedReuseKey)) &&
         !exchange.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true))
