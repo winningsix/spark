@@ -390,7 +390,7 @@ class StreamingShuffleReader[K, C](
               }
             }
             if (!receiveSession.isDiscoveryFinished && !shouldStop) {
-              Thread.sleep(10)
+              tracker.awaitLocationUpdate(streamingShuffleHandle.shuffleId, 10L)
               retryCount += 1
               if (retryCount % 100 == 0) {
                 logInfo(log"Still attempting to get shuffle writer locations." +
@@ -399,7 +399,6 @@ class StreamingShuffleReader[K, C](
                     totalNumShuffleWriters.get())} shuffle writers")
               }
             }
-          }
         }
         if (!shouldStop) receiveSession.awaitConnections()
       } catch {
