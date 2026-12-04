@@ -373,6 +373,26 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val expandStages = mutable.HashSet.empty[Int]
     val smallWindowStages = mutable.HashSet.empty[Int]
     val finalAggStages = mutable.HashSet.empty[Int]
+    val stageBroadcastBytes = mutable.HashMap.empty[Int, Long]
+    val stagePartitionedBytes = mutable.HashMap.empty[Int, Long]
+    val numExecutors = SparkContext.getActive.map { sc =>
+      val coresPerExec = sc.conf.getInt("spark.executor.cores", 1).max(1)
+      (clusterSlots / coresPerExec).max(1)
+    }.getOrElse(1)
+    val execMemBudgetBytes: Long = if (conf.pipelinedHashJoinPolicyEnabled) {
+      val execMemMiB = SparkEnv.get.conf.getSizeAsMb("spark.executor.memory", "1024m")
+      val memFraction = SparkEnv.get.conf.getDouble("spark.memory.fraction", 0.6)
+      (execMemMiB.toDouble * 1024.0 * 1024.0 * memFraction * 0.80).toLong
+    } else {
+      Long.MaxValue
+    }
+    def safeLogicalBytes(p: SparkPlan): Long = {
+      p.logicalLink.map { lp =>
+        val est = lp.stats.sizeInBytes
+        if (est <= 0 || est >= conf.defaultSizeInBytes) 0L
+        else est.min(BigInt(Long.MaxValue / 4)).toLong
+      }.getOrElse(0L)
+    }
 
     // Assign stage ids by walking exchange boundaries. A stage is the plan root, a subquery
     // root, a broadcast build or an exchange's child; an exchange edge connects its producer
@@ -447,10 +467,25 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       case other =>
         other match {
           case e: ExpandExec if e.projections.size >= 6 => expandStages += stage
-          case w: WindowExec if w.partitionSpec.nonEmpty && w.partitionSpec.size <= 2 =>
-            smallWindowStages += stage
+          case w: WindowExec =>
+            if (w.partitionSpec.nonEmpty && w.partitionSpec.size <= 2) {
+              smallWindowStages += stage
+            }
+            val wBytes = safeLogicalBytes(w.child) / numExecutors
+            stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + wBytes
           case a: HashAggregateExec if a.requiredChildDistributionExpressions.isDefined =>
             finalAggStages += stage
+            val aBytes = (safeLogicalBytes(a.child) / numExecutors).min(256L * 1024 * 1024)
+            stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + aBytes
+          case bhj: BroadcastHashJoinExec =>
+            val bp = if (bhj.buildSide == BuildLeft) bhj.left else bhj.right
+            val bBytes = safeLogicalBytes(bp).min(conf.autoBroadcastJoinThreshold.max(0L))
+            stageBroadcastBytes(stage) = stageBroadcastBytes.getOrElse(stage, 0L) + bBytes
+          case shj: ShuffledHashJoinExec =>
+            val bp = if (shj.buildSide == BuildLeft) shj.left else shj.right
+            val sBytes = ((safeLogicalBytes(bp).toDouble * 2.0) / numExecutors).toLong
+              .min(512L * 1024 * 1024)
+            stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + sBytes
           case _ =>
         }
         other.children.foreach(visit(_, stage, depth, inSubquery))
@@ -626,12 +661,16 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           val allStages = (merged ++ es.map(_.consumer)).distinct
           val total = allStages.iterator
             .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum
+          val groupExecStateBytes = allStages.iterator.map { s =>
+            stageBroadcastBytes.getOrElse(s, 0L) + stagePartitionedBytes.getOrElse(s, 0L)
+          }.sum
+          val fitsMemoryBudget = groupExecStateBytes <= execMemBudgetBytes
           val capForPref = if (canResize && prefTasks != es.head.consumerTasks) {
             elasticCap
           } else {
             budget
           }
-          if (total <= capForPref) {
+          if (total <= capForPref && fitsMemoryBudget) {
             kept += key
             if (canResize && prefTasks != es.head.consumerTasks) {
               elasticWidths(key) = prefTasks
@@ -644,7 +683,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
               readerTasks(e.consumer) = math.min(Int.MaxValue.toLong, w).toInt
             }
             stages.tail.foreach(s => parent(find(s)) = find(stages.head))
-          } else if (canResize && supportsElasticCap) {
+          } else if (canResize && supportsElasticCap && fitsMemoryBudget) {
             val consumerStage = es.head.consumer
             val otherTotal = allStages.iterator.filter(_ != consumerStage)
               .map(s => widths.get(s).map(_.toLong).getOrElse(1L)).sum

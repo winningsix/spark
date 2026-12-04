@@ -275,6 +275,11 @@ private[spark] abstract class StreamingShuffleOutputTracker(conf: SparkConf) ext
   /** Whether the driver still owns the shuffle's lifecycle state. */
   def containsShuffle(shuffleId: Int): Boolean
 
+  /** Wait up to `timeoutMs` for a new writer location update on `shuffleId`. */
+  def awaitLocationUpdate(shuffleId: Int, timeoutMs: Long): Unit = {
+    if (timeoutMs > 0) Thread.sleep(timeoutMs)
+  }
+
   def registerReceiveEndpoint(executorId: String, endpoint: RpcEndpointRef): Boolean
 
   def markInboxDrainReady(executorId: String, id: StreamingShuffleReceiveInboxId): Unit
@@ -406,6 +411,9 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
     // Either way, no orphan remains. See registerShuffleWriterTask.
     shuffleInfos.remove(shuffleId)
     taskLocations.remove(shuffleId)
+    Option(masterUpdateLocks.remove(shuffleId)).foreach { lock =>
+      lock.synchronized { lock.notifyAll() }
+    }
     receiveCoordinator.unregisterShuffle(shuffleId)
   }
 
@@ -473,6 +481,15 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
   private val PoisonPill =
     GetAllStreamingShuffleTaskLocationsMasterMessage(-99, null)
 
+  private val masterUpdateLocks = new ConcurrentHashMap[Int, Object]()
+
+  override def awaitLocationUpdate(shuffleId: Int, timeoutMs: Long): Unit = {
+    if (timeoutMs > 0) {
+      val lock = masterUpdateLocks.computeIfAbsent(shuffleId, _ => new Object)
+      lock.synchronized { lock.wait(timeoutMs) }
+    }
+  }
+
   override def registerShuffleWriterTask(
       shuffleId: Int,
       mapId: Long,
@@ -525,6 +542,9 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
         log"Shuffle ${MDC(LogKeys.SHUFFLE_ID, shuffleId)} was unregistered " +
           log"during registration of writer task ${MDC(LogKeys.MAP_ID, mapId)}")
     } else {
+      Option(masterUpdateLocks.get(shuffleId)).foreach { lock =>
+        lock.synchronized { lock.notifyAll() }
+      }
       maybeScheduleLocationPush(shuffleId)
     }
     registered
@@ -657,7 +677,15 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
       if (response.shuffleTaskLocations.size >= cachedSize) {
         availableLocationCache.put(
           shuffleId, CachedAvailableLocations(Some(response), System.nanoTime()))
+        refreshLock.notifyAll()
       }
+    }
+  }
+
+  override def awaitLocationUpdate(shuffleId: Int, timeoutMs: Long): Unit = {
+    if (timeoutMs > 0) {
+      val refreshLock = availableLocationRefreshLocks.computeIfAbsent(shuffleId, _ => new Object)
+      refreshLock.synchronized { refreshLock.wait(timeoutMs) }
     }
   }
 

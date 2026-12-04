@@ -265,11 +265,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
     }
   }
 
-  private case class SizedLeaf(
-      output: Seq[AttributeReference],
-      bytes: BigInt) extends LeafNode {
-    override def computeStats(): Statistics = Statistics(sizeInBytes = bytes)
-  }
+  import AQEEnablePipelinedShuffleRuleSuite.SizedLeaf
 
   test("widened runtime bloom filter requires selective creation filter under AQE") {
     withSQLConf(
@@ -577,5 +573,187 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         }
       }
     }
+  }
+
+  test("SimplifyOuterJoinBelowAggregate converts null-rejecting post-agg outer join only") {
+    withTempView("lo_a", "lo_b") {
+      spark.sql("SELECT * FROM VALUES (1L, 10L), (2L, 20L), (3L, 30L) AS t(k, va)")
+        .createOrReplaceTempView("lo_a")
+      spark.sql("SELECT * FROM VALUES (1L, 5L), (1L, 8L), (2L, null) AS t(k, vb)")
+        .createOrReplaceTempView("lo_b")
+
+      val qReject =
+        "SELECT a.k, count(b.vb) c FROM lo_a a LEFT JOIN lo_b b ON a.k = b.k " +
+          "GROUP BY a.k HAVING count(b.vb) > 0 ORDER BY a.k"
+      val qKeep =
+        "SELECT a.k, count(*) c FROM lo_a a LEFT JOIN lo_b b ON a.k = b.k " +
+          "GROUP BY a.k HAVING count(*) > 0 ORDER BY a.k"
+
+      var expReject: Seq[org.apache.spark.sql.Row] = Nil
+      var expKeep: Seq[org.apache.spark.sql.Row] = Nil
+      withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
+        expReject = spark.sql(qReject).collect().toSeq
+        expKeep = spark.sql(qKeep).collect().toSeq
+      }
+      withSQLConf(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
+        val dfReject = spark.sql(qReject)
+        assert(!dfReject.queryExecution.optimizedPlan.treeString.contains("LeftOuter"))
+        assert(dfReject.collect().toSeq === expReject)
+
+        val dfKeep = spark.sql(qKeep)
+        assert(dfKeep.queryExecution.optimizedPlan.treeString.contains("LeftOuter"))
+        assert(dfKeep.collect().toSeq === expKeep)
+      }
+    }
+  }
+
+  test("PushSelectiveSemiJoinThroughAggregate prunes grouped and correlated aggregates") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10m") {
+      val cSk = AttributeReference("sr_cust", LongType)()
+      val sSk = AttributeReference("sr_store", LongType)()
+      val amt = AttributeReference("sr_amt", LongType)()
+      val sSk2 = AttributeReference("sr_store2", LongType)()
+      val amt2 = AttributeReference("sr_amt2", LongType)()
+      val dimSk = AttributeReference("s_store_sk", LongType)()
+      val dimState = AttributeReference("s_state", org.apache.spark.sql.types.StringType)()
+
+      val sr1 = SizedLeaf(Seq(cSk, sSk, amt), BigInt(256L * 1024 * 1024))
+      val sr2 = SizedLeaf(Seq(sSk2, amt2), BigInt(256L * 1024 * 1024))
+      val sum1 = Alias(
+        org.apache.spark.sql.catalyst.expressions.aggregate.Sum(amt).toAggregateExpression(),
+        "ctr1_tot")()
+      val sum2 = Alias(
+        org.apache.spark.sql.catalyst.expressions.aggregate.Sum(amt2).toAggregateExpression(),
+        "ctr2_tot")()
+      val ctr1 = Aggregate(Seq(cSk, sSk), Seq(cSk, sSk, sum1), sr1)
+      val ctr2 = Aggregate(Seq(sSk2), Seq(sSk2, sum2), sr2)
+      val dimId = AttributeReference("s_id_str", org.apache.spark.sql.types.StringType)()
+      val dim = Project(
+        Seq(dimSk),
+        Filter(
+          EqualTo(dimState, Literal("TN")),
+          SizedLeaf(Seq(dimId, dimSk, dimState), BigInt(64L * 1024))))
+
+      val j12 = Join(ctr1, ctr2, Inner, Some(EqualTo(sSk, sSk2)), JoinHint.NONE)
+      val top = Join(j12, dim, Inner, Some(EqualTo(sSk, dimSk)), JoinHint.NONE)
+      val rewritten =
+        org.apache.spark.sql.catalyst.optimizer.PushSelectiveSemiJoinThroughAggregate(top)
+      val semiJoins = rewritten.collect { case j: Join if j.joinType == LeftSemi => j }
+      assert(semiJoins.size === 2, rewritten.treeString)
+      semiJoins.foreach { sj =>
+        val Some(EqualTo(lk, rk)) = sj.condition
+        assert(lk.dataType === rk.dataType)
+      }
+    }
+  }
+
+  test("FusePairedSemiAntiWitness fuses paired EXISTS and NOT EXISTS witness scans") {
+    withTempPath { dir =>
+      withTempView("w_li", "w_ord", "w_sup") {
+        val p = dir.getCanonicalPath
+        spark.sql(
+          """SELECT * FROM VALUES
+            |  (1L, 10L, 2, 1),
+            |  (1L, 10L, 2, 1),
+            |  (1L, 20L, 1, 2),
+            |  (2L, 10L, 2, 1),
+            |  (2L, 30L, 3, 1),
+            |  (3L, 10L, 2, 1),
+            |  (4L, 10L, 2, 1),
+            |  (4L, 20L, 1, 2)
+            |AS t(l_orderkey, l_suppkey, l_receipt, l_commit)
+            |UNION ALL
+            |SELECT id + 100L, 99L, 1, 2 FROM range(0, 500)""".stripMargin
+        ).write.parquet(s"$p/li")
+        spark.sql("SELECT * FROM VALUES (1L, 'F'), (2L, 'F'), (3L, 'F'), (4L, 'O') AS t(ok, st)")
+          .write.parquet(s"$p/ord")
+        spark.sql("SELECT * FROM VALUES (10L, 'S10', 'UK'), (20L, 'S20', 'US') AS t(sk, sn, nat)")
+          .write.parquet(s"$p/sup")
+
+        spark.read.parquet(s"$p/li").createOrReplaceTempView("w_li")
+        spark.read.parquet(s"$p/ord").createOrReplaceTempView("w_ord")
+        spark.read.parquet(s"$p/sup").createOrReplaceTempView("w_sup")
+
+        val q =
+          """SELECT sn, count(*) AS cnt
+            |FROM w_sup, w_li l1, w_ord
+            |WHERE sk = l1.l_suppkey
+            |  AND ok = l1.l_orderkey
+            |  AND st = 'F'
+            |  AND nat = 'UK'
+            |  AND l1.l_receipt > l1.l_commit
+            |  AND EXISTS (
+            |    SELECT 1 FROM w_li l2
+            |    WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey)
+            |  AND NOT EXISTS (
+            |    SELECT 1 FROM w_li l3
+            |    WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey
+            |      AND l3.l_receipt > l3.l_commit)
+            |GROUP BY sn""".stripMargin
+
+        var expected: Seq[org.apache.spark.sql.Row] = Nil
+        withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
+          expected = spark.sql(q).collect().toSeq
+        }
+        withSQLConf(
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1") {
+          val df = spark.sql(q)
+          assert(df.collect().toSeq === expected)
+        }
+
+        // Also verify structural rewrite when fact tables exceed 512MB/8x ratio
+        withSQLConf(
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
+          val lk = AttributeReference("lk", LongType)()
+          val lv = AttributeReference("lv", LongType)()
+          val sn = AttributeReference("sn", org.apache.spark.sql.types.StringType)()
+          val cand = SizedLeaf(Seq(sn, lk, lv), BigInt(1L * 1024 * 1024 * 1024))
+
+          val rk1 = AttributeReference("rk", LongType)()
+          val rv1 = AttributeReference("rv", LongType)()
+          val rc1 = AttributeReference("rc", IntegerType)()
+          val cm1 = AttributeReference("cm", IntegerType)()
+          val base1 = SizedLeaf(Seq(rk1, rv1, rc1, cm1), BigInt(64L * 1024 * 1024 * 1024))
+          val rk2 = rk1.newInstance()
+          val rv2 = rv1.newInstance()
+          val rc2 = rc1.newInstance()
+          val cm2 = cm1.newInstance()
+          val base2 = SizedLeaf(Seq(rk2, rv2, rc2, cm2), BigInt(64L * 1024 * 1024 * 1024))
+
+          val semi = Join(
+            cand,
+            Project(Seq(rk1, rv1), base1),
+            LeftSemi,
+            Some(And(EqualTo(lk, rk1), Not(EqualTo(lv, rv1)))),
+            JoinHint.NONE)
+          val anti = Join(
+            semi,
+            Project(Seq(rk2, rv2), Filter(GreaterThan(rc2, cm2), base2)),
+            org.apache.spark.sql.catalyst.plans.LeftAnti,
+            Some(And(EqualTo(lk, rk2), Not(EqualTo(lv, rv2)))),
+            JoinHint.NONE)
+          val fused = org.apache.spark.sql.catalyst.optimizer.FusePairedSemiAntiWitness(anti)
+          assert(fused.treeString.contains("_max_bad"), fused.treeString)
+          assert(!fused.treeString.contains("LeftAnti"), fused.treeString)
+        }
+      }
+    }
+  }
+}
+
+object AQEEnablePipelinedShuffleRuleSuite {
+  case class SizedLeaf(
+      output: Seq[AttributeReference],
+      bytes: BigInt) extends LeafNode {
+    override def computeStats(): Statistics = Statistics(sizeInBytes = bytes)
   }
 }

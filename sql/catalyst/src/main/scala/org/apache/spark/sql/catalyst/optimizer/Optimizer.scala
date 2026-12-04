@@ -292,6 +292,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CheckCartesianProducts),
     Batch("RewriteSubquery", Once,
       RewritePredicateSubquery,
+      SimplifyOuterJoinBelowAggregate,
       NullPropagation,
       PushPredicateThroughJoin,
       LimitPushDown,
@@ -301,7 +302,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RemoveNoopOperators,
       DeduplicateSemiAntiRight,
       PushBroadcastBelowShuffleJoin,
-      EagerAggregateBeforeJoin),
+      EagerAggregateBeforeJoin,
+      PushSelectiveSemiJoinThroughAggregate,
+      PushSelectiveInnerBelowSemiAnti,
+      FusePairedSemiAntiWitness),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
@@ -4479,5 +4483,541 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
     val outerAgg = Aggregate(substGrouping, newResults, newJoin)
     outerAgg.setTagValue(PRE_AGG_DONE, true)
     Some(outerAgg)
+  }
+}
+
+/**
+ * Simplifies `LeftOuter` / `RightOuter` to `Inner` below an `Aggregate` + `Filter` when a post-
+ * aggregation predicate rejects groups whose nullable join side produced all-null inputs
+ * (Galindo-Legaria & Joshi, SIGMOD 2001). For example, `HAVING COUNT(r.x) > 0` or
+ * `HAVING SUM(r.x) > c` evaluates to `false`/`null` on any unmatched outer group.
+ */
+object SimplifyOuterJoinBelowAggregate extends Rule[LogicalPlan] with PredicateHelper {
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
+      return plan
+    }
+    plan.transformUpWithSubqueries {
+      case f @ Filter(
+          cond,
+          agg @ Aggregate(groupExprs, aggExprs, aggChild, _)) if groupExprs.nonEmpty =>
+        extractOuterJoin(aggChild) match {
+          case Some((j, nullAttrs, rebuildChild)) =>
+            val unmatchedMap = collectUnmatchedGroupValues(aggExprs, nullAttrs)
+            if (unmatchedMap.nonEmpty && rejectsUnmatchedGroup(cond, unmatchedMap)) {
+              f.copy(child = agg.copy(child = rebuildChild(j.copy(joinType = Inner))))
+            } else {
+              f
+            }
+          case None => f
+        }
+    }
+  }
+
+  private def extractOuterJoin(
+      p: LogicalPlan): Option[(Join, AttributeSet, Join => LogicalPlan)] = p match {
+    case j @ Join(left, right, jt @ (LeftOuter | RightOuter), _, _) =>
+      val nullAttrs = if (jt == LeftOuter) right.outputSet else left.outputSet
+      Some((j, nullAttrs, identity))
+    case proj @ Project(ps, j @ Join(left, right, jt @ (LeftOuter | RightOuter), _, _))
+        if ps.forall(_.isInstanceOf[Attribute]) =>
+      val nullAttrs = if (jt == LeftOuter) right.outputSet else left.outputSet
+      Some((j, nullAttrs, newJ => proj.copy(child = newJ)))
+    case _ => None
+  }
+
+  private def evalWhenAllNull(e: Expression, nullAttrs: AttributeSet): Option[Any] = {
+    if (e.references.isEmpty || !e.references.subsetOf(nullAttrs) || !e.deterministic ||
+        SubqueryExpression.hasSubquery(e)) {
+      return None
+    }
+    val subst = e.transformDown {
+      case a: Attribute if nullAttrs.contains(a) => Literal.create(null, a.dataType)
+    }
+    val folded = ConstantFolding(Project(Seq(Alias(subst, "v")()), OneRowRelation()))
+      .asInstanceOf[Project].projectList.head.asInstanceOf[Alias].child
+    if (folded.foldable) Some(folded.eval()) else None
+  }
+
+  private def collectUnmatchedGroupValues(
+      aggExprs: Seq[NamedExpression],
+      nullAttrs: AttributeSet): Map[ExprId, Literal] = {
+    aggExprs.flatMap {
+      case a @ Alias(ae: AggregateExpression, _)
+          if !ae.isDistinct && ae.filter.isEmpty && ae.mode == Complete =>
+        ae.aggregateFunction match {
+          case Count(children)
+              if children.exists(c => evalWhenAllNull(c, nullAttrs).contains(null)) =>
+            Some(a.exprId -> Literal(0L))
+          case Sum(c, _) if evalWhenAllNull(c, nullAttrs).contains(null) =>
+            Some(a.exprId -> Literal.create(null, ae.dataType))
+          case Average(c, _) if evalWhenAllNull(c, nullAttrs).contains(null) =>
+            Some(a.exprId -> Literal.create(null, ae.dataType))
+          case Min(c) if evalWhenAllNull(c, nullAttrs).contains(null) =>
+            Some(a.exprId -> Literal.create(null, ae.dataType))
+          case Max(c) if evalWhenAllNull(c, nullAttrs).contains(null) =>
+            Some(a.exprId -> Literal.create(null, ae.dataType))
+          case _ => None
+        }
+      case _ => None
+    }.toMap
+  }
+
+  private def rejectsUnmatchedGroup(
+      cond: Expression,
+      unmatchedMap: Map[ExprId, Literal]): Boolean = {
+    splitConjunctivePredicates(cond).exists { pred =>
+      pred.deterministic &&
+        !SubqueryExpression.hasSubquery(pred) &&
+        pred.references.nonEmpty &&
+        pred.references.forall(r => unmatchedMap.contains(r.exprId)) && {
+          val subst = pred.transformDown {
+            case a: Attribute if unmatchedMap.contains(a.exprId) => unmatchedMap(a.exprId)
+          }
+          val folded = ConstantFolding(Project(Seq(Alias(subst, "p")()), OneRowRelation()))
+            .asInstanceOf[Project].projectList.head.asInstanceOf[Alias].child
+          folded.foldable && {
+            val v = folded.eval()
+            v == null || v == java.lang.Boolean.FALSE
+          }
+        }
+    }
+  }
+}
+
+/**
+ * Pushes a `LeftSemi` key filter derived from a selective broadcastable dimension join down
+ * through grouped `Aggregate` nodes (including correlated subquery aggregates connected by
+ * equi-join keys, such as `ctr1` and `ctr2` in TPC-DS Q1 / Q30 / Q81) whenever the dimension
+ * equates to a grouping attribute (Lazy / Semi-Join Pre-Pruning, SIGMOD 2001).
+ */
+object PushSelectiveSemiJoinThroughAggregate
+  extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
+  private val SEMI_PUSHED_KEYS = TreeNodeTag[Set[ExprId]]("semi_pushed_agg_group_keys")
+  private val MIN_AGG_INPUT_BYTES = BigInt(64L * 1024 * 1024)
+
+  private def isSelectiveBroadcastDim(p: LogicalPlan, bcThreshold: BigInt): Boolean = {
+    p.output.nonEmpty &&
+      p.output.length <= 6 &&
+      !p.exists {
+        case _: Aggregate | _: Window | _: Join => true
+        case _ => false
+      } &&
+      planFilterSelectivity(p) <= 0.25 &&
+      pipelinedPolicyByteEstimate(p, conf) <= bcThreshold
+  }
+
+  private def refreshPlanExprIds(
+      p: LogicalPlan,
+      key: Attribute): Option[(LogicalPlan, Attribute)] = {
+    val idx = p.output.indexWhere(_.exprId == key.exprId)
+    if (idx < 0) return None
+    val deduped = org.apache.spark.sql.catalyst.analysis.DeduplicateRelations(
+      Join(p, p, Inner, None, JoinHint.NONE))
+    deduped match {
+      case Join(_, freshRight, _, _, _)
+          if idx < freshRight.output.length &&
+            freshRight.output(idx).dataType == key.dataType =>
+        Some((freshRight, freshRight.output(idx)))
+      case _ => None
+    }
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
+      return plan
+    }
+    val bcThreshold = BigInt(conf.autoBroadcastJoinThreshold.max(0L))
+    if (bcThreshold <= 0) return plan
+
+    plan.transformUpWithSubqueries {
+      case j @ Join(left, right, jt @ (Inner | LeftSemi), Some(cond), _) =>
+        val eqs = splitConjunctivePredicates(cond).collect {
+          case EqualTo(a: Attribute, b: Attribute) => (a, b)
+        }
+        if (isSelectiveBroadcastDim(right, bcThreshold)) {
+          var newLeft = left
+          eqs.foreach {
+            case (a, b) if newLeft.outputSet.contains(a) && right.outputSet.contains(b) =>
+              newLeft = pushSemiIntoSubtree(newLeft, a, right, b)
+            case (a, b) if right.outputSet.contains(a) && newLeft.outputSet.contains(b) =>
+              newLeft = pushSemiIntoSubtree(newLeft, b, right, a)
+            case _ =>
+          }
+          if (newLeft eq left) j else j.copy(left = newLeft)
+        } else if (jt == Inner && isSelectiveBroadcastDim(left, bcThreshold)) {
+          var newRight = right
+          eqs.foreach {
+            case (a, b) if left.outputSet.contains(a) && newRight.outputSet.contains(b) =>
+              newRight = pushSemiIntoSubtree(newRight, b, left, a)
+            case (a, b) if newRight.outputSet.contains(a) && left.outputSet.contains(b) =>
+              newRight = pushSemiIntoSubtree(newRight, a, left, b)
+            case _ =>
+          }
+          if (newRight eq right) j else j.copy(right = newRight)
+        } else {
+          j
+        }
+    }
+  }
+
+  private def pushSemiIntoSubtree(
+      node: LogicalPlan,
+      targetAttr: Attribute,
+      dimPlan: LogicalPlan,
+      dimKey: Attribute): LogicalPlan = {
+    if (!node.outputSet.contains(targetAttr) ||
+        !org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(targetAttr.dataType)) {
+      return node
+    }
+    node match {
+      case p @ Project(ps, child) =>
+        val underlying = ps.collectFirst {
+          case a: Attribute if a.exprId == targetAttr.exprId => a
+          case Alias(src: Attribute, _) if ps.exists(_.exprId == targetAttr.exprId) &&
+            ps.find(_.exprId == targetAttr.exprId).exists {
+              case Alias(s: Attribute, _) => s.exprId == src.exprId
+              case _ => false
+            } => src
+        }
+        underlying match {
+          case Some(src) =>
+            val nc = pushSemiIntoSubtree(child, src, dimPlan, dimKey)
+            if (nc eq child) p else p.copy(child = nc)
+          case None => p
+        }
+      case f @ Filter(_, child) =>
+        val nc = pushSemiIntoSubtree(child, targetAttr, dimPlan, dimKey)
+        if (nc eq child) f else f.copy(child = nc)
+      case j @ Join(jl, jr, Inner, Some(jCond), _) =>
+        val eqPairs = splitConjunctivePredicates(jCond).collect {
+          case EqualTo(x: Attribute, y: Attribute) => (x, y)
+        }
+        val equivAttrs = scala.collection.mutable.LinkedHashSet[Attribute](targetAttr)
+        var changed = true
+        while (changed) {
+          changed = false
+          eqPairs.foreach { case (x, y) =>
+            if (equivAttrs.exists(_.semanticEquals(x)) &&
+                !equivAttrs.exists(_.semanticEquals(y))) {
+              equivAttrs += y
+              changed = true
+            } else if (equivAttrs.exists(_.semanticEquals(y)) &&
+                !equivAttrs.exists(_.semanticEquals(x))) {
+              equivAttrs += x
+              changed = true
+            }
+          }
+        }
+        var nl = jl
+        var nr = jr
+        equivAttrs.foreach { a =>
+          if (nl.outputSet.contains(a)) nl = pushSemiIntoSubtree(nl, a, dimPlan, dimKey)
+          if (nr.outputSet.contains(a)) nr = pushSemiIntoSubtree(nr, a, dimPlan, dimKey)
+        }
+        if ((nl eq jl) && (nr eq jr)) j else j.copy(left = nl, right = nr)
+      case j @ Join(jl, jr, LeftOuter, Some(jCond), _) if jl.outputSet.contains(targetAttr) =>
+        val nl = pushSemiIntoSubtree(jl, targetAttr, dimPlan, dimKey)
+        val rightEquiv = splitConjunctivePredicates(jCond).collect {
+          case EqualTo(x: Attribute, y: Attribute)
+              if x.semanticEquals(targetAttr) && jr.outputSet.contains(y) => y
+          case EqualTo(x: Attribute, y: Attribute)
+              if y.semanticEquals(targetAttr) && jr.outputSet.contains(x) => x
+        }
+        var nr = jr
+        rightEquiv.foreach { ry => nr = pushSemiIntoSubtree(nr, ry, dimPlan, dimKey) }
+        if ((nl eq jl) && (nr eq jr)) j else j.copy(left = nl, right = nr)
+      case agg @ Aggregate(groupExprs, aggExprs, aggChild, _) =>
+        val groupAttrOpt = aggExprs.find(_.exprId == targetAttr.exprId).flatMap {
+          case a: Attribute if groupExprs.exists(_.semanticEquals(a)) => Some(a)
+          case Alias(g: Attribute, _) if groupExprs.exists(_.semanticEquals(g)) => Some(g)
+          case _ => None
+        }
+        groupAttrOpt match {
+          case Some(gAttr) =>
+            val deeper = pushSemiIntoSubtree(aggChild, gAttr, dimPlan, dimKey)
+            if (!(deeper eq aggChild)) {
+              val res = agg.copy(child = deeper)
+              res.copyTagsFrom(agg)
+              res
+            } else {
+              val pushed = agg.getTagValue(SEMI_PUSHED_KEYS).getOrElse(Set.empty)
+              if (!pushed.contains(gAttr.exprId) &&
+                  aggChild.stats.sizeInBytes >= MIN_AGG_INPUT_BYTES) {
+                refreshPlanExprIds(dimPlan, dimKey) match {
+                  case Some((freshDim, freshKey)) =>
+                    val distinctDim = Aggregate(Seq(freshKey), Seq(freshKey), freshDim)
+                    val semiChild = Join(
+                      aggChild, distinctDim, LeftSemi,
+                      Some(EqualTo(gAttr, freshKey)), JoinHint.NONE)
+                    val res = agg.copy(child = semiChild)
+                    res.copyTagsFrom(agg)
+                    res.setTagValue(SEMI_PUSHED_KEYS, pushed + gAttr.exprId)
+                    res
+                  case None => agg
+                }
+              } else {
+                agg
+              }
+            }
+          case None => agg
+        }
+      case _ => node
+    }
+  }
+}
+
+/**
+ * Pushes selective or pure-key `Inner` joins down into the preserved left spine of a `LeftSemi` /
+ * `LeftAnti` chain over a large fact table (e.g. pushing `supplier JOIN nation('UK')` and
+ * `orders('F')` below `LeftAnti(LeftSemi(l1, l2), l3)` in TPC-H Q21), shrinking the candidate set
+ * before evaluating existence subqueries.
+ */
+object PushSelectiveInnerBelowSemiAnti
+  extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
+  private val MIN_CORE_BYTES = BigInt(512L * 1024 * 1024)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
+      return plan
+    }
+    plan.transformUpWithSubqueries {
+      case j @ Join(left, right, Inner, Some(cond), JoinHint.NONE) =>
+        tryPushSide(left, right, cond, filterOnLeft = true)
+          .orElse(tryPushSide(right, left, cond, filterOnLeft = false))
+          .getOrElse(j)
+    }
+  }
+
+  private def extractSemiAntiCore(
+      p: LogicalPlan): Option[(LogicalPlan, BigInt)] = p match {
+    case Project(ps, child) if ps.forall(_.isInstanceOf[Attribute]) =>
+      extractSemiAntiCore(child)
+    case Join(jl, jr, LeftSemi | LeftAnti, Some(_), JoinHint.NONE) =>
+      val rBytes = pipelinedPolicyByteEstimate(jr, conf)
+      extractSemiAntiCore(jl) match {
+        case Some((core, maxR)) => Some((core, maxR.max(rBytes)))
+        case None => Some((jl, rBytes))
+      }
+    case _ => None
+  }
+
+  private def isEligibleFilterSide(p: LogicalPlan, maxSemiRightBytes: BigInt): Boolean = {
+    !p.exists {
+      case _: Aggregate | _: Window => true
+      case Join(_, _, LeftSemi | LeftAnti, _, _) => true
+      case _ => false
+    } && {
+      val est = pipelinedPolicyByteEstimate(p, conf)
+      est * 4 <= maxSemiRightBytes &&
+        (planFilterSelectivity(p) < 0.5 || p.output.length == 1)
+    }
+  }
+
+  private def tryPushSide(
+      filterSide: LogicalPlan,
+      chainSide: LogicalPlan,
+      cond: Expression,
+      filterOnLeft: Boolean): Option[LogicalPlan] = {
+    val conjuncts = splitConjunctivePredicates(cond)
+    val pureEqui = conjuncts.nonEmpty && conjuncts.forall {
+      case EqualTo(a: Attribute, b: Attribute) =>
+        (filterSide.outputSet.contains(a) && chainSide.outputSet.contains(b)) ||
+          (chainSide.outputSet.contains(a) && filterSide.outputSet.contains(b))
+      case _ => false
+    }
+    if (!pureEqui) return None
+    extractSemiAntiCore(chainSide).flatMap { case (core, maxSemiRightBytes) =>
+      if (core.stats.sizeInBytes < MIN_CORE_BYTES ||
+          !isEligibleFilterSide(filterSide, maxSemiRightBytes)) {
+        None
+      } else {
+        val chainRefs = cond.references.intersect(chainSide.outputSet)
+        if (!chainRefs.subsetOf(core.outputSet)) {
+          None
+        } else {
+          val desiredOut = if (filterOnLeft) {
+            filterSide.output ++ chainSide.output
+          } else {
+            chainSide.output ++ filterSide.output
+          }
+          val pushed = pushIntoChain(chainSide, filterSide, cond, filterOnLeft, chainRefs)
+          if (pushed.output == desiredOut) Some(pushed) else Some(Project(desiredOut, pushed))
+        }
+      }
+    }
+  }
+
+  private def pushIntoChain(
+      node: LogicalPlan,
+      filterSide: LogicalPlan,
+      cond: Expression,
+      filterOnLeft: Boolean,
+      requiredCoreAttrs: AttributeSet): LogicalPlan = node match {
+    case Project(ps, child) if ps.forall(_.isInstanceOf[Attribute]) =>
+      val pushedChild = pushIntoChain(child, filterSide, cond, filterOnLeft, requiredCoreAttrs)
+      val neededFromChild = (ps ++ filterSide.output ++ requiredCoreAttrs.toSeq)
+        .distinct.filter(pushedChild.outputSet.contains)
+      Project(neededFromChild, pushedChild)
+    case j @ Join(jl, jr, LeftSemi | LeftAnti, Some(sCond), JoinHint.NONE)
+        if extractSemiAntiCore(j).isDefined =>
+      val extraRefs = sCond.references.intersect(jl.outputSet)
+      val pushedLeft = pushIntoChain(
+        jl, filterSide, cond, filterOnLeft, requiredCoreAttrs ++ extraRefs)
+      j.copy(left = pushedLeft)
+    case core =>
+      if (filterOnLeft) {
+        Join(filterSide, core, Inner, Some(cond), JoinHint.NONE)
+      } else {
+        Join(core, filterSide, Inner, Some(cond), JoinHint.NONE)
+      }
+  }
+}
+
+/**
+ * Fuses a paired `EXISTS` (`LeftSemi`) + `NOT EXISTS` (`LeftAnti`) unequal-witness subquery pair
+ * over the same base relation (Bellamkonda et al., VLDB 2009, e.g. `l2` and `l3` in TPC-H Q21)
+ * into a single streaming `Inner` `ShuffledHashJoin(BuildLeft)` + `MAX(extra_cond) = 0` aggregate
+ * whenever the candidate left input is at least 8x smaller than the witness table.
+ */
+object FusePairedSemiAntiWitness
+  extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    if (!conf.pipelinedHashJoinPolicyEnabled || plan.isStreaming) {
+      return plan
+    }
+    plan.transformUpWithSubqueries {
+      case anti @ Join(semiOrProj, rAnti, LeftAnti, Some(antiCond), JoinHint.NONE) =>
+        rewritePairedWitness(anti, semiOrProj, rAnti, antiCond).getOrElse(anti)
+    }
+  }
+
+  private def orientPair(
+      x: Expression,
+      y: Expression,
+      left: LogicalPlan,
+      right: LogicalPlan): Option[(Attribute, Attribute)] = (x, y) match {
+    case (a: Attribute, b: Attribute)
+        if left.outputSet.contains(a) && right.outputSet.contains(b) =>
+      Some((a, b))
+    case (a: Attribute, b: Attribute)
+        if right.outputSet.contains(a) && left.outputSet.contains(b) =>
+      Some((b, a))
+    case _ => None
+  }
+
+  private def extractScanColumnsAndPreds(
+      p: LogicalPlan,
+      rk: Attribute,
+      rv: Attribute): Option[(LeafNode, Int, Int, Seq[Expression])] = {
+    def loop(
+        cur: LogicalPlan,
+        curK: Attribute,
+        curV: Attribute,
+        preds: Seq[Expression]): Option[(LeafNode, Int, Int, Seq[Expression])] = cur match {
+      case leaf: LeafNode =>
+        val ki = leaf.output.indexWhere(_.exprId == curK.exprId)
+        val vi = leaf.output.indexWhere(_.exprId == curV.exprId)
+        if (ki >= 0 && vi >= 0 && ki != vi) Some((leaf, ki, vi, preds)) else None
+      case Filter(c, child) if c.deterministic && !SubqueryExpression.hasSubquery(c) =>
+        loop(child, curK, curV, preds ++ splitConjunctivePredicates(c))
+      case Project(ps, child) =>
+        def resolveAttr(target: Attribute): Option[Attribute] = ps.collectFirst {
+          case a: Attribute if a.exprId == target.exprId => a
+          case Alias(src: Attribute, _) if ps.exists(ne =>
+            ne.exprId == target.exprId && ne.children.contains(src)) => src
+        }
+        for {
+          nk <- resolveAttr(curK)
+          nv <- resolveAttr(curV)
+          if ps.forall {
+            case _: Attribute | Alias(_: Attribute, _) => true
+            case _ => false
+          }
+          res <- loop(child, nk, nv, preds)
+        } yield res
+      case _ => None
+    }
+    loop(p, rk, rv, Nil)
+  }
+
+  private def isNullCheckOn(e: Expression, k: Attribute, v: Attribute): Boolean = e match {
+    case IsNotNull(a: Attribute) => a.semanticEquals(k) || a.semanticEquals(v)
+    case _ => false
+  }
+
+  private def rewritePairedWitness(
+      anti: Join,
+      semiOrProj: LogicalPlan,
+      rAnti: LogicalPlan,
+      antiCond: Expression): Option[LogicalPlan] = {
+    val (outerProjAttrsOpt, semiJoin) = semiOrProj match {
+      case Project(ps, j @ Join(_, _, LeftSemi, Some(_), JoinHint.NONE))
+          if ps.forall(_.isInstanceOf[Attribute]) =>
+        (Some(ps.map(_.asInstanceOf[Attribute])), j)
+      case j @ Join(_, _, LeftSemi, Some(_), JoinHint.NONE) =>
+        (None, j)
+      case _ => return None
+    }
+    val cand = semiJoin.left
+    val rSemi = semiJoin.right
+    val semiTerms = splitConjunctivePredicates(semiJoin.condition.get)
+    val antiTerms = splitConjunctivePredicates(antiCond)
+    if (semiTerms.length != 2 || antiTerms.length != 2) return None
+
+    if (pipelinedPolicyByteEstimate(cand, conf) * 8 > pipelinedPolicyByteEstimate(rSemi, conf)) {
+      return None
+    }
+
+    for {
+      (sEqX, sEqY) <- semiTerms.collectFirst { case EqualTo(x, y) => (x, y) }
+      (sNeX, sNeY) <- semiTerms.collectFirst { case Not(EqualTo(x, y)) => (x, y) }
+      (lk, rk1) <- orientPair(sEqX, sEqY, cand, rSemi)
+      (lv, rv1) <- orientPair(sNeX, sNeY, cand, rSemi)
+      if lk.dataType.isInstanceOf[IntegralType] && lv.dataType.isInstanceOf[IntegralType] &&
+        !lk.semanticEquals(lv)
+      (aEqX, aEqY) <- antiTerms.collectFirst { case EqualTo(x, y) => (x, y) }
+      (aNeX, aNeY) <- antiTerms.collectFirst { case Not(EqualTo(x, y)) => (x, y) }
+      (lkA, rk2) <- orientPair(aEqX, aEqY, semiOrProj, rAnti)
+      (lvA, rv2) <- orientPair(aNeX, aNeY, semiOrProj, rAnti)
+      if lkA.semanticEquals(lk) && lvA.semanticEquals(lv)
+      (leaf1, kIdx1, vIdx1, semiPreds) <- extractScanColumnsAndPreds(rSemi, rk1, rv1)
+      if semiPreds.forall(p => isNullCheckOn(p, leaf1.output(kIdx1), leaf1.output(vIdx1)))
+      (leaf2, kIdx2, vIdx2, antiPreds) <- extractScanColumnsAndPreds(rAnti, rk2, rv2)
+      if kIdx1 == kIdx2 && vIdx1 == vIdx2 && leaf1.sameResult(leaf2) &&
+        antiPreds.forall(_.references.subsetOf(leaf2.outputSet))
+      extraPreds = antiPreds.filterNot(p =>
+        isNullCheckOn(p, leaf2.output(kIdx2), leaf2.output(vIdx2)))
+      if extraPreds.nonEmpty
+    } yield {
+      val attrMap = AttributeMap(leaf2.output.zip(leaf1.output))
+      val reboundExtra = extraPreds.map(_.transformUp {
+        case a: Attribute if attrMap.contains(a) => attrMap(a)
+      }).reduceLeft(And)
+
+      val baseK = leaf1.output(kIdx1)
+      val baseV = leaf1.output(vIdx1)
+      val badAlias = Alias(If(reboundExtra, Literal(1), Literal(0)), "_witness_bad")()
+      val fusedRight = Project(
+        Seq(baseK, baseV, badAlias),
+        Filter(And(IsNotNull(baseK), IsNotNull(baseV)), leaf1))
+
+      val cidAlias = Alias(MonotonicallyIncreasingID(), "_witness_cid")()
+      val candWithId = Project(cand.output :+ cidAlias, cand)
+      val shjHint = JoinHint(Some(HintInfo(strategy = Some(SHUFFLE_HASH))), None)
+      val joined = Join(
+        candWithId,
+        fusedRight,
+        Inner,
+        Some(And(EqualTo(lk, baseK), Not(EqualTo(lv, baseV)))),
+        shjHint)
+
+      val maxBad = Alias(Max(badAlias.toAttribute).toAggregateExpression(), "_max_bad")()
+      val grouped = Aggregate(candWithId.output, candWithId.output :+ maxBad, joined)
+      val surviving = Filter(EqualTo(maxBad.toAttribute, Literal(0)), grouped)
+      val finalCols = outerProjAttrsOpt.getOrElse(cand.output)
+      Project(finalCols, surviving)
+    }
   }
 }

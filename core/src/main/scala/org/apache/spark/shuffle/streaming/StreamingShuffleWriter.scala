@@ -2441,7 +2441,11 @@ class StreamingShuffleWriter[K, V](
               // executor CPU while the downstream readers are doing the useful work needed to
               // produce these acknowledgements. Keep the wait interruptible so task cancellation
               // and failures retain their existing prompt escape path.
-              Thread.sleep(10L)
+              try {
+                allRegisteredClientsAcked.get(10L, TimeUnit.MILLISECONDS)
+              } catch {
+                case _: java.util.concurrent.TimeoutException =>
+              }
             }
           }
         }

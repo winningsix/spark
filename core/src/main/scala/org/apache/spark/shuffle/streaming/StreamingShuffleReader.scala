@@ -361,7 +361,9 @@ class StreamingShuffleReader[K, C](
                 }
               }
             }
-          if (!receiveSession.isDiscoveryFinished && !shouldStop) Thread.sleep(10)
+          if (!receiveSession.isDiscoveryFinished && !shouldStop) {
+            tracker.awaitLocationUpdate(streamingShuffleHandle.shuffleId, 10L)
+          }
         }
         if (!shouldStop) receiveSession.awaitConnections()
       } catch {
