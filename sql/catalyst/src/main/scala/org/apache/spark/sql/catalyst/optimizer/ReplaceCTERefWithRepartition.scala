@@ -369,6 +369,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
     } else {
       val r = RepartitionByExpression(Seq.empty, inlined, None)
       if (!inlined.isStreaming && conf.pipelinedHashJoinPolicyEnabled) {
+        inlined.foreach(_.setTagValue(MATERIALIZE_FOR_REUSE, true))
         r.setTagValue(MATERIALIZE_FOR_REUSE, true)
       }
       r
