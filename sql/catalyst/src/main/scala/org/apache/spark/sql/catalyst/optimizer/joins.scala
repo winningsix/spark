@@ -366,11 +366,22 @@ trait JoinSelectionHelper extends Logging {
       case ExtractEquiJoinKeys(_, lKeys, rKeys, _, _, _, _, _) => Some((lKeys, rKeys))
       case _ => None
     }
+    def runtimeBuildAllowed(
+        build: LogicalPlan,
+        streamed: LogicalPlan,
+        streamedCanBroadcast: Boolean): Boolean = {
+      if (hasSelectiveReduction(build) || !build.stats.isRuntime) {
+        true
+      } else {
+        !streamedCanBroadcast || streamed.stats.isRuntime || !hasSelectiveReduction(streamed)
+      }
+    }
     def shouldBuildLeft(): Boolean = {
       if (hintOnly) {
         hintToShuffleHashJoinLeft(join.hint)
       } else {
         (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.left, conf) &&
+          runtimeBuildAllowed(join.left, join.right, canBuildBroadcastRight(join.joinType)) &&
           muchSmaller(join.left, join.right, conf) &&
           (!pipelinedHashJoinPolicy(conf) ||
             !equiKeysOpt.exists { case (_, rKeys) =>
@@ -383,6 +394,7 @@ trait JoinSelectionHelper extends Logging {
         hintToShuffleHashJoinRight(join.hint)
       } else {
         (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.right, conf) &&
+          runtimeBuildAllowed(join.right, join.left, canBuildBroadcastLeft(join.joinType)) &&
           muchSmaller(join.right, join.left, conf) &&
           (!pipelinedHashJoinPolicy(conf) ||
             !equiKeysOpt.exists { case (lKeys, _) =>
@@ -718,7 +730,16 @@ trait JoinSelectionHelper extends Logging {
    * dynamic.
    */
   private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val selectiveReduction = hasSelectiveReduction(plan)
+    val inSharedCte = plan.exists(
+      _.getTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE).contains(true)) ||
+      (plan match {
+        case s: LogicalQueryStage =>
+          s.logicalPlan.exists(
+            _.getTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE).contains(true))
+        case _ => false
+      })
+    val selectiveReduction =
+      hasSelectiveReduction(plan) || (!inSharedCte && plan.stats.isRuntime)
     val localMapThreshold = if (pipelinedHashJoinPolicy(conf) &&
         (!conf.adaptiveExecutionEnabled || selectiveReduction)) {
       Some(conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_LOCAL_MAP_THRESHOLD))

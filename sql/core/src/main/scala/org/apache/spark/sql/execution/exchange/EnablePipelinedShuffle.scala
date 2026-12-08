@@ -25,14 +25,14 @@ import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2}
 import org.apache.spark.internal.config
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.expressions.SortOrder
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, JoinSelectionHelper}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RangePartitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec}
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand
 import org.apache.spark.sql.execution.datasources.WriteFilesExec
@@ -248,26 +248,95 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
     val smjRegularSmallKeys: Set[Int] =
       if (clusterAqeMode) {
-        def smjDirectFrontier(node: SparkPlan): Seq[Int] = node match {
-          case e: ShuffleExchangeExec => Seq(e.pipelinedReuseKey)
-          case ReusedExchangeExec(_, e: ShuffleExchangeExec) => Seq(e.pipelinedReuseKey)
+        val maxSlots = SparkContext.getActive.map { sc =>
+          sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+        }.getOrElse(0)
+        val slotFrac = conf.getConf(SQLConf.PIPELINED_SHUFFLE_GROUP_SLOT_FRACTION)
+        val maxStreamSlots = math.floor(maxSlots * slotFrac).toInt.max(1)
+        def smjDirectFrontierExchanges(node: SparkPlan): Seq[ShuffleExchangeExec] = node match {
+          case e: ShuffleExchangeExec => Seq(e)
+          case ReusedExchangeExec(_, e: ShuffleExchangeExec) => Seq(e)
           case _: ShuffledHashJoinExec => Nil
-          case other => other.children.flatMap(smjDirectFrontier)
+          case other => other.children.flatMap(smjDirectFrontierExchanges)
         }
+        def isSingleTableScanExchange(e: ShuffleExchangeExec): Boolean = {
+          !e.child.exists {
+            case _: BaseJoinExec | _: HashAggregateExec | _: ObjectHashAggregateExec => true
+            case _ => false
+          }
+        }
+        def hasSemiAntiBelowFrontier(node: SparkPlan): Boolean = node match {
+          case _: ShuffleExchangeExec | _: ReusedExchangeExec =>
+            node.exists {
+              case j: BaseJoinExec =>
+                j.joinType == org.apache.spark.sql.catalyst.plans.LeftSemi ||
+                  j.joinType == org.apache.spark.sql.catalyst.plans.LeftAnti
+              case _ => false
+            }
+          case other => other.children.exists(hasSemiAntiBelowFrontier)
+        }
+        object JoinSizeHelper extends JoinSelectionHelper
+        def smjSideBytes(node: SparkPlan): BigInt = node match {
+          case q: org.apache.spark.sql.execution.adaptive.QueryStageExec if q.isMaterialized =>
+            q.getRuntimeStatistics.sizeInBytes.max(BigInt(0))
+          case _ =>
+            node.logicalLink.map { lp =>
+              JoinSizeHelper.pipelinedPolicyByteEstimate(lp, conf)
+            }.getOrElse {
+              node.children.map(smjSideBytes).foldLeft(BigInt(0))(_ max _)
+            }
+        }
+        val maxSortStreamBytes = BigInt(48L * 1024 * 1024 * 1024)
         plan.collectWithSubqueries {
           case j: SortMergeJoinExec => j
         }.iterator.flatMap { j =>
-          val leftKeys = smjDirectFrontier(j.left)
-          val rightKeys = smjDirectFrontier(j.right)
-          // A self-join over the same ReusedExchange has one shared producer
-          // (leftKeys == rightKeys) and streams both readers together. Distinct inputs into
-          // SortMergeJoin both block inside SortExec until EOF, so keeping both frontiers regular
-          // lets AQE execute both branches (and their subqueries) in parallel and convert small
-          // sides to Broadcast/ShuffledHash.
+          val leftExs = smjDirectFrontierExchanges(j.left)
+          val rightExs = smjDirectFrontierExchanges(j.right)
+          val leftKeys = leftExs.map(_.pipelinedReuseKey)
+          val rightKeys = rightExs.map(_.pipelinedReuseKey)
+          val lBytes = smjSideBytes(j.left)
+          val rBytes = smjSideBytes(j.right)
+          def fitsStream(exs: Seq[ShuffleExchangeExec], bytes: BigInt): Boolean =
+            exs.nonEmpty &&
+              bytes <= maxSortStreamBytes &&
+              exs.map(_.outputPartitioning.numPartitions).sum <= maxStreamSlots
           if (leftKeys.nonEmpty && leftKeys.toSet == rightKeys.toSet) {
             Nil
           } else {
-            leftKeys ++ rightKeys
+            j.joinType match {
+              case FullOuter =>
+                (if (fitsStream(leftExs, lBytes)) Nil else leftKeys) ++
+                  (if (fitsStream(rightExs, rBytes)) Nil else rightKeys)
+              case LeftOuter =>
+                rightKeys ++ (if (fitsStream(leftExs, lBytes)) Nil else leftKeys)
+              case RightOuter =>
+                leftKeys ++ (if (fitsStream(rightExs, rBytes)) Nil else rightKeys)
+              case Inner if leftKeys.nonEmpty && rightKeys.nonEmpty =>
+                val buildCap = BigInt(8L * 1024 * 1024 * 1024)
+                val smallScanCap = BigInt(6L * 1024 * 1024 * 1024)
+                val probeFloor = BigInt(6L * 1024 * 1024 * 1024)
+                if (lBytes <= buildCap && rBytes >= probeFloor && rBytes >= lBytes * 3 &&
+                    rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.left) && fitsStream(rightExs, BigInt(0))) {
+                  leftKeys
+                } else if (rBytes <= buildCap && lBytes >= probeFloor && lBytes >= rBytes * 3 &&
+                    leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.right) && fitsStream(leftExs, BigInt(0))) {
+                  rightKeys
+                } else if (rBytes <= smallScanCap && lBytes >= rBytes * 2 &&
+                    rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.left) && fitsStream(leftExs, lBytes)) {
+                  rightKeys
+                } else if (lBytes <= smallScanCap && rBytes >= lBytes * 2 &&
+                    leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.right) && fitsStream(rightExs, rBytes)) {
+                  leftKeys
+                } else {
+                  leftKeys ++ rightKeys
+                }
+              case _ =>
+                leftKeys ++ rightKeys
+            }
           }
         }.toSet
       } else {
@@ -771,6 +840,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // tied to an already-materialized ShuffleQueryStage.
     if (clusterSlots >= 192 && conf.pipelinedHashJoinPolicyEnabled) {
       val wideTarget = math.min(288, ((clusterSlots * 6 / 7) / 8) * 8)
+      val mixedTarget = math.min(216, ((clusterSlots * 5 / 8) / 8) * 8)
       val fullTarget = math.min(336, (clusterSlots / 8) * 8)
       val eqParent = mutable.HashMap.empty[Int, Int]
       def eqFind(x: Int): Int = {
@@ -814,16 +884,24 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         val distinctWidths =
           keys.map(k => exchangeOf(k).outputPartitioning.numPartitions).distinct
         val initWidth = if (distinctWidths.size == 1) distinctWidths.head else -1
-        val targetW = if (initWidth > 200 && keys.size >= 3) fullTarget else wideTarget
+        val pipeCount = keys.count(k => shouldPipelineFn(exchangeOf(k)))
+        val targetW = if (pipeCount == 1 && keys.size >= 2) {
+          mixedTarget
+        } else if (initWidth > 200 && keys.size >= 3) {
+          fullTarget
+        } else {
+          wideTarget
+        }
         val maxInitAllowed = if (keys.size >= 3) 240 else 200
         val eligible = !lockedRoots.contains(clsRoot) &&
           initWidth > 1 &&
           initWidth <= maxInitAllowed &&
           initWidth < targetW &&
+          pipeCount <= 1 &&
+          (pipeCount == 0 || keys.size >= 2) &&
           keys.forall { k =>
             val ex = exchangeOf(k)
-            !shouldPipelineFn(ex) &&
-              !edges.exists(e => e.key == k && e.inSubquery) &&
+            !edges.exists(e => e.key == k && e.inSubquery) &&
               ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
               ex.outputPartitioning.isInstanceOf[HashPartitioning]
           } &&
