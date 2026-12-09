@@ -115,14 +115,22 @@ case class ShuffledHashJoinExec private (
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
-      joinType match {
-        case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
-          isFullOuterJoin = true)
-        case LeftOuter if buildSide.equals(BuildLeft) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case RightOuter if buildSide.equals(BuildRight) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case _ => join(streamIter, hashed, numOutputRows)
+      if ((hashed eq EmptyHashedRelation) &&
+          (joinType.isInstanceOf[InnerLike] || joinType == LeftSemi)) {
+        while (streamIter.hasNext) {
+          streamIter.next()
+        }
+        Iterator.empty
+      } else {
+        joinType match {
+          case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
+            isFullOuterJoin = true)
+          case LeftOuter if buildSide.equals(BuildLeft) =>
+            buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
+          case RightOuter if buildSide.equals(BuildRight) =>
+            buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
+          case _ => join(streamIter, hashed, numOutputRows)
+        }
       }
     }
   }

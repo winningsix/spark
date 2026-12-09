@@ -748,6 +748,115 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       }
     }
   }
+
+  test("AQEEliminateSmallRangeSort converts bounded-domain aggregate sort statically") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      val boundedAgg = spark.range(0, 100)
+        .selectExpr("cast(id % 3 as string) as returnflag", "id as v")
+        .groupBy("returnflag").sum("v").queryExecution.executedPlan
+      val boundedOrder = Seq(
+        org.apache.spark.sql.catalyst.expressions.SortOrder(
+          boundedAgg.output.head, org.apache.spark.sql.catalyst.expressions.Ascending))
+      val boundedSort = org.apache.spark.sql.execution.SortExec(
+        boundedOrder, global = true,
+        child = ShuffleExchangeExec(
+          org.apache.spark.sql.catalyst.plans.physical.RangePartitioning(boundedOrder, 4),
+          boundedAgg))
+
+      val bigKey = AttributeReference("l_orderkey", LongType)()
+      val bigVal = AttributeReference("v", LongType)()
+      val bigLeaf = SizedLeaf(Seq(bigKey, bigVal), BigInt(64L * 1024 * 1024 * 1024))
+      val sumAlias = Alias(Sum(bigVal).toAggregateExpression(), "s")()
+      val bigAggLogical = Aggregate(Seq(bigKey), Seq(bigKey, sumAlias), bigLeaf)
+      val dummyChild = spark.range(0, 100)
+        .selectExpr("id as l_orderkey", "id as v")
+        .groupBy("l_orderkey").sum("v").queryExecution.executedPlan
+      dummyChild.setLogicalLink(bigAggLogical)
+      val order = Seq(
+        org.apache.spark.sql.catalyst.expressions.SortOrder(
+          dummyChild.output.head, org.apache.spark.sql.catalyst.expressions.Ascending))
+      val bigSort = org.apache.spark.sql.execution.SortExec(
+        order, global = true,
+        child = ShuffleExchangeExec(
+          org.apache.spark.sql.catalyst.plans.physical.RangePartitioning(order, 60),
+          dummyChild))
+
+      withSQLConf(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
+        val rewrittenBounded = AQEEliminateSmallRangeSort.apply(boundedSort)
+        val boundedParts = rewrittenBounded.collect {
+          case ex: ShuffleExchangeExec => ex.outputPartitioning
+        }
+        assert(
+          boundedParts.contains(org.apache.spark.sql.catalyst.plans.physical.SinglePartition))
+
+        val rewrittenBig = AQEEliminateSmallRangeSort.apply(bigSort)
+        val bigParts = rewrittenBig.collect {
+          case ex: ShuffleExchangeExec => ex.outputPartitioning
+        }
+        assert(!bigParts.contains(org.apache.spark.sql.catalyst.plans.physical.SinglePartition))
+      }
+    }
+  }
+
+  test("DeduplicateSemiAntiRight materializes single-key selective HAVING semi-join") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
+      val ok = AttributeReference("o_orderkey", LongType)()
+      val lk = AttributeReference("l_orderkey", LongType)()
+      val qty = AttributeReference("l_qty", LongType)()
+      val ordersRel = SizedLeaf(Seq(ok), BigInt(8L * 1024 * 1024 * 1024))
+      val lineRel = SizedLeaf(Seq(lk, qty), BigInt(32L * 1024 * 1024 * 1024))
+      val sumQty = Alias(Sum(qty).toAggregateExpression(), "sum_q")()
+      val agg = Aggregate(Seq(lk), Seq(lk, sumQty), lineRel)
+      val having = Project(
+        Seq(lk),
+        Filter(GreaterThan(sumQty.toAttribute, Literal(300L)), agg))
+      val semi = Join(ordersRel, having, LeftSemi, Some(EqualTo(ok, lk)), JoinHint.NONE)
+      val rewritten = org.apache.spark.sql.catalyst.optimizer.DeduplicateSemiAntiRight(semi)
+      rewritten match {
+        case Join(_, r: org.apache.spark.sql.catalyst.plans.logical.RepartitionByExpression,
+            LeftSemi, _, _) =>
+          assert(r.partitionExpressions.isEmpty)
+        case other =>
+          fail(s"Expected RepartitionByExpression boundary above HAVING, got: $other")
+      }
+    }
+  }
+
+  test("InlineCTE retains single-table heavy grouped CTE shared with scalar subquery") {
+    withSQLConf(
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
+      val sk = AttributeReference("l_suppkey", LongType)()
+      val price = AttributeReference("l_price", LongType)()
+      val fact = SizedLeaf(Seq(sk, price), BigInt(2L * 1024 * 1024 * 1024))
+      val revAlias = Alias(Sum(price).toAggregateExpression(), "total_rev")()
+      val cteBody = Aggregate(Seq(sk), Seq(sk, revAlias), fact)
+      val cteDef = org.apache.spark.sql.catalyst.plans.logical.CTERelationDef(cteBody, id = 99L)
+      val refMain = org.apache.spark.sql.catalyst.plans.logical.CTERelationRef(
+        99L, _resolved = true, cteBody.output, isStreaming = false)
+      val refSubOut = cteBody.output.map(_.newInstance())
+      val refSub = org.apache.spark.sql.catalyst.plans.logical.CTERelationRef(
+        99L, _resolved = true, refSubOut, isStreaming = false)
+      val maxAlias = Alias(
+        org.apache.spark.sql.catalyst.expressions.aggregate.Max(refSubOut(1))
+          .toAggregateExpression(),
+        "max_rev")()
+      val scalarSub = org.apache.spark.sql.catalyst.expressions.ScalarSubquery(
+        Aggregate(Nil, Seq(maxAlias), refSub), Nil)
+      val mainPlan = org.apache.spark.sql.catalyst.plans.logical.WithCTE(
+        Filter(EqualTo(refMain.output(1), scalarSub), refMain),
+        Seq(cteDef))
+      val inlined = org.apache.spark.sql.catalyst.optimizer.InlineCTE()(mainPlan)
+      assert(inlined.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE])
+    }
+  }
 }
 
 object AQEEnablePipelinedShuffleRuleSuite {

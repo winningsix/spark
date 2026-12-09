@@ -240,9 +240,12 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
     val objectAggKeys: Set[Int] =
       if (clusterAqeMode) {
-        plan.collectWithSubqueries {
-          case o: org.apache.spark.sql.execution.aggregate.ObjectHashAggregateExec => o
-        }.iterator.flatMap(o => exchangeFrontier(o.child)).toSet
+        val objFrontiers = plan.collectWithSubqueries {
+          case o: ObjectHashAggregateExec =>
+            (o.child.canonicalized, exchangeFrontier(o.child))
+        }
+        val byCanon = objFrontiers.groupBy(_._1)
+        byCanon.values.iterator.filter(_.size > 1).flatMap(_.flatMap(_._2)).toSet
       } else {
         Set.empty
       }
@@ -253,11 +256,33 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
         }.getOrElse(0)
         val slotFrac = conf.getConf(SQLConf.PIPELINED_SHUFFLE_GROUP_SLOT_FRACTION)
         val maxStreamSlots = math.floor(maxSlots * slotFrac).toInt.max(1)
+        val adaptiveBcLimit = BigInt(
+          conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
+            .getOrElse(conf.autoBroadcastJoinThreshold).max(0L)) * 4
         def smjDirectFrontierExchanges(node: SparkPlan): Seq[ShuffleExchangeExec] = node match {
           case e: ShuffleExchangeExec => Seq(e)
           case ReusedExchangeExec(_, e: ShuffleExchangeExec) => Seq(e)
           case _: ShuffledHashJoinExec => Nil
           case other => other.children.flatMap(smjDirectFrontierExchanges)
+        }
+        def hasNestedSmj(node: SparkPlan): Boolean = node match {
+          case _: ShuffleExchangeExec | _: ReusedExchangeExec | _: ShuffledHashJoinExec => false
+          case _: SortMergeJoinExec => true
+          case other => other.children.exists(hasNestedSmj)
+        }
+        def hasNonBloomSubqueryExpr(
+            e: org.apache.spark.sql.catalyst.expressions.Expression): Boolean = e match {
+          case _: org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain => false
+          case s: ExecSubqueryExpression =>
+            !s.plan.isInstanceOf[org.apache.spark.sql.execution.ReusedSubqueryExec]
+          case other => other.children.exists(hasNonBloomSubqueryExpr)
+        }
+        def hasUnmaterializedSubquery(node: SparkPlan): Boolean = node match {
+          case _: ShuffleExchangeExec => node.expressions.exists(hasNonBloomSubqueryExpr) ||
+            node.children.exists(hasUnmaterializedSubquery)
+          case _: org.apache.spark.sql.execution.adaptive.QueryStageExec => false
+          case other => other.expressions.exists(hasNonBloomSubqueryExpr) ||
+            other.children.exists(hasUnmaterializedSubquery)
         }
         def isSingleTableScanExchange(e: ShuffleExchangeExec): Boolean = {
           !e.child.exists {
@@ -334,6 +359,49 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
                 } else {
                   leftKeys ++ rightKeys
                 }
+              case org.apache.spark.sql.catalyst.plans.LeftSemi |
+                   org.apache.spark.sql.catalyst.plans.LeftAnti
+                  if leftKeys.nonEmpty && rightKeys.nonEmpty &&
+                    !hasNestedSmj(j.left) && !hasNestedSmj(j.right) =>
+                val buildCap = BigInt(8L * 1024 * 1024 * 1024)
+                if (lBytes <= buildCap && rBytes >= lBytes * 2 &&
+                    rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.left) &&
+                    !hasUnmaterializedSubquery(j.right) &&
+                    fitsStream(rightExs, BigInt(0))) {
+                  leftKeys
+                } else if (rBytes <= buildCap && lBytes >= rBytes * 2 &&
+                    leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
+                    !hasSemiAntiBelowFrontier(j.right) &&
+                    !hasUnmaterializedSubquery(j.left) &&
+                    fitsStream(leftExs, BigInt(0))) {
+                  rightKeys
+                } else {
+                  leftKeys ++ rightKeys
+                }
+              case _ if (leftKeys.isEmpty || rightKeys.isEmpty) &&
+                  !hasNestedSmj(j.left) && !hasNestedSmj(j.right) =>
+                if (leftKeys.isEmpty && rightKeys.nonEmpty) {
+                  val canBcRight = JoinSizeHelper.canBuildBroadcastRight(j.joinType) &&
+                    adaptiveBcLimit > 0 && rBytes <= adaptiveBcLimit
+                  if (canBcRight || hasUnmaterializedSubquery(j.right) ||
+                      hasSemiAntiBelowFrontier(j.right) || !fitsStream(rightExs, BigInt(0))) {
+                    rightKeys
+                  } else {
+                    Nil
+                  }
+                } else if (rightKeys.isEmpty && leftKeys.nonEmpty) {
+                  val canBcLeft = JoinSizeHelper.canBuildBroadcastLeft(j.joinType) &&
+                    adaptiveBcLimit > 0 && lBytes <= adaptiveBcLimit
+                  if (canBcLeft || hasUnmaterializedSubquery(j.left) ||
+                      hasSemiAntiBelowFrontier(j.left) || !fitsStream(leftExs, BigInt(0))) {
+                    leftKeys
+                  } else {
+                    Nil
+                  }
+                } else {
+                  Nil
+                }
               case _ =>
                 leftKeys ++ rightKeys
             }
@@ -371,7 +439,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       case join: ShuffledHashJoinExec => join
     }
     if (memoryRetainingJoins.nonEmpty && supportsUnmaterializedRegularBoundary) {
-      val pipelineNestedProbes = conf.getConf(SQLConf.PIPELINED_SHUFFLE_NESTED_PROBE_ENABLED)
+      val pipelineNestedProbes =
+        conf.getConf(SQLConf.PIPELINED_SHUFFLE_NESTED_PROBE_ENABLED) || clusterAqeMode
       // A durable exchange cuts the consumer's build dependency. Exchanges below that cut
       // belong to another execution segment and need not all be materialized. Still protect
       // every join's own build frontier, including joins nested inside another build subtree.
@@ -451,6 +520,20 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val expandStages = mutable.HashSet.empty[Int]
     val smallWindowStages = mutable.HashSet.empty[Int]
     val finalAggStages = mutable.HashSet.empty[Int]
+    val tinyFinalAggStages = mutable.HashSet.empty[Int]
+    def isTinyGroupKey(e: org.apache.spark.sql.catalyst.expressions.Expression): Boolean = e match {
+      case _: org.apache.spark.sql.catalyst.expressions.Year |
+           _: org.apache.spark.sql.catalyst.expressions.Month |
+           _: org.apache.spark.sql.catalyst.expressions.Quarter => true
+      case org.apache.spark.sql.catalyst.expressions.Substring(
+          _, _, org.apache.spark.sql.catalyst.expressions.Literal(len: Int, _)) => len <= 2
+      case org.apache.spark.sql.catalyst.expressions.Alias(child, _) => isTinyGroupKey(child)
+      case a: org.apache.spark.sql.catalyst.expressions.Attribute =>
+        val n = a.name.toLowerCase(java.util.Locale.ROOT)
+        !n.endsWith("key") && !n.endsWith("_sk") && !n.endsWith("_id") &&
+          !n.contains("brand") && !n.contains("type") && !n.contains("name")
+      case _ => false
+    }
     val stageBroadcastBytes = mutable.HashMap.empty[Int, Long]
     val stagePartitionedBytes = mutable.HashMap.empty[Int, Long]
     val numExecutors = SparkContext.getActive.map { sc =>
@@ -553,6 +636,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + wBytes
           case a: HashAggregateExec if a.requiredChildDistributionExpressions.isDefined =>
             finalAggStages += stage
+            if (a.groupingExpressions.nonEmpty && a.groupingExpressions.length <= 2 &&
+                a.groupingExpressions.forall(isTinyGroupKey)) {
+              tinyFinalAggStages += stage
+            }
             val aBytes = (safeLogicalBytes(a.child) / numExecutors).min(256L * 1024 * 1024)
             stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + aBytes
           case bhj: BroadcastHashJoinExec =>
@@ -702,7 +789,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           val merged = roots.flatMap(r => (1 to nextStage).filter(find(_) == r)).distinct
           val ex = exchangeOf(key)
           val canResize = conf.pipelinedHashJoinPolicyEnabled &&
-            clusterSlots >= 192 &&
+            clusterSlots >= 64 &&
             es.size == 1 &&
             !es.head.inSubquery &&
             !fixedWidthKeys.contains(key) &&
@@ -720,6 +807,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             es.head.consumerTasks
           } else if (smallWindowStages.contains(es.head.consumer) && hasProducerGroupLimit) {
             math.min(es.head.consumerTasks, 12)
+          } else if (tinyFinalAggStages.contains(es.head.consumer) &&
+              !expandStages.contains(producer)) {
+            math.min(es.head.consumerTasks, 16)
           } else if (singleMainComponent && clusterSlots >= 192 &&
               expandStages.contains(producer) && finalAggStages.contains(es.head.consumer)) {
             val target = ((math.floor(clusterSlots * 0.75).toInt - 16) / 8) * 8
@@ -743,11 +833,13 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             stageBroadcastBytes.getOrElse(s, 0L) + stagePartitionedBytes.getOrElse(s, 0L)
           }.sum
           val fitsMemoryBudget = groupExecStateBytes <= execMemBudgetBytes
-          val capForPref = if (canResize && prefTasks != es.head.consumerTasks) {
-            elasticCap
-          } else {
-            budget
-          }
+          val capForPref =
+            if ((canResize && prefTasks != es.head.consumerTasks) ||
+                (supportsElasticCap && allStages.size == 2)) {
+              elasticCap
+            } else {
+              budget
+            }
           if (total <= capForPref && fitsMemoryBudget) {
             kept += key
             if (canResize && prefTasks != es.head.consumerTasks) {

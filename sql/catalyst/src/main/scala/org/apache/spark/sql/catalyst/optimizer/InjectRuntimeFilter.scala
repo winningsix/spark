@@ -51,6 +51,17 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
     // The creation side's size, and the threshold the input of one bloom filter must not exceed.
     def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
+    def effectiveSizeInBytes: BigInt = {
+      if (conf.pipelinedHashJoinPolicyEnabled &&
+          materializedSizeInBytes.isEmpty &&
+          !useMaterializedThreshold &&
+          !plan.exists(_.isInstanceOf[Join]) &&
+          planFilterSelectivity(plan) <= 0.10) {
+        pipelinedPolicyByteEstimate(plan, conf)
+      } else {
+        sizeInBytes
+      }
+    }
     def sizeThreshold: Long = if (useMaterializedThreshold) {
       conf.runtimeFilterMaterializedCreationSideThreshold
     } else {
@@ -218,7 +229,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val filterCreationSideKey = filterCreationSide.key
     val filterCreationSidePlan = filterCreationSide.plan
     // Skip if the filter creation side is too big
-    if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
+    if (filterCreationSide.effectiveSizeInBytes > filterCreationSide.sizeThreshold) {
       return filterApplicationSidePlan
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
@@ -242,15 +253,21 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
           return filterApplicationSidePlan
         }
         // Without a row count the default sizing (1M items in 8M bits) saturates on a large
-        // filtered dimension and passes nearly every row. Size for the policy's expected key
-        // count instead, within the configured maximum number of bits.
-        val expectedNumItems =
+        // filtered dimension and passes nearly every row. Size for the policy's estimated key
+        // count (bounded by the configured ceiling) so compact dimensions stay L1/L2-resident.
+        val configuredExpected =
           conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_EXPECTED_NUM_ITEMS)
+        val estRows = pipelinedPolicyRowEstimate(filterCreationSidePlan, conf)
         // A creation side far larger than the filter's capacity yields a saturated filter that
         // costs a full aggregation job and filters nothing, so do not build one.
-        if (pipelinedPolicyRowEstimate(filterCreationSidePlan, conf) >
+        if (estRows >
             conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_MAX_ESTIMATED_ITEMS)) {
           return filterApplicationSidePlan
+        }
+        val expectedNumItems = if (filterCreationSide.sizeInBytes <= 256L * 1024 * 1024) {
+          estRows.min(BigInt(configuredExpected)).toLong.max(4096L)
+        } else {
+          configuredExpected
         }
         val numBits = math.min(
           org.apache.spark.util.sketch.BloomFilter.optimalNumOfBits(expectedNumItems, 0.03),

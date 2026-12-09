@@ -748,7 +748,11 @@ trait JoinSelectionHelper extends Logging {
     }
     localMapThreshold match {
       case Some(threshold) =>
-        val size = hashJoinSizeEstimate(plan, conf)
+        val size = if (plan.stats.isRuntime) {
+          plan.stats.sizeInBytes
+        } else {
+          hashJoinSizeEstimate(plan, conf)
+        }
         !plan.isStreaming && threshold > 0 && size < conf.defaultSizeInBytes &&
           size <= BigInt(threshold) * conf.numShufflePartitions
       case None =>
@@ -757,9 +761,7 @@ trait JoinSelectionHelper extends Logging {
         } else {
           plan.stats.sizeInBytes
         }
-        (!pipelinedHashJoinPolicy(conf) || !conf.adaptiveExecutionEnabled ||
-          selectiveReduction) &&
-          size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+        !inSharedCte && size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
     }
   }
 
@@ -837,6 +839,8 @@ trait JoinSelectionHelper extends Logging {
     // A foreign-key join keeps the larger side's rows scaled by the smaller side's fraction.
     def extractGroupedAgg(p: LogicalPlan): Option[Aggregate] = p match {
       case a: Aggregate if a.groupingExpressions.nonEmpty => Some(a)
+      case Project(_, child) => extractGroupedAgg(child)
+      case r: RepartitionOperation => extractGroupedAgg(r.child)
       case s: LogicalQueryStage => extractGroupedAgg(s.logicalPlan)
       case _ => None
     }
@@ -848,9 +852,27 @@ trait JoinSelectionHelper extends Logging {
         condition.references.intersect(agg.outputSet -- groupAttrs).nonEmpty
       }
     }
+    def baseBytes(p: LogicalPlan): BigInt = p match {
+      case Filter(_, child) => baseBytes(child)
+      case Project(_, child) => baseBytes(child)
+      case r: RepartitionOperation => baseBytes(r.child)
+      case a: Aggregate => baseBytes(a.child)
+      case s: LogicalQueryStage => baseBytes(s.logicalPlan)
+      case ExtractEquiJoinKeys(_, _, _, _, _, left, right, _) =>
+        baseBytes(left).max(baseBytes(right))
+      case _ => p.stats.sizeInBytes
+    }
+    def splitConjuncts(e: Expression): Seq[Expression] = e match {
+      case And(l, r) => splitConjuncts(l) ++ splitConjuncts(r)
+      case other => Seq(other)
+    }
     def fraction(p: LogicalPlan): Double = p match {
+      case Filter(condition, child) if isPostAggHavingFilter(condition, child) =>
+        fraction(child) * math.min(0.02, filterSelectivity(condition))
       case Filter(condition, child) => fraction(child) * filterSelectivity(condition)
       case Project(_, child) => fraction(child)
+      case r: RepartitionOperation => fraction(r.child)
+      case s: LogicalQueryStage => fraction(s.logicalPlan)
       case ExtractEquiJoinKeys(joinType, _, _, _, _, left, right, _) => joinType match {
         case Inner | LeftSemi => fraction(left) * fraction(right)
         case LeftAnti | LeftOuter => fraction(left)
@@ -859,19 +881,56 @@ trait JoinSelectionHelper extends Logging {
       }
       case _ => 1.0
     }
+    def stripKeyBloom(p: LogicalPlan, keys: AttributeSet): LogicalPlan = p match {
+      case f @ Filter(cond, child) if keys.nonEmpty =>
+        val allConjuncts = splitConjuncts(cond)
+        val kept = allConjuncts.filterNot {
+          case bf: BloomFilterMightContain => bf.right.references.subsetOf(keys)
+          case _ => false
+        }
+        val inner = stripKeyBloom(child, keys)
+        if (kept.isEmpty) inner
+        else if (kept.size == allConjuncts.size && (inner eq child)) f
+        else Filter(kept.reduceLeft(And), inner)
+      case pr @ Project(ps, child) if keys.nonEmpty =>
+        val aliasBack = AttributeSet(ps.filter(ne => keys.contains(ne.toAttribute))
+          .flatMap(_.references))
+        val inner = stripKeyBloom(child, if (aliasBack.nonEmpty) aliasBack else keys)
+        if (inner eq child) pr else pr.copy(child = inner)
+      case _ => p
+    }
+    def dimFraction(dim: LogicalPlan, dimKeys: AttributeSet): Double = dim match {
+      case s: LogicalQueryStage =>
+        val staticFrac = fraction(stripKeyBloom(s.logicalPlan, dimKeys))
+        s.stats.rowCount.filter(_ >= 0) match {
+          case Some(rc) =>
+            val rawRows = (baseBytes(s.logicalPlan) / width(s).max(1)).max(1)
+            val runtimeFrac = (rc.toDouble / rawRows.toDouble).min(1.0).max(1e-7)
+            math.min(staticFrac, runtimeFrac)
+          case None => staticFrac
+        }
+      case other => fraction(stripKeyBloom(other, dimKeys))
+    }
     def estimate(p: LogicalPlan): BigInt = {
       val estimated = p match {
-        case j @ ExtractEquiJoinKeys(joinType, _, _, _, _, left, right, _) => joinType match {
-          case Inner =>
-            val (l, r) = (rows(left), rows(right))
-            val smaller = if (l >= r) right else left
-            scale(l.max(r), fraction(smaller)) * width(j)
-          case LeftSemi => scale(rows(left), fraction(right)) * width(j)
-          case LeftAnti | LeftOuter => rows(left) * width(j)
-          case RightOuter => rows(right) * width(j)
-          case _ => p.stats.sizeInBytes
-        }
+        case j @ ExtractEquiJoinKeys(joinType, lKeys, rKeys, _, _, left, right, _) =>
+          val lKeySet = AttributeSet(lKeys.flatMap(_.references))
+          val rKeySet = AttributeSet(rKeys.flatMap(_.references))
+          joinType match {
+            case Inner =>
+              val leftIsFact = baseBytes(left) >= baseBytes(right)
+              val (fact, dim, factKeys, dimKeys) =
+                if (leftIsFact) (left, right, lKeySet, rKeySet)
+                else (right, left, rKeySet, lKeySet)
+              scale(rows(stripKeyBloom(fact, factKeys)), dimFraction(dim, dimKeys)) * width(j)
+            case LeftSemi =>
+              scale(rows(stripKeyBloom(left, lKeySet)), dimFraction(right, rKeySet)) * width(j)
+            case LeftAnti | LeftOuter => rows(left) * width(j)
+            case RightOuter => rows(right) * width(j)
+            case _ => p.stats.sizeInBytes
+          }
         case Project(_, child) => rows(child) * width(p)
+        case r: RepartitionOperation => rows(r.child) * width(p)
         case Filter(condition, child) if isPostAggHavingFilter(condition, child) =>
           scale(rows(child), math.min(0.02, filterSelectivity(condition))) * width(p)
         case Filter(condition, child) => scale(rows(child), filterSelectivity(condition)) * width(p)
@@ -883,7 +942,11 @@ trait JoinSelectionHelper extends Logging {
             if extractGroupedAgg(s).exists(a =>
               a.groupingExpressions.length >= 3 &&
                 !a.groupingExpressions.exists(_.dataType == StringType)) =>
-          scale((p.stats.sizeInBytes / width(p).max(1)).max(1), 0.5) * width(p)
+          val baseRows = s.stats.rowCount.filter(_ >= 0)
+            .getOrElse((p.stats.sizeInBytes / width(p).max(1)).max(1))
+          scale(baseRows.max(1), 0.5) * width(p)
+        case s: LogicalQueryStage if s.stats.rowCount.exists(_ >= 0) =>
+          (s.stats.rowCount.get * width(s)).max(if (s.stats.sizeInBytes == 0) 0 else 1)
         case _ => p.stats.sizeInBytes
       }
       estimated.min(p.stats.sizeInBytes)

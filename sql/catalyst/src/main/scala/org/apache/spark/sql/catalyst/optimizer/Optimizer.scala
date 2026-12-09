@@ -4153,7 +4153,8 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
             left.stats.sizeInBytes >= MIN_FACT_BYTES &&
             !right.isInstanceOf[RepartitionOperation] &&
             isScalarFilteredAggregate(right)) {
-          val repart = RepartitionByExpression(rightKeys, right, None)
+          val partExprs = if (hasScalarSubqueryFilter(right)) rightKeys else Seq.empty
+          val repart = RepartitionByExpression(partExprs, right, None)
           repart.setTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE, true)
           j.copy(right = repart)
         } else {
@@ -4162,11 +4163,65 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
     }
   }
 
+  private def hasScalarSubqueryFilter(p: LogicalPlan): Boolean = p match {
+    case Project(projList, inner) if projList.forall(_.isInstanceOf[Attribute]) =>
+      hasScalarSubqueryFilter(inner)
+    case SubqueryAlias(_, inner) =>
+      hasScalarSubqueryFilter(inner)
+    case Filter(cond, _) =>
+      cond.exists(_.isInstanceOf[ScalarSubquery])
+    case _ => false
+  }
+
+  private def evalDoubleOpt(e: Expression): Option[Double] = {
+    if (!e.foldable) None
+    else Option(e.eval()).collect {
+      case n: java.lang.Number => n.doubleValue()
+      case d: org.apache.spark.sql.types.Decimal => d.toDouble
+    }
+  }
+
   private def isScalarFilteredAggregate(p: LogicalPlan): Boolean = p match {
     case Project(projList, inner) if projList.forall(_.isInstanceOf[Attribute]) =>
       isScalarFilteredAggregate(inner)
-    case Filter(cond, _: Aggregate | Project(_, _: Aggregate)) =>
-      cond.exists(_.isInstanceOf[ScalarSubquery])
+    case SubqueryAlias(_, inner) =>
+      isScalarFilteredAggregate(inner)
+    case Filter(cond, child) =>
+      if (cond.exists(_.isInstanceOf[ScalarSubquery])) {
+        child match {
+          case _: Aggregate | Project(_, _: Aggregate) => true
+          case _ => false
+        }
+      } else {
+        def findAgg(lp: LogicalPlan): Option[Aggregate] = lp match {
+          case a: Aggregate => Some(a)
+          case Project(_, inner) => findAgg(inner)
+          case SubqueryAlias(_, inner) => findAgg(inner)
+          case _ => None
+        }
+        findAgg(child).exists { a =>
+          val groupAttrs = AttributeSet(a.groupingExpressions.flatMap(_.references))
+          val metricAttrs = a.outputSet -- groupAttrs
+          a.groupingExpressions.length == 1 &&
+            a.child.stats.sizeInBytes >= MIN_FACT_BYTES &&
+            metricAttrs.nonEmpty &&
+            splitConjunctivePredicates(cond).exists {
+              case GreaterThan(l, r) =>
+                l.references.intersect(metricAttrs).nonEmpty &&
+                  evalDoubleOpt(r).exists(_ > 10.0)
+              case GreaterThanOrEqual(l, r) =>
+                l.references.intersect(metricAttrs).nonEmpty &&
+                  evalDoubleOpt(r).exists(_ > 10.0)
+              case LessThan(l, r) =>
+                r.references.intersect(metricAttrs).nonEmpty &&
+                  evalDoubleOpt(l).exists(_ > 10.0)
+              case EqualTo(l, r) =>
+                l.references.intersect(metricAttrs).nonEmpty &&
+                  evalDoubleOpt(r).exists(_ > 0.0)
+              case _ => false
+            }
+        }
+      }
     case _ => false
   }
 
@@ -4357,7 +4412,7 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
       case None => return None
     }
     val minDimBytes = BigInt(conf.autoBroadcastJoinThreshold.max(0L)) + 1
-    val Join(left, right, _, Some(cond), _) = join
+    val Join(left, right, joinType, Some(cond), _) = join
     val conjuncts = splitConjunctivePredicates(cond)
     if (conjuncts.isEmpty || conjuncts.length > 2) return None
 
@@ -4374,8 +4429,10 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
     val (leftKeys, rightKeys) = equiPairs.flatten.unzip
 
     val (leftSize, rightSize) = (left.stats.sizeInBytes, right.stats.sizeInBytes)
+    val isLeftOuter = joinType == LeftOuter
     val (factIsLeft, factPlan, dimPlan, factJoinKeys) =
-      if (leftSize >= MIN_FACT_BYTES && rightSize >= minDimBytes && leftSize >= rightSize * 3) {
+      if (!isLeftOuter && leftSize >= MIN_FACT_BYTES &&
+          rightSize >= minDimBytes && leftSize >= rightSize * 3) {
         (true, left, right, leftKeys)
       } else if (
           rightSize >= MIN_FACT_BYTES && leftSize >= minDimBytes && rightSize >= leftSize * 3) {
@@ -4391,7 +4448,7 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
     val substGrouping = groupingExprs.map(subst)
     val factGroupAttrs = mutable.ArrayBuffer.empty[Attribute]
     val allGroupingClean = substGrouping.forall {
-      case a: Attribute if factPlan.outputSet.contains(a) =>
+      case a: Attribute if !isLeftOuter && factPlan.outputSet.contains(a) =>
         factGroupAttrs += a
         true
       case e if e.references.nonEmpty && e.references.subsetOf(dimPlan.outputSet) =>
@@ -4399,6 +4456,10 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
       case _ => false
     }
     if (!allGroupingClean) return None
+    if (isLeftOuter &&
+        !AttributeSet(leftKeys).subsetOf(AttributeSet(substGrouping.flatMap(_.references)))) {
+      return None
+    }
 
     val substResults = resultExprs.map(r => subst(r).asInstanceOf[NamedExpression])
     val aggExprs = substResults.flatMap(_.collect { case ae: AggregateExpression => ae })
@@ -4414,8 +4475,9 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
       } else {
         ae.aggregateFunction match {
           case s @ Sum(arg, _)
-              if (arg.dataType.isInstanceOf[DecimalType] ||
-                arg.dataType.isInstanceOf[IntegralType]) &&
+              if !isLeftOuter &&
+                (arg.dataType.isInstanceOf[DecimalType] ||
+                  arg.dataType.isInstanceOf[IntegralType]) &&
                 arg.references.nonEmpty && arg.references.subsetOf(factPlan.outputSet) =>
             val preAlias = Alias(s.toAggregateExpression(), "_pre_sum")()
             preAggOutputs += preAlias
@@ -4439,10 +4501,19 @@ object EagerAggregateBeforeJoin extends Rule[LogicalPlan] with PredicateHelper {
             preAggOutputs += preAlias
             rewriteMap(ae) = Max(preAlias.toAttribute).toAggregateExpression()
             true
-          case Count(Seq(lit @ Literal(v, _))) if v != null =>
+          case Count(Seq(lit @ Literal(v, _))) if !isLeftOuter && v != null =>
             val preAlias = Alias(Count(Seq(lit)).toAggregateExpression(), "_pre_cnt")()
             preAggOutputs += preAlias
             rewriteMap(ae) = Sum(preAlias.toAttribute).toAggregateExpression()
+            true
+          case Count(Seq(arg))
+              if isLeftOuter &&
+                arg.references.nonEmpty && arg.references.subsetOf(factPlan.outputSet) =>
+            val preAlias = Alias(Count(Seq(arg)).toAggregateExpression(), "_pre_cnt")()
+            preAggOutputs += preAlias
+            rewriteMap(ae) = Coalesce(Seq(
+              Sum(preAlias.toAttribute).toAggregateExpression(),
+              Literal(0L)))
             true
           case _ => false
         }
@@ -4966,7 +5037,7 @@ object FusePairedSemiAntiWitness
     val antiTerms = splitConjunctivePredicates(antiCond)
     if (semiTerms.length != 2 || antiTerms.length != 2) return None
 
-    if (pipelinedPolicyByteEstimate(cand, conf) * 8 > pipelinedPolicyByteEstimate(rSemi, conf)) {
+    if (pipelinedPolicyRowEstimate(cand, conf) * 8 > pipelinedPolicyRowEstimate(rSemi, conf)) {
       return None
     }
 
