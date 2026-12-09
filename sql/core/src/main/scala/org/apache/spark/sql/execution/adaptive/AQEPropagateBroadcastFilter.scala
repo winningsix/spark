@@ -24,13 +24,13 @@ import scala.collection.mutable
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, BloomFilterMightContain, Cast, Expression, Literal, NamedExpression, XxHash64, XxHash64Function}
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{RangePartitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, LeafExecNode, ProjectExec, SortExec, SparkPlan}
-import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, InputAdapter, LeafExecNode, ProjectExec, SortExec, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode, HashedRelationWithAllNullKeys}
 import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, LongType}
@@ -362,8 +362,10 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
  * small (<= 16 MiB). This eliminates the separate RangePartitioner sketch sampling job and allows
  * the final global sort to fuse into a single-pass pipelined stage.
  */
-object AQEEliminateSmallRangeSort extends Rule[SparkPlan] {
+object AQEEliminateSmallRangeSort extends Rule[SparkPlan] with JoinSelectionHelper {
   private val MAX_SINGLE_SORT_BYTES = BigInt(16L * 1024 * 1024)
+  private val MAX_STATIC_SORT_BYTES = BigInt(8L * 1024 * 1024)
+  private val MAX_STATIC_SORT_ROWS = BigInt(65536)
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.pipelinedHashJoinPolicyEnabled) {
@@ -373,7 +375,7 @@ object AQEEliminateSmallRangeSort extends Rule[SparkPlan] {
       case s @ SortExec(_, true, ex: ShuffleExchangeExec, _)
           if ex.outputPartitioning.isInstanceOf[RangePartitioning] &&
             ex.shuffleOrigin == ENSURE_REQUIREMENTS &&
-            isBoundedMaterializedInput(ex.child) =>
+            (isBoundedMaterializedInput(ex.child) || isStaticallySmallSortInput(ex.child)) =>
         val singleEx = ex.copy(outputPartitioning = SinglePartition)
         singleEx.copyTagsFrom(ex)
         s.copy(child = singleEx)
@@ -396,5 +398,72 @@ object AQEEliminateSmallRangeSort extends Rule[SparkPlan] {
     val shuffleStages = plan.collect { case sqs: ShuffleQueryStageExec => sqs }
     shuffleStages.nonEmpty &&
       shuffleStages.map(_.getRuntimeStatistics.sizeInBytes).sum <= MAX_SINGLE_SORT_BYTES
+  }
+
+  private def isStaticallySmallSortInput(plan: SparkPlan): Boolean = {
+    def isBoundedDomainExpr(e: Expression): Boolean = e match {
+      case _: org.apache.spark.sql.catalyst.expressions.Year |
+           _: org.apache.spark.sql.catalyst.expressions.Month |
+           _: org.apache.spark.sql.catalyst.expressions.Quarter => true
+      case org.apache.spark.sql.catalyst.expressions.Substring(_, _, Literal(len: Int, _)) =>
+        len <= 2
+      case Alias(child, _) => isBoundedDomainExpr(child)
+      case a: Attribute =>
+        val n = a.name.toLowerCase(java.util.Locale.ROOT)
+        !n.endsWith("key") && !n.endsWith("_sk") && !n.endsWith("_id")
+      case _ => false
+    }
+    def unwrapAgg(p: SparkPlan): Option[BaseAggregateExec] = p match {
+      case a: BaseAggregateExec if a.requiredChildDistributionExpressions.isDefined =>
+        Some(a)
+      case ProjectExec(_, child) => unwrapAgg(child)
+      case FilterExec(_, child) => unwrapAgg(child)
+      case WholeStageCodegenExec(child) => unwrapAgg(child)
+      case InputAdapter(child) => unwrapAgg(child)
+      case _ => None
+    }
+
+    val hasEqualityScalarFilter = plan match {
+      case ProjectExec(_, FilterExec(cond, _)) =>
+        cond.exists {
+          case org.apache.spark.sql.catalyst.expressions.EqualTo(_,
+              _: org.apache.spark.sql.execution.ScalarSubquery) => true
+          case org.apache.spark.sql.catalyst.expressions.EqualTo(
+              _: org.apache.spark.sql.execution.ScalarSubquery, _) => true
+          case _ => false
+        }
+      case FilterExec(cond, _) =>
+        cond.exists {
+          case org.apache.spark.sql.catalyst.expressions.EqualTo(_,
+              _: org.apache.spark.sql.execution.ScalarSubquery) => true
+          case org.apache.spark.sql.catalyst.expressions.EqualTo(
+              _: org.apache.spark.sql.execution.ScalarSubquery, _) => true
+          case _ => false
+        }
+      case _ => false
+    }
+    if (hasEqualityScalarFilter) return true
+
+    unwrapAgg(plan) match {
+      case Some(agg) if agg.groupingExpressions.nonEmpty && agg.groupingExpressions.length <= 4 =>
+        if (agg.groupingExpressions.forall(isBoundedDomainExpr)) {
+          true
+        } else {
+          plan.logicalLink.exists { lp =>
+            pipelinedPolicyByteEstimate(lp, conf) <= MAX_STATIC_SORT_BYTES &&
+              pipelinedPolicyRowEstimate(lp, conf) <= MAX_STATIC_SORT_ROWS
+          }
+        }
+      case _ =>
+        plan.logicalLink.exists { lp =>
+          pipelinedPolicyByteEstimate(lp, conf) <= MAX_STATIC_SORT_BYTES &&
+            pipelinedPolicyRowEstimate(lp, conf) <= MAX_STATIC_SORT_ROWS &&
+            !plan.exists {
+              case f: FileSourceScanExec =>
+                f.logicalLink.exists(_.stats.sizeInBytes > 1024L * 1024 * 1024)
+              case _ => false
+            }
+        }
+    }
   }
 }
