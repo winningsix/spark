@@ -61,10 +61,22 @@ case class WindowGroupLimitExec(
       }
   }
 
-  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
-    Seq(partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec)
+  private def fullSortOrder: Seq[SortOrder] =
+    partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec
 
-  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  private def useHashPartialLimit: Boolean =
+    mode == Partial &&
+      partitionSpec.nonEmpty &&
+      limit > 0 &&
+      limit <= 1024 &&
+      conf.pipelinedHashJoinPolicyEnabled &&
+      !SortOrder.orderingSatisfies(child.outputOrdering, fullSortOrder)
+
+  override def requiredChildOrdering: Seq[Seq[SortOrder]] =
+    if (useHashPartialLimit) Seq(Nil) else Seq(fullSortOrder)
+
+  override def outputOrdering: Seq[SortOrder] =
+    if (useHashPartialLimit) Nil else child.outputOrdering
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
@@ -79,7 +91,8 @@ case class WindowGroupLimitExec(
         rankLikeFunction,
         limit,
         child.output,
-        longMetric("numOutputRows"))
+        longMetric("numOutputRows"),
+        useHashPartialLimit)
 
     if (conf.usePartitionEvaluator) {
       child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
@@ -261,5 +274,161 @@ class GroupedLimitIterator(
       // Switch to next group
       if (nextRowAvailable) currentGroup = nextGroup.copy()
     }
+  }
+}
+
+/**
+ * Single-pass hash-grouped partial Top-K iterator for `WindowGroupLimitExec(..., Partial)` when
+ * the input is not sorted on `partitionSpec ++ orderSpec`. Avoids inserting a full external
+ * `SortExec` over hundreds of millions of rows before pre-shuffle Top-K filtering, flushing
+ * bounded epochs if distinct partition keys or buffered rows exceed per-task memory caps.
+ */
+class HashPartialWindowGroupLimitIterator(
+    input: Iterator[InternalRow],
+    output: Seq[Attribute],
+    partitionSpec: Seq[Expression],
+    orderSpec: Seq[SortOrder],
+    rankKind: Int, // 0 = RowNumber, 1 = Rank, 2 = DenseRank
+    limit: Int,
+    numOutputRows: SQLMetric) extends Iterator[InternalRow] {
+
+  private val maxGroups = 4096
+  private val maxBufferedRows = 131072
+  private val grouping = UnsafeProjection.create(partitionSpec, output)
+  private val ord = GenerateOrdering.generate(orderSpec, output)
+  private val revCmp = new java.util.Comparator[UnsafeRow] {
+    override def compare(a: UnsafeRow, b: UnsafeRow): Int = ord.compare(b, a)
+  }
+  private val fwdCmp = new java.util.Comparator[UnsafeRow] {
+    override def compare(a: UnsafeRow, b: UnsafeRow): Int = ord.compare(a, b)
+  }
+
+  private sealed trait GroupBucket {
+    def offer(row: UnsafeRow): Int // net change in bufferedRows
+    def drainInto(buf: scala.collection.mutable.ArrayBuffer[UnsafeRow]): Unit
+  }
+
+  private final class RowNumberBucket extends GroupBucket {
+    private val pq = new java.util.PriorityQueue[UnsafeRow](math.min(limit, 16), revCmp)
+    override def offer(row: UnsafeRow): Int = {
+      if (pq.size < limit) {
+        pq.offer(row.copy())
+        1
+      } else if (ord.compare(row, pq.peek()) < 0) {
+        pq.poll()
+        pq.offer(row.copy())
+        0
+      } else {
+        0
+      }
+    }
+    override def drainInto(buf: scala.collection.mutable.ArrayBuffer[UnsafeRow]): Unit = {
+      while (!pq.isEmpty) buf += pq.poll()
+    }
+  }
+
+  private final class RankTreeBucket(isDense: Boolean) extends GroupBucket {
+    private val tree =
+      new java.util.TreeMap[UnsafeRow, scala.collection.mutable.ArrayBuffer[UnsafeRow]](fwdCmp)
+    private var count = 0
+
+    override def offer(row: UnsafeRow): Int = {
+      val saturated = if (isDense) tree.size >= limit else count >= limit
+      if (saturated) {
+        val worstKey = tree.lastKey()
+        val cmp = ord.compare(row, worstKey)
+        if (cmp > 0) return 0
+        if (cmp == 0) {
+          tree.get(worstKey) += row.copy()
+          count += 1
+          return 1
+        }
+      }
+      val existing = tree.get(row)
+      val copy = row.copy()
+      if (existing != null) {
+        existing += copy
+      } else {
+        val arr = new scala.collection.mutable.ArrayBuffer[UnsafeRow](2)
+        arr += copy
+        tree.put(copy, arr)
+      }
+      count += 1
+      var delta = 1
+      if (isDense) {
+        while (tree.size > limit) {
+          val removed = tree.pollLastEntry().getValue.size
+          count -= removed
+          delta -= removed
+        }
+      } else {
+        while (!tree.isEmpty && count - tree.lastEntry().getValue.size >= limit) {
+          val removed = tree.pollLastEntry().getValue.size
+          count -= removed
+          delta -= removed
+        }
+      }
+      delta
+    }
+
+    override def drainInto(buf: scala.collection.mutable.ArrayBuffer[UnsafeRow]): Unit = {
+      val it = tree.values().iterator()
+      while (it.hasNext) buf ++= it.next()
+    }
+  }
+
+  private val groups = new java.util.LinkedHashMap[UnsafeRow, GroupBucket](64)
+  private var bufferedRows = 0
+  private val ready = new scala.collection.mutable.ArrayBuffer[UnsafeRow]()
+  private var readyIdx = 0
+
+  private def makeBucket(): GroupBucket = rankKind match {
+    case 0 => new RowNumberBucket
+    case 1 => new RankTreeBucket(isDense = false)
+    case _ => new RankTreeBucket(isDense = true)
+  }
+
+  private def flushEpoch(): Unit = {
+    ready.clear()
+    readyIdx = 0
+    val it = groups.values().iterator()
+    while (it.hasNext) {
+      it.next().drainInto(ready)
+    }
+    groups.clear()
+    bufferedRows = 0
+  }
+
+  private def fillNextEpoch(): Unit = {
+    while (readyIdx >= ready.length && input.hasNext) {
+      while (input.hasNext && groups.size < maxGroups && bufferedRows < maxBufferedRows) {
+        val row = input.next().asInstanceOf[UnsafeRow]
+        val key = grouping(row)
+        var bucket = groups.get(key)
+        if (bucket == null) {
+          bucket = makeBucket()
+          groups.put(key.copy(), bucket)
+        }
+        bufferedRows += bucket.offer(row)
+      }
+      if (!groups.isEmpty) {
+        flushEpoch()
+      }
+    }
+  }
+
+  override def hasNext: Boolean = {
+    if (readyIdx >= ready.length) {
+      fillNextEpoch()
+    }
+    readyIdx < ready.length
+  }
+
+  override def next(): InternalRow = {
+    if (!hasNext) throw new NoSuchElementException
+    val r = ready(readyIdx)
+    readyIdx += 1
+    numOutputRows += 1
+    r
   }
 }

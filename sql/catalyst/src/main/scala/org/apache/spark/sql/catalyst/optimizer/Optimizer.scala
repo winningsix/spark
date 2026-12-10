@@ -4146,9 +4146,15 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
           AttributeSet(rightKeys) == cond.references.intersect(right.outputSet) &&
           rightKeys.forall(a =>
             org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable(a.dataType))
-        if (validKeys && !isAlreadyDeduplicated(right) &&
+        if (validKeys && !isAlreadyDeduplicated(right, AttributeSet(rightKeys)) &&
             hasFactToDimExpansion(right, AttributeSet(rightKeys))) {
-          j.copy(right = Aggregate(rightKeys, rightKeys, right))
+          if (right.exists(_.isInstanceOf[Aggregate])) {
+            val repart = RepartitionByExpression(rightKeys, right, None)
+            repart.setTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE, true)
+            j.copy(right = Aggregate(rightKeys, rightKeys, repart))
+          } else {
+            j.copy(right = Aggregate(rightKeys, rightKeys, right))
+          }
         } else if (validKeys && joinType == LeftSemi &&
             left.stats.sizeInBytes >= MIN_FACT_BYTES &&
             !right.isInstanceOf[RepartitionOperation] &&
@@ -4227,11 +4233,15 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
     case _ => false
   }
 
-  private def isAlreadyDeduplicated(p: LogicalPlan): Boolean = p match {
-    case _: Aggregate | _: Distinct | _: Deduplicate | _: LocalRelation | _: Range => true
+  private def isAlreadyDeduplicated(p: LogicalPlan, keySet: AttributeSet): Boolean = p match {
+    case a: Aggregate =>
+      a.groupingExpressions.nonEmpty &&
+        AttributeSet(a.groupingExpressions.flatMap(_.references)).subsetOf(keySet)
+    case _: Distinct | _: Deduplicate | _: LocalRelation | _: Range => true
+    case Filter(_, child) => isAlreadyDeduplicated(child, keySet)
     case Project(projectList, child) if projectList.forall(_.isInstanceOf[Attribute]) =>
-      isAlreadyDeduplicated(child)
-    case SubqueryAlias(_, child) => isAlreadyDeduplicated(child)
+      isAlreadyDeduplicated(child, keySet)
+    case SubqueryAlias(_, child) => isAlreadyDeduplicated(child, keySet)
     case _ => false
   }
 
@@ -4242,6 +4252,8 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
       innerKeys.nonEmpty && hasFactToDimExpansion(child, innerKeys)
     case Filter(_, child) =>
       keySet.subsetOf(child.outputSet) && hasFactToDimExpansion(child, keySet)
+    case a: Aggregate if a.groupingExpressions.length > keySet.size =>
+      keySet.subsetOf(a.child.outputSet) && hasFactToDimExpansion(a.child, keySet)
     case SubqueryAlias(_, child) =>
       keySet.subsetOf(child.outputSet) && hasFactToDimExpansion(child, keySet)
     case Join(jl, jr, Inner | LeftSemi, _, _) =>

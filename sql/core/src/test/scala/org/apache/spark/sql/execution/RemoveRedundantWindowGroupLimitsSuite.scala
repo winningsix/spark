@@ -39,7 +39,7 @@ abstract class RemoveRedundantWindowGroupLimitsSuiteBase
     checkAnswer(df, result)
   }
 
-  private def unwrapCodegen(plan: SparkPlan): SparkPlan = plan match {
+  protected def unwrapCodegen(plan: SparkPlan): SparkPlan = plan match {
     case w: WholeStageCodegenExec => unwrapCodegen(w.child)
     case i: InputAdapter => unwrapCodegen(i.child)
     case other => other
@@ -92,4 +92,52 @@ class RemoveRedundantWindowGroupLimitsSuite extends RemoveRedundantWindowGroupLi
   with DisableAdaptiveExecutionSuite
 
 class RemoveRedundantWindowGroupLimitsSuiteAE extends RemoveRedundantWindowGroupLimitsSuiteBase
-  with EnableAdaptiveExecutionSuite
+  with EnableAdaptiveExecutionSuite {
+
+  test("hash partial WindowGroupLimit skips local sort and preserves tie semantics") {
+    withTempView("w_ties") {
+      spark.range(0, 400, 1, 4)
+        .selectExpr("id % 5 AS grp", "(id % 7) AS score", "id")
+        .createOrReplaceTempView("w_ties")
+      Seq("row_number", "rank", "dense_rank").foreach { fn =>
+        val q = fn match {
+          case "row_number" =>
+            s"""
+               |SELECT grp, score, id FROM (
+               |  SELECT grp, score, id, $fn() OVER (PARTITION BY grp ORDER BY score, id) AS rk
+               |  FROM w_ties
+               |) WHERE rk <= 3
+               |""".stripMargin
+          case _ =>
+            s"""
+               |SELECT grp, score, id FROM (
+               |  SELECT grp, score, id, $fn() OVER (PARTITION BY grp ORDER BY score) AS rk
+               |  FROM w_ties
+               |) WHERE rk <= 3
+               |""".stripMargin
+        }
+        val expected = withSQLConf(
+            org.apache.spark.sql.internal.SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key ->
+              "false") {
+          sql(q).collect().sortBy(r => (r.getLong(0), r.getLong(1), r.getLong(2)))
+        }
+        withSQLConf(
+            org.apache.spark.sql.internal.SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key ->
+              "true",
+            org.apache.spark.sql.internal.SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key ->
+              "true") {
+          val df = sql(q)
+          val actual = df.collect().sortBy(r => (r.getLong(0), r.getLong(1), r.getLong(2)))
+          assert(actual.sameElements(expected), s"mismatch for $fn")
+          val partials = collectWithSubqueries(df.queryExecution.executedPlan) {
+            case w: WindowGroupLimitExec
+                if w.mode == org.apache.spark.sql.execution.window.Partial => w
+          }
+          assert(partials.nonEmpty)
+          assert(!unwrapCodegen(partials.head.child).isInstanceOf[SortExec],
+            s"expected no local SortExec below Partial WindowGroupLimit")
+        }
+      }
+    }
+  }
+}

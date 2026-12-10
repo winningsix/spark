@@ -28,10 +28,21 @@ class WindowGroupLimitEvaluatorFactory(
     rankLikeFunction: Expression,
     limit: Int,
     childOutput: Seq[Attribute],
-    numOutputRows: SQLMetric)
+    numOutputRows: SQLMetric,
+    useHashPartialLimit: Boolean = false)
   extends PartitionEvaluatorFactory[InternalRow, InternalRow] {
 
   override def createEvaluator(): PartitionEvaluator[InternalRow, InternalRow] = {
+    if (useHashPartialLimit && partitionSpec.nonEmpty) {
+      val rankKind = rankLikeFunction match {
+        case _: RowNumber => 0
+        case _: Rank => 1
+        case _: DenseRank => 2
+      }
+      return new WindowGroupLimitPartitionEvaluator(
+        input => new HashPartialWindowGroupLimitIterator(
+          input, childOutput, partitionSpec, orderSpec, rankKind, limit, numOutputRows))
+    }
     val limitFunc = rankLikeFunction match {
       case _: RowNumber =>
         (iter: Iterator[InternalRow]) => SimpleLimitIterator(iter, limit, numOutputRows)

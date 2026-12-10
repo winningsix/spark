@@ -428,11 +428,22 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       } else {
         Set.empty
       }
+    val reuseMaterializeSubtreeKeys: Set[Int] =
+      if (clusterAqeMode) {
+        plan.collectWithSubqueries {
+          case ex: ShuffleExchangeExec
+              if ex.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true)) =>
+            ex.collect { case inner: ShuffleExchangeExec => inner.pipelinedReuseKey }
+        }.flatten.toSet
+      } else {
+        Set.empty
+      }
     def canPipeline(exchange: ShuffleExchangeExec): Boolean =
       !rangeSampledKeys.contains(exchange.pipelinedReuseKey) &&
         !unionReaderKeys.contains(exchange.pipelinedReuseKey) &&
         !smjRegularSmallKeys.contains(exchange.pipelinedReuseKey) &&
         !objectAggKeys.contains(exchange.pipelinedReuseKey) &&
+        !reuseMaterializeSubtreeKeys.contains(exchange.pipelinedReuseKey) &&
         !(exchange.outputPartitioning.numPartitions > 1 &&
           clusterReusedKeys.contains(exchange.pipelinedReuseKey)) &&
         !exchange.logicalLink.exists(_.getTagValue(MATERIALIZE_FOR_REUSE).contains(true))
