@@ -229,7 +229,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val filterCreationSideKey = filterCreationSide.key
     val filterCreationSidePlan = filterCreationSide.plan
     // Skip if the filter creation side is too big
-    if (filterCreationSide.effectiveSizeInBytes > filterCreationSide.sizeThreshold) {
+    if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
       return filterApplicationSidePlan
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
@@ -264,7 +264,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_MAX_ESTIMATED_ITEMS)) {
           return filterApplicationSidePlan
         }
-        val expectedNumItems = if (filterCreationSide.sizeInBytes <= 256L * 1024 * 1024) {
+        val expectedNumItems = if (filterCreationSide.sizeInBytes <= 16L * 1024 * 1024) {
           estRows.min(BigInt(configuredExpected)).toLong.max(4096L)
         } else {
           configuredExpected

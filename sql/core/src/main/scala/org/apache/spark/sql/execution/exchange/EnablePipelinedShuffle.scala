@@ -240,12 +240,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
     val objectAggKeys: Set[Int] =
       if (clusterAqeMode) {
-        val objFrontiers = plan.collectWithSubqueries {
-          case o: ObjectHashAggregateExec =>
-            (o.child.canonicalized, exchangeFrontier(o.child))
-        }
-        val byCanon = objFrontiers.groupBy(_._1)
-        byCanon.values.iterator.filter(_.size > 1).flatMap(_.flatMap(_._2)).toSet
+        plan.collectWithSubqueries {
+          case o: ObjectHashAggregateExec => o
+        }.iterator.flatMap(o => exchangeFrontier(o.child)).toSet
       } else {
         Set.empty
       }
@@ -325,6 +322,13 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             exs.nonEmpty &&
               bytes <= maxSortStreamBytes &&
               exs.map(_.outputPartitioning.numPartitions).sum <= maxStreamSlots
+          val singleWaveCapBytes = BigInt(12L * 1024 * 1024 * 1024)
+          def fitsSingleWaveSortStream(exs: Seq[ShuffleExchangeExec], bytes: BigInt): Boolean =
+            fitsStream(exs, bytes) && bytes <= singleWaveCapBytes && exs.forall { ex =>
+              ex.child.collect { case f: FileSourceScanExec => f }.forall { f =>
+                f.logicalLink.forall(_.stats.sizeInBytes <= singleWaveCapBytes)
+              }
+            }
           if (leftKeys.nonEmpty && leftKeys.toSet == rightKeys.toSet) {
             Nil
           } else {
@@ -342,19 +346,23 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
                 val probeFloor = BigInt(6L * 1024 * 1024 * 1024)
                 if (lBytes <= buildCap && rBytes >= probeFloor && rBytes >= lBytes * 3 &&
                     rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
-                    !hasSemiAntiBelowFrontier(j.left) && fitsStream(rightExs, BigInt(0))) {
+                    !hasSemiAntiBelowFrontier(j.left) &&
+                    fitsSingleWaveSortStream(rightExs, rBytes)) {
                   leftKeys
                 } else if (rBytes <= buildCap && lBytes >= probeFloor && lBytes >= rBytes * 3 &&
                     leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
-                    !hasSemiAntiBelowFrontier(j.right) && fitsStream(leftExs, BigInt(0))) {
+                    !hasSemiAntiBelowFrontier(j.right) &&
+                    fitsSingleWaveSortStream(leftExs, lBytes)) {
                   rightKeys
                 } else if (rBytes <= smallScanCap && lBytes >= rBytes * 2 &&
                     rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
-                    !hasSemiAntiBelowFrontier(j.left) && fitsStream(leftExs, lBytes)) {
+                    !hasSemiAntiBelowFrontier(j.left) &&
+                    fitsSingleWaveSortStream(leftExs, lBytes)) {
                   rightKeys
                 } else if (lBytes <= smallScanCap && rBytes >= lBytes * 2 &&
                     leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
-                    !hasSemiAntiBelowFrontier(j.right) && fitsStream(rightExs, rBytes)) {
+                    !hasSemiAntiBelowFrontier(j.right) &&
+                    fitsSingleWaveSortStream(rightExs, rBytes)) {
                   leftKeys
                 } else {
                   leftKeys ++ rightKeys
@@ -368,13 +376,13 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
                     rightExs.size == 1 && rightExs.forall(isSingleTableScanExchange) &&
                     !hasSemiAntiBelowFrontier(j.left) &&
                     !hasUnmaterializedSubquery(j.right) &&
-                    fitsStream(rightExs, BigInt(0))) {
+                    fitsSingleWaveSortStream(rightExs, rBytes)) {
                   leftKeys
                 } else if (rBytes <= buildCap && lBytes >= rBytes * 2 &&
                     leftExs.size == 1 && leftExs.forall(isSingleTableScanExchange) &&
                     !hasSemiAntiBelowFrontier(j.right) &&
                     !hasUnmaterializedSubquery(j.left) &&
-                    fitsStream(leftExs, BigInt(0))) {
+                    fitsSingleWaveSortStream(leftExs, lBytes)) {
                   rightKeys
                 } else {
                   leftKeys ++ rightKeys
@@ -385,7 +393,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
                   val canBcRight = JoinSizeHelper.canBuildBroadcastRight(j.joinType) &&
                     adaptiveBcLimit > 0 && rBytes <= adaptiveBcLimit
                   if (canBcRight || hasUnmaterializedSubquery(j.right) ||
-                      hasSemiAntiBelowFrontier(j.right) || !fitsStream(rightExs, BigInt(0))) {
+                      hasSemiAntiBelowFrontier(j.right) ||
+                      !fitsSingleWaveSortStream(rightExs, rBytes)) {
                     rightKeys
                   } else {
                     Nil
@@ -394,7 +403,8 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
                   val canBcLeft = JoinSizeHelper.canBuildBroadcastLeft(j.joinType) &&
                     adaptiveBcLimit > 0 && lBytes <= adaptiveBcLimit
                   if (canBcLeft || hasUnmaterializedSubquery(j.left) ||
-                      hasSemiAntiBelowFrontier(j.left) || !fitsStream(leftExs, BigInt(0))) {
+                      hasSemiAntiBelowFrontier(j.left) ||
+                      !fitsSingleWaveSortStream(leftExs, lBytes)) {
                     leftKeys
                   } else {
                     Nil
@@ -439,8 +449,11 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       case join: ShuffledHashJoinExec => join
     }
     if (memoryRetainingJoins.nonEmpty && supportsUnmaterializedRegularBoundary) {
+      val smallClusterLeafScans = clusterAqeMode && plan.collect {
+        case f: FileSourceScanExec => f
+      }.forall(_.logicalLink.forall(_.stats.sizeInBytes <= 12L * 1024 * 1024 * 1024))
       val pipelineNestedProbes =
-        conf.getConf(SQLConf.PIPELINED_SHUFFLE_NESTED_PROBE_ENABLED) || clusterAqeMode
+        conf.getConf(SQLConf.PIPELINED_SHUFFLE_NESTED_PROBE_ENABLED) || smallClusterLeafScans
       // A durable exchange cuts the consumer's build dependency. Exchanges below that cut
       // belong to another execution segment and need not all be materialized. Still protect
       // every join's own build frontier, including joins nested inside another build subtree.
@@ -636,7 +649,25 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             stagePartitionedBytes(stage) = stagePartitionedBytes.getOrElse(stage, 0L) + wBytes
           case a: HashAggregateExec if a.requiredChildDistributionExpressions.isDefined =>
             finalAggStages += stage
-            if (a.groupingExpressions.nonEmpty && a.groupingExpressions.length <= 2 &&
+            def walkStages(p: SparkPlan)(pred: SparkPlan => Boolean): Boolean = {
+              if (pred(p)) true
+              else p match {
+                case q: org.apache.spark.sql.execution.adaptive.QueryStageExec =>
+                  walkStages(q.plan)(pred)
+                case ReusedExchangeExec(_, child) => walkStages(child)(pred)
+                case other => other.children.exists(c => walkStages(c)(pred))
+              }
+            }
+            val hasGiantJoinBelow = walkStages(a.child) {
+              case _: ShuffledJoin => true
+              case _ => false
+            } && walkStages(a.child) {
+              case f: FileSourceScanExec =>
+                f.logicalLink.exists(_.stats.sizeInBytes > 64L * 1024 * 1024 * 1024)
+              case _ => false
+            }
+            if (!hasGiantJoinBelow &&
+                a.groupingExpressions.nonEmpty && a.groupingExpressions.length <= 2 &&
                 a.groupingExpressions.forall(isTinyGroupKey)) {
               tinyFinalAggStages += stage
             }
@@ -833,13 +864,11 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
             stageBroadcastBytes.getOrElse(s, 0L) + stagePartitionedBytes.getOrElse(s, 0L)
           }.sum
           val fitsMemoryBudget = groupExecStateBytes <= execMemBudgetBytes
-          val capForPref =
-            if ((canResize && prefTasks != es.head.consumerTasks) ||
-                (supportsElasticCap && allStages.size == 2)) {
-              elasticCap
-            } else {
-              budget
-            }
+          val capForPref = if (canResize && prefTasks != es.head.consumerTasks) {
+            elasticCap
+          } else {
+            budget
+          }
           if (total <= capForPref && fitsMemoryBudget) {
             kept += key
             if (canResize && prefTasks != es.head.consumerTasks) {

@@ -748,11 +748,7 @@ trait JoinSelectionHelper extends Logging {
     }
     localMapThreshold match {
       case Some(threshold) =>
-        val size = if (plan.stats.isRuntime) {
-          plan.stats.sizeInBytes
-        } else {
-          hashJoinSizeEstimate(plan, conf)
-        }
+        val size = hashJoinSizeEstimate(plan, conf)
         !plan.isStreaming && threshold > 0 && size < conf.defaultSizeInBytes &&
           size <= BigInt(threshold) * conf.numShufflePartitions
       case None =>
@@ -761,7 +757,9 @@ trait JoinSelectionHelper extends Logging {
         } else {
           plan.stats.sizeInBytes
         }
-        !inSharedCte && size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+        (!pipelinedHashJoinPolicy(conf) || !conf.adaptiveExecutionEnabled ||
+          selectiveReduction) &&
+          !inSharedCte && size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
     }
   }
 
@@ -914,17 +912,25 @@ trait JoinSelectionHelper extends Logging {
     def estimate(p: LogicalPlan): BigInt = {
       val estimated = p match {
         case j @ ExtractEquiJoinKeys(joinType, lKeys, rKeys, _, _, left, right, _) =>
+          val maxBase = baseBytes(left).max(baseBytes(right))
+          val useAnchored = maxBase <= BigInt(16L * 1024 * 1024 * 1024)
           val lKeySet = AttributeSet(lKeys.flatMap(_.references))
           val rKeySet = AttributeSet(rKeys.flatMap(_.references))
           joinType match {
-            case Inner =>
+            case Inner if useAnchored =>
               val leftIsFact = baseBytes(left) >= baseBytes(right)
               val (fact, dim, factKeys, dimKeys) =
                 if (leftIsFact) (left, right, lKeySet, rKeySet)
                 else (right, left, rKeySet, lKeySet)
               scale(rows(stripKeyBloom(fact, factKeys)), dimFraction(dim, dimKeys)) * width(j)
-            case LeftSemi =>
+            case Inner =>
+              val (l, r) = (rows(left), rows(right))
+              val smaller = if (l >= r) right else left
+              scale(l.max(r), fraction(smaller)) * width(j)
+            case LeftSemi if useAnchored =>
               scale(rows(stripKeyBloom(left, lKeySet)), dimFraction(right, rKeySet)) * width(j)
+            case LeftSemi =>
+              scale(rows(left), fraction(right)) * width(j)
             case LeftAnti | LeftOuter => rows(left) * width(j)
             case RightOuter => rows(right) * width(j)
             case _ => p.stats.sizeInBytes
@@ -945,8 +951,6 @@ trait JoinSelectionHelper extends Logging {
           val baseRows = s.stats.rowCount.filter(_ >= 0)
             .getOrElse((p.stats.sizeInBytes / width(p).max(1)).max(1))
           scale(baseRows.max(1), 0.5) * width(p)
-        case s: LogicalQueryStage if s.stats.rowCount.exists(_ >= 0) =>
-          (s.stats.rowCount.get * width(s)).max(if (s.stats.sizeInBytes == 0) 0 else 1)
         case _ => p.stats.sizeInBytes
       }
       estimated.min(p.stats.sizeInBytes)

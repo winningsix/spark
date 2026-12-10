@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, InputAdapter, LeafExecNode, ProjectExec, SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec}
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode, HashedRelationWithAllNullKeys}
 import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, LongType}
 import org.apache.spark.util.sketch.BloomFilter
@@ -401,6 +401,22 @@ object AQEEliminateSmallRangeSort extends Rule[SparkPlan] with JoinSelectionHelp
   }
 
   private def isStaticallySmallSortInput(plan: SparkPlan): Boolean = {
+    def walkWithStages(p: SparkPlan)(pred: SparkPlan => Boolean): Boolean = {
+      if (pred(p)) true
+      else p match {
+        case q: QueryStageExec => walkWithStages(q.plan)(pred)
+        case ReusedExchangeExec(_, child) => walkWithStages(child)(pred)
+        case other => other.children.exists(c => walkWithStages(c)(pred))
+      }
+    }
+    val hasGiantShuffledJoin =
+      walkWithStages(plan)(_.isInstanceOf[org.apache.spark.sql.execution.joins.ShuffledJoin]) &&
+        walkWithStages(plan) {
+          case f: FileSourceScanExec =>
+            f.logicalLink.exists(_.stats.sizeInBytes > 64L * 1024 * 1024 * 1024)
+          case _ => false
+        }
+    if (hasGiantShuffledJoin) return false
     def isBoundedDomainExpr(e: Expression): Boolean = e match {
       case _: org.apache.spark.sql.catalyst.expressions.Year |
            _: org.apache.spark.sql.catalyst.expressions.Month |

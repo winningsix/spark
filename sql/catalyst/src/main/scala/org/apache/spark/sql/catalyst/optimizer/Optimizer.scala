@@ -4199,11 +4199,13 @@ object DeduplicateSemiAntiRight extends Rule[LogicalPlan] with PredicateHelper {
           case SubqueryAlias(_, inner) => findAgg(inner)
           case _ => None
         }
+        val maxSingleKeyFactBytes = BigInt(40L * 1024 * 1024 * 1024)
         findAgg(child).exists { a =>
           val groupAttrs = AttributeSet(a.groupingExpressions.flatMap(_.references))
           val metricAttrs = a.outputSet -- groupAttrs
           a.groupingExpressions.length == 1 &&
             a.child.stats.sizeInBytes >= MIN_FACT_BYTES &&
+            a.child.stats.sizeInBytes <= maxSingleKeyFactBytes &&
             metricAttrs.nonEmpty &&
             splitConjunctivePredicates(cond).exists {
               case GreaterThan(l, r) =>
