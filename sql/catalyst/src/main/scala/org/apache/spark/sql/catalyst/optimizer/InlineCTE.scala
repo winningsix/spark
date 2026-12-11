@@ -243,6 +243,7 @@ case class InlineCTE(
           val refInfo = cteMap(cteDef.id)
           if (refInfo.refCount > 0) {
             val newDef = refInfo.cteDef.copy(child = inlineCTE(refInfo.cteDef.child, cteMap))
+            newDef.copyTagsFrom(refInfo.cteDef)
             val inlineDecision = shouldInline(newDef, refInfo.refCount)
             cteMap(cteDef.id) = cteMap(cteDef.id).copy(
               cteDef = newDef, shouldInline = inlineDecision
