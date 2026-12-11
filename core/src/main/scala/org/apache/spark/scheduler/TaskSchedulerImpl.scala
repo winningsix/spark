@@ -351,6 +351,11 @@ private[spark] class TaskSchedulerImpl(
     backend.reviveOffers()
   }
 
+  override def releasePipelinedGroupStages(stageIds: Set[Int]): Unit = {
+    synchronized { pipelinedAdmission.releaseStages(stageIds) }
+    backend.reviveOffers()
+  }
+
   override def submitTasks(taskSet: TaskSet): Unit = {
     val tasks = taskSet.tasks
     logInfo(log"Adding task set " + taskSet.logId +

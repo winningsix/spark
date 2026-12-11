@@ -609,6 +609,16 @@ private[spark] class StreamingShuffleGroupAdmission(
     }
   }
 
+  def releaseStages(stageIds: Set[Int]): Unit = {
+    if (stageIds.isEmpty) return
+    groups.filter(_.descriptor.stages.exists(s => stageIds.contains(s.stageId))).toSeq.foreach {
+      g =>
+        g.pool.foreach(_.addReservedTasks(-g.charged))
+        g.descriptor.stages.foreach(s => byStage.remove(s.stageId))
+        groups -= g
+    }
+  }
+
   def close(): Unit = groups.map(_.descriptor.jobId).toSeq.distinct.foreach(releaseJob)
   private[spark] def reservedSlots: Int = groups.iterator.map(liveSlots(_).size).sum
 }

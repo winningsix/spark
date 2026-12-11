@@ -2542,6 +2542,31 @@ package object config {
       .booleanConf
       .createWithDefault(true)
 
+  private[spark] val PIPELINED_GROUP_MAX_ATTEMPTS =
+    ConfigBuilder("spark.scheduler.pipelinedGroup.maxAttempts")
+      .internal()
+      .doc("Maximum number of attempts for a pipelined stage subgroup bounded by durable " +
+        "regular shuffle barriers. At default 1, any member failure immediately aborts the " +
+        "job. When greater than 1, DAGScheduler tears down only the affected pipelined " +
+        "subgroup, re-materializes any missing upstream regular shuffle partitions, and " +
+        "resubmits the subgroup up to (maxAttempts - 1) retries before aborting the job.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(v => v >= 1, "The max attempts must be at least 1.")
+      .createWithDefault(1)
+
+  private[spark] val PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES =
+    ConfigBuilder("spark.scheduler.pipelinedGroup.allowNonDefaultResourceProfiles")
+      .internal()
+      .doc("When true, pipelined stage groups may span non-default or heterogeneous " +
+        "resource profiles (e.g. mixed CPU and GPU stages), and free-slot admission is " +
+        "checked per resource profile rather than requiring the default profile only.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   private[spark] val NUM_CANCELLED_JOB_GROUPS_TO_TRACK =
     ConfigBuilder("spark.scheduler.numCancelledJobGroupsToTrack")
       .doc("The maximum number of tracked job groups that are cancelled with " +

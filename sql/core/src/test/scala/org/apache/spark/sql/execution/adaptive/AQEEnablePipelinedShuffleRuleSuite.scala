@@ -267,8 +267,35 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
   import AQEEnablePipelinedShuffleRuleSuite.SizedLeaf
 
+  private def withM2Policy(pairs: (String, String)*)(f: => Unit): Unit = {
+    withSQLConf(pairs: _*) {
+      val prev = SQLConf.get.logicalJoinAndFilterPolicy
+      SQLConf.get.setLogicalJoinAndFilterPolicy(M2JoinAndRuntimeFilterPolicy)
+      try {
+        f
+      } finally {
+        SQLConf.get.setLogicalJoinAndFilterPolicy(prev)
+      }
+    }
+  }
+
+  private def withM2ExtensionSession(pairs: (String, String)*)(
+      f: org.apache.spark.sql.SparkSession => Unit): Unit = {
+    val extSession = spark.newSession()
+    val ext = new org.apache.spark.sql.SparkSessionExtensions()
+    new PipelinedExecutionExtensions().apply(ext)
+    val extField = classOf[org.apache.spark.sql.classic.SparkSession]
+      .getDeclaredField("extensions")
+    extField.setAccessible(true)
+    extField.set(extSession, ext)
+    extSession.withActive {
+      pairs.foreach { case (k, v) => extSession.conf.set(k, v) }
+      f(extSession)
+    }
+  }
+
   test("widened runtime bloom filter requires selective creation filter under AQE") {
-    withSQLConf(
+    withM2Policy(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
         SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
@@ -302,7 +329,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
   test("pipelined hash join policy keeps SortMergeJoin when streamed side is SMJ on same keys") {
     object Helper extends JoinSelectionHelper
-    withSQLConf(
+    withM2Policy(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
         SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
@@ -330,7 +357,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
   test("pipelined hash join policy recognizes post-aggregation HAVING selectivity") {
     object Helper extends JoinSelectionHelper
-    withSQLConf(
+    withM2Policy(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
         SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
@@ -436,7 +463,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         Some(org.apache.spark.sql.catalyst.expressions.EqualNullSafe(lk, cat)),
         JoinHint.NONE)
 
-      val rewritten = org.apache.spark.sql.catalyst.optimizer.DeduplicateSemiAntiRight.apply(semi)
+      val rewritten = DeduplicateSemiAntiRight.apply(semi)
       rewritten match {
         case Join(_, a: Aggregate, LeftSemi, _, _) =>
           assert(a.groupingExpressions === Seq(cat))
@@ -503,8 +530,8 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         "total")()
       val agg = Aggregate(Seq(cId, dYear), Seq(cId, sumAlias), j2)
 
-      val pushed = org.apache.spark.sql.catalyst.optimizer.PushBroadcastBelowShuffleJoin(agg)
-      val eager = org.apache.spark.sql.catalyst.optimizer.EagerAggregateBeforeJoin(pushed)
+      val pushed = PushBroadcastBelowShuffleJoin(agg)
+      val eager = EagerAggregateBeforeJoin(pushed)
       val aggs = eager.collect { case a: Aggregate => a }
       assert(aggs.size === 2)
       assert(aggs.last.groupingExpressions.toSet === Set(ssSk, dYear))
@@ -513,69 +540,65 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
   test("InjectRuntimeFilter extracts Snowflake dimension filter across inner join") {
     withTempPath { dir =>
-      withTempView("sf_li", "sf_sup", "sf_nat") {
-        withSQLConf(
-            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
-            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
-            SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE.key -> "true",
-            SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
-            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
-            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
-          val p = dir.getCanonicalPath
-          spark.range(0, 200).selectExpr("id as l_suppkey").write.parquet(s"$p/lineitem")
-          spark.range(0, 50).selectExpr("id as s_suppkey", "id % 5 as s_nationkey")
-            .write.parquet(s"$p/supplier")
-          spark.range(0, 5).selectExpr("id as n_nationkey", "concat('N', id) as n_name")
-            .write.parquet(s"$p/nation")
+      val p = dir.getCanonicalPath
+      spark.range(0, 200).selectExpr("id as l_suppkey").write.parquet(s"$p/lineitem")
+      spark.range(0, 50).selectExpr("id as s_suppkey", "id % 5 as s_nationkey")
+        .write.parquet(s"$p/supplier")
+      spark.range(0, 5).selectExpr("id as n_nationkey", "concat('N', id) as n_name")
+        .write.parquet(s"$p/nation")
 
-          spark.read.parquet(s"$p/lineitem").createOrReplaceTempView("sf_li")
-          spark.read.parquet(s"$p/supplier").createOrReplaceTempView("sf_sup")
-          spark.read.parquet(s"$p/nation").createOrReplaceTempView("sf_nat")
-          val df = spark.sql(
-            "SELECT l_suppkey FROM sf_li JOIN " +
-              "(SELECT s_suppkey FROM sf_sup JOIN sf_nat ON s_nationkey = n_nationkey " +
-              "WHERE n_name = 'N1') d ON l_suppkey = s_suppkey")
-          val opt = df.queryExecution.optimizedPlan
-          val blooms = opt.collect {
-            case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
-          }
-          assert(blooms.nonEmpty)
+      withM2ExtensionSession(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+          SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") { s =>
+        s.read.parquet(s"$p/lineitem").createOrReplaceTempView("sf_li")
+        s.read.parquet(s"$p/supplier").createOrReplaceTempView("sf_sup")
+        s.read.parquet(s"$p/nation").createOrReplaceTempView("sf_nat")
+        val df = s.sql(
+          "SELECT l_suppkey FROM sf_li JOIN " +
+            "(SELECT s_suppkey FROM sf_sup JOIN sf_nat ON s_nationkey = n_nationkey " +
+            "WHERE n_name = 'N1') d ON l_suppkey = s_suppkey")
+        val opt = df.queryExecution.optimizedPlan
+        val blooms = opt.collect {
+          case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
         }
+        assert(blooms.nonEmpty)
       }
     }
   }
 
   test("InjectRuntimeFilter supports string Contains filter under distributed pipelining") {
     withTempPath { dir =>
-      withTempView("q9_li", "q9_part") {
-        withSQLConf(
-            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
-            SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
-            SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
-            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
-            SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") {
-          val p = dir.getCanonicalPath
-          spark.range(0, 200).selectExpr("id as l_partkey").write.parquet(s"$p/li")
-          spark.range(0, 40).selectExpr("id as p_partkey", "concat('part_', id) as p_name")
-            .write.parquet(s"$p/part")
-          spark.read.parquet(s"$p/li").createOrReplaceTempView("q9_li")
-          spark.read.parquet(s"$p/part").createOrReplaceTempView("q9_part")
+      val p = dir.getCanonicalPath
+      spark.range(0, 200).selectExpr("id as l_partkey").write.parquet(s"$p/li")
+      spark.range(0, 40).selectExpr("id as p_partkey", "concat('part_', id) as p_name")
+        .write.parquet(s"$p/part")
 
-          val df = spark.sql(
-            "SELECT l_partkey FROM q9_li JOIN q9_part ON l_partkey = p_partkey " +
-              "WHERE p_name LIKE '%_1%'")
-          val blooms = df.queryExecution.optimizedPlan.collect {
-            case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
-          }
-          assert(blooms.nonEmpty)
+      withM2ExtensionSession(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1",
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1") { s =>
+        s.read.parquet(s"$p/li").createOrReplaceTempView("q9_li")
+        s.read.parquet(s"$p/part").createOrReplaceTempView("q9_part")
+        val df = s.sql(
+          "SELECT l_partkey FROM q9_li JOIN q9_part ON l_partkey = p_partkey " +
+            "WHERE p_name LIKE '%_1%'")
+        val blooms = df.queryExecution.optimizedPlan.collect {
+          case Filter(c, _) if c.exists(_.isInstanceOf[BloomFilterMightContain]) => c
         }
+        assert(blooms.nonEmpty)
       }
     }
   }
 
-  test("SimplifyOuterJoinBelowAggregate converts null-rejecting post-agg outer join only") {
+  test("SimplifyOuterJoinBelowAggregate only activates when M2 extensions are configured") {
     withTempView("lo_a", "lo_b") {
       spark.sql("SELECT * FROM VALUES (1L, 10L), (2L, 20L), (3L, 30L) AS t(k, va)")
         .createOrReplaceTempView("lo_a")
@@ -583,26 +606,35 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         .createOrReplaceTempView("lo_b")
 
       val qReject =
-        "SELECT a.k, count(b.vb) c FROM lo_a a LEFT JOIN lo_b b ON a.k = b.k " +
-          "GROUP BY a.k HAVING count(b.vb) > 0 ORDER BY a.k"
+        "SELECT a.k, sum(b.vb + 1) c FROM lo_a a LEFT JOIN lo_b b ON a.k = b.k " +
+          "GROUP BY a.k HAVING sum(b.vb + 1) > 10 ORDER BY a.k"
       val qKeep =
         "SELECT a.k, count(*) c FROM lo_a a LEFT JOIN lo_b b ON a.k = b.k " +
           "GROUP BY a.k HAVING count(*) > 0 ORDER BY a.k"
 
-      var expReject: Seq[org.apache.spark.sql.Row] = Nil
-      var expKeep: Seq[org.apache.spark.sql.Row] = Nil
-      withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
-        expReject = spark.sql(qReject).collect().toSeq
-        expKeep = spark.sql(qKeep).collect().toSeq
-      }
+      val expReject = spark.sql(qReject).collect().toSeq
+      val expKeep = spark.sql(qKeep).collect().toSeq
+
+      // Without PipelinedExecutionExtensions, core Catalyst keeps LeftOuter untouched!
       withSQLConf(
           SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
           SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
-        val dfReject = spark.sql(qReject)
+        assert(spark.sql(qReject).queryExecution.optimizedPlan.treeString.contains("LeftOuter"))
+      }
+
+      // With PipelinedExecutionExtensions, M2 post-RewriteSubquery rule converts it cleanly.
+      withM2ExtensionSession(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") { s =>
+        s.sql("SELECT * FROM VALUES (1L, 10L), (2L, 20L), (3L, 30L) AS t(k, va)")
+          .createOrReplaceTempView("lo_a")
+        s.sql("SELECT * FROM VALUES (1L, 5L), (1L, 8L), (2L, null) AS t(k, vb)")
+          .createOrReplaceTempView("lo_b")
+        val dfReject = s.sql(qReject)
         assert(!dfReject.queryExecution.optimizedPlan.treeString.contains("LeftOuter"))
         assert(dfReject.collect().toSeq === expReject)
 
-        val dfKeep = spark.sql(qKeep)
+        val dfKeep = s.sql(qKeep)
         assert(dfKeep.queryExecution.optimizedPlan.treeString.contains("LeftOuter"))
         assert(dfKeep.collect().toSeq === expKeep)
       }
@@ -641,8 +673,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
 
       val j12 = Join(ctr1, ctr2, Inner, Some(EqualTo(sSk, sSk2)), JoinHint.NONE)
       val top = Join(j12, dim, Inner, Some(EqualTo(sSk, dimSk)), JoinHint.NONE)
-      val rewritten =
-        org.apache.spark.sql.catalyst.optimizer.PushSelectiveSemiJoinThroughAggregate(top)
+      val rewritten = PushSelectiveSemiJoinThroughAggregate(top)
       val semiJoins = rewritten.collect { case j: Join if j.joinType == LeftSemi => j }
       assert(semiJoins.size === 2, rewritten.treeString)
       semiJoins.foreach { sj =>
@@ -700,17 +731,20 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
           expected = spark.sql(q).collect().toSeq
         }
-        withSQLConf(
+        withM2ExtensionSession(
             SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
             SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
             SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1") {
-          val df = spark.sql(q)
+            SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD.key -> "-1") { s =>
+          s.read.parquet(s"$p/li").createOrReplaceTempView("w_li")
+          s.read.parquet(s"$p/ord").createOrReplaceTempView("w_ord")
+          s.read.parquet(s"$p/sup").createOrReplaceTempView("w_sup")
+          val df = s.sql(q)
           assert(df.collect().toSeq === expected)
         }
 
         // Also verify structural rewrite when fact tables exceed 512MB/8x ratio
-        withSQLConf(
+        withM2Policy(
             SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
             SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
           val lk = AttributeReference("lk", LongType)()
@@ -741,7 +775,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
             org.apache.spark.sql.catalyst.plans.LeftAnti,
             Some(And(EqualTo(lk, rk2), Not(EqualTo(lv, rv2)))),
             JoinHint.NONE)
-          val fused = org.apache.spark.sql.catalyst.optimizer.FusePairedSemiAntiWitness(anti)
+          val fused = FusePairedSemiAntiWitness(anti)
           assert(fused.treeString.contains("_max_bad"), fused.treeString)
           assert(!fused.treeString.contains("LeftAnti"), fused.treeString)
         }
@@ -818,7 +852,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         Seq(lk),
         Filter(GreaterThan(sumQty.toAttribute, Literal(300L)), agg))
       val semi = Join(ordersRel, having, LeftSemi, Some(EqualTo(ok, lk)), JoinHint.NONE)
-      val rewritten = org.apache.spark.sql.catalyst.optimizer.DeduplicateSemiAntiRight(semi)
+      val rewritten = DeduplicateSemiAntiRight(semi)
       rewritten match {
         case Join(_, r: org.apache.spark.sql.catalyst.plans.logical.RepartitionByExpression,
             LeftSemi, _, _) =>
@@ -829,7 +863,7 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
     }
   }
 
-  test("InlineCTE retains single-table heavy grouped CTE shared with scalar subquery") {
+  test("RetainSharedScalarSubqueryCTE retains heavy grouped CTE only via extension rule") {
     withSQLConf(
         SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
         SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true") {
@@ -853,8 +887,131 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       val mainPlan = org.apache.spark.sql.catalyst.plans.logical.WithCTE(
         Filter(EqualTo(refMain.output(1), scalarSub), refMain),
         Seq(cteDef))
-      val inlined = org.apache.spark.sql.catalyst.optimizer.InlineCTE()(mainPlan)
-      assert(inlined.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE])
+
+      // Core InlineCTE inlines deterministic CTEs when RetainSharedScalarSubqueryCTE is absent.
+      val coreInlined = org.apache.spark.sql.catalyst.optimizer.InlineCTE()(mainPlan)
+      assert(!coreInlined.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE])
+
+      // With RetainSharedScalarSubqueryCTE applied first, InlineCTE preserves the WithCTE barrier.
+      val marked = RetainSharedScalarSubqueryCTE(mainPlan)
+      val extInlined = org.apache.spark.sql.catalyst.optimizer.InlineCTE()(marked)
+      assert(extInlined.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE])
+    }
+  }
+
+  test("Partial-AQE retains blocking build exchange for stats and delays probe shuffle") {
+    val prevRecv = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED)
+    val prevQueue = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY)
+    val prevConn = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED)
+    val prevSrv = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED)
+    val prevAck = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, 1024L)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+    try {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> "false",
+          SQLConf.PIPELINED_SHUFFLE_PARTIAL_AQE_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10m") {
+        import testImplicits._
+        val probeLeaf = spark.range(100).select($"id" as Symbol("lk")).queryExecution.executedPlan
+        val buildLeaf = spark.range(10).select($"id" as Symbol("rk")).queryExecution.executedPlan
+        probeLeaf.setLogicalLink(
+          SizedLeaf(probeLeaf.output.map(_.toAttribute.asInstanceOf[AttributeReference]),
+            BigInt(2L * 1024 * 1024 * 1024)))
+        buildLeaf.setLogicalLink(
+          SizedLeaf(buildLeaf.output.map(_.toAttribute.asInstanceOf[AttributeReference]),
+            BigInt(64L * 1024 * 1024)))
+
+        val probeEx = ShuffleExchangeExec(HashPartitioning(probeLeaf.output, 4), probeLeaf)
+        val buildEx = ShuffleExchangeExec(HashPartitioning(buildLeaf.output, 4), buildLeaf)
+        val smj = SortMergeJoinExec(
+          probeLeaf.output, buildLeaf.output, Inner, None, probeEx, buildEx)
+
+        // Round 1: smaller build side stays regular for AQE stats; larger probe side pipelines!
+        val round1 = AQEEnablePipelinedShuffle.apply(smj).asInstanceOf[SortMergeJoinExec]
+        assert(round1.left.asInstanceOf[ShuffleExchangeExec].pipelined === true)
+        assert(round1.right.asInstanceOf[ShuffleExchangeExec].pipelined === false)
+
+        // Round 2 with skewed materialized build stage: probe falls back to regular so
+        // OptimizeSkewedJoin can split skewed partitions across both sides.
+        val skewedStats = new org.apache.spark.MapOutputStatistics(
+          1, Array(1024L, 1024L, 1024L, 512L * 1024 * 1024))
+        val skewedStage = new ShuffleQueryStageExec(1, buildEx, buildEx.canonicalized) {
+          override def mapStats: Option[org.apache.spark.MapOutputStatistics] = Some(skewedStats)
+          override def getRuntimeStatistics: Statistics =
+            Statistics(sizeInBytes = BigInt(512L * 1024 * 1024))
+        }
+        skewedStage.resultOption.set(Some(skewedStats))
+        val smjWithSkew = SortMergeJoinExec(
+          probeLeaf.output, buildLeaf.output, Inner, None, probeEx, skewedStage)
+        val round2Skewed =
+          AQEEnablePipelinedShuffle.apply(smjWithSkew).asInstanceOf[SortMergeJoinExec]
+        assert(round2Skewed.left.asInstanceOf[ShuffleExchangeExec].pipelined === false)
+      }
+    } finally {
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, prevRecv)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, prevQueue)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, prevConn)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, prevSrv)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, prevAck)
+    }
+  }
+
+  test("Budget-based barrier shuffle cuts deep or expensive pipelines into bounded subgroups") {
+    val prevRecv = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED)
+    val prevQueue = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY)
+    val prevConn = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED)
+    val prevSrv = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED)
+    val prevAck = SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, 1024L)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, true)
+    SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+    try {
+      import testImplicits._
+      val leaf = spark.range(100).select($"id" as Symbol("k")).queryExecution.executedPlan
+      val attr = leaf.output.head.toAttribute.asInstanceOf[AttributeReference]
+      leaf.setLogicalLink(SizedLeaf(Seq(attr), BigInt(10L * 1024 * 1024 * 1024)))
+
+      val ex1 = ShuffleExchangeExec(HashPartitioning(leaf.output, 4), leaf)
+      val mid = ProjectExec(ex1.output, ex1)
+      mid.setLogicalLink(SizedLeaf(Seq(attr), BigInt(8L * 1024 * 1024 * 1024)))
+      val ex2 = ShuffleExchangeExec(HashPartitioning(mid.output, 4), mid)
+      val top = ProjectExec(ex2.output, ex2)
+
+      // 1) Depth bound = 1 hop: deeper exchange pipelines, upper exchange becomes regular barrier.
+      withSQLConf(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_DEPTH.key -> "1",
+          SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_RETRY_BYTES.key -> "1024g") {
+        val cutByDepth = AQEEnablePipelinedShuffle.apply(top)
+        // Top-down collect: outer ex2 is regular (false), inner ex1 is pipelined (true).
+        assert(exchangesWithPipelined(cutByDepth) === Seq(false, true))
+      }
+
+      // 2) Retry-bytes bound = 15g: ex1 alone costs ~10g shuffle (fits); adding ex2 (+8g = 18g >
+      //    15g) forces ex2 to become a regular barrier shuffle.
+      withSQLConf(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_DEPTH.key -> "4",
+          SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_RETRY_BYTES.key -> "15g") {
+        val cutByBytes = AQEEnablePipelinedShuffle.apply(top)
+        assert(exchangesWithPipelined(cutByBytes) === Seq(false, true))
+      }
+    } finally {
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED, prevRecv)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, prevQueue)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, prevConn)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, prevSrv)
+      SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, prevAck)
     }
   }
 }

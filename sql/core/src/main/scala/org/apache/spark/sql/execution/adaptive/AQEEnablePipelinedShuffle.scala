@@ -19,12 +19,14 @@ package org.apache.spark.sql.execution.adaptive
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkEnv
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BaseSubqueryExec, BinaryExecNode, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Opt-in channel shuffle rewrite under AQE. Candidates have no stats-sensitive consumer above
@@ -39,13 +41,22 @@ import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
  */
 object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
 
+  private[adaptive] def supportsStagedAqePlacement(conf: SQLConf): Boolean = {
+    conf.pipelinedShuffleFullPlanAQEEnabled ||
+      (conf.getConf(SQLConf.PIPELINED_SHUFFLE_PARTIAL_AQE_ENABLED) &&
+        conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) &&
+        SparkEnv.get != null &&
+        SparkEnv.get.pipelinedShuffleManager != null &&
+        SparkEnv.get.pipelinedShuffleManager.supportsUnmaterializedRegularBoundary)
+  }
+
   override def apply(plan: SparkPlan): SparkPlan = {
     // Shared environment gate (opt-in flag and manager-specific deployment requirements),
     // identical to the non-AQE rule's -- see PipelinedShuffleEligibility for why it is a
     // correctness gate that must not drift between the two rules.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
-    if (conf.pipelinedShuffleFullPlanAQEEnabled) {
+    if (supportsStagedAqePlacement(conf)) {
       // AQE normally discovers equivalent exchanges when it creates materialized query stages.
       // Pipelined exchanges deliberately do not become query stages, so waiting for that cache
       // would duplicate their producers. Preserve the same exchange-reuse decision first, then

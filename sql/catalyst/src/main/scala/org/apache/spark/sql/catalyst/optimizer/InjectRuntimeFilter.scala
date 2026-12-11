@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
-import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
@@ -51,17 +51,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
     // The creation side's size, and the threshold the input of one bloom filter must not exceed.
     def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
-    def effectiveSizeInBytes: BigInt = {
-      if (conf.pipelinedHashJoinPolicyEnabled &&
-          materializedSizeInBytes.isEmpty &&
-          !useMaterializedThreshold &&
-          !plan.exists(_.isInstanceOf[Join]) &&
-          planFilterSelectivity(plan) <= 0.10) {
-        pipelinedPolicyByteEstimate(plan, conf)
-      } else {
-        sizeInBytes
-      }
-    }
+    def effectiveSizeInBytes: BigInt =
+      conf.logicalJoinAndFilterPolicy.effectiveRuntimeFilterCreationBytes(
+        plan, sizeInBytes, materializedSizeInBytes.isDefined, useMaterializedThreshold, conf)
     def sizeThreshold: Long = if (useMaterializedThreshold) {
       conf.runtimeFilterMaterializedCreationSideThreshold
     } else {
@@ -237,44 +229,13 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val bloomFilterAgg =
       if (rowCount.exists(_.longValue > 0L)) {
         new BloomFilterAggregate(hash, rowCount.get.longValue)
-      } else if (conf.pipelinedHashJoinPolicyEnabled) {
-        // When the creation side only qualified via the widened pipelined-policy threshold under
-        // AQE, skip the extra single-partition bloom-filter scan when the creation filter is
-        // disjunctive or unselective (>= 0.5, e.g. wide IN lists or single-sided inequalities).
-        val hasDisjunctiveCreationFilter = filterCreationSidePlan.exists {
-          case Filter(cond, _) => cond.exists(_.isInstanceOf[Or])
-          case _ => false
-        }
-        if (conf.adaptiveExecutionEnabled &&
-            filterCreationSide.sizeInBytes >
-              conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD) &&
-            (hasDisjunctiveCreationFilter ||
-              planFilterSelectivity(filterCreationSidePlan) >= 0.5)) {
-          return filterApplicationSidePlan
-        }
-        // Without a row count the default sizing (1M items in 8M bits) saturates on a large
-        // filtered dimension and passes nearly every row. Size for the policy's estimated key
-        // count (bounded by the configured ceiling) so compact dimensions stay L1/L2-resident.
-        val configuredExpected =
-          conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_EXPECTED_NUM_ITEMS)
-        val estRows = pipelinedPolicyRowEstimate(filterCreationSidePlan, conf)
-        // A creation side far larger than the filter's capacity yields a saturated filter that
-        // costs a full aggregation job and filters nothing, so do not build one.
-        if (estRows >
-            conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_MAX_ESTIMATED_ITEMS)) {
-          return filterApplicationSidePlan
-        }
-        val expectedNumItems = if (filterCreationSide.sizeInBytes <= 16L * 1024 * 1024) {
-          estRows.min(BigInt(configuredExpected)).toLong.max(4096L)
-        } else {
-          configuredExpected
-        }
-        val numBits = math.min(
-          org.apache.spark.util.sketch.BloomFilter.optimalNumOfBits(expectedNumItems, 0.03),
-          conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
-        new BloomFilterAggregate(hash, Literal(expectedNumItems), Literal(numBits))
       } else {
-        new BloomFilterAggregate(hash)
+        conf.logicalJoinAndFilterPolicy.customBloomFilterAggregate(
+          hash, filterCreationSidePlan, filterCreationSide.sizeInBytes, conf) match {
+          case Some(Some(customAgg)) => customAgg
+          case Some(None) => return filterApplicationSidePlan
+          case None => new BloomFilterAggregate(hash)
+        }
       }
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()
@@ -464,7 +425,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   }
 
   private def isSimpleExpression(e: Expression): Boolean = {
-    if (conf.pipelinedHashJoinPolicyEnabled) {
+    if (conf.logicalJoinAndFilterPolicy.allowRuntimeFilterLikeFamily(conf)) {
       !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT,
         REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF)
     } else {
@@ -605,29 +566,18 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       filterSideJoinKeys: Seq[Expression],
       targetKey: Expression,
       targetInLeft: Boolean): Option[FilterCreationSide] = {
-    val allowedJoin = joinType == Inner || (targetInLeft && joinType == LeftSemi)
-    if (!allowedJoin ||
-        filterSideJoinKeys.isEmpty ||
-        !conf.pipelinedHashJoinPolicyEnabled) {
-      return None
-    }
-    val maxSnowflakeBytes = BigInt(conf.autoBroadcastJoinThreshold.max(10485760L)) * 3
-    val estBytes = pipelinedPolicyByteEstimate(joinPlan, conf)
-    if (estBytes > maxSnowflakeBytes || planFilterSelectivity(filterSide) >= 0.5) {
-      return None
-    }
-    val safeTarget = findExpressionAndTrackLineageDown(targetKey, keySide).exists {
-      case (tracked, _: LeafNode) => isSimpleExpression(tracked)
-      case _ => false
-    }
-    if (!safeTarget) return None
-
-    extractSelectiveFilterOverScan(
-      filterSide,
-      filterSideJoinKeys.head,
-      allowMaterializedCache = false,
-      applicationDistinctCount = None
-    ).map { _ =>
+    conf.logicalJoinAndFilterPolicy.extractCompositeRuntimeFilterCreationSide(
+      joinPlan, joinType, keySide, filterSide, filterSideJoinKeys, targetKey,
+      targetInLeft, conf)(
+      hasSelectiveFilterOverScan = (side, key) =>
+        extractSelectiveFilterOverScan(
+          side, key, allowMaterializedCache = false, applicationDistinctCount = None).isDefined,
+      hasSimpleLineage = (key, side) =>
+        findExpressionAndTrackLineageDown(key, side).exists {
+          case (tracked, _: LeafNode) => isSimpleExpression(tracked)
+          case _ => false
+        }
+    ).map { estBytes =>
       FilterCreationSide(
         targetKey,
         joinPlan,
@@ -883,7 +833,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             //    has a shuffle below it
             // 3. There is no bloom filter on the right key yet
             val canPruneRightSide = canPruneRight(joinType) ||
-              (conf.pipelinedHashJoinPolicyEnabled && joinType == LeftAnti)
+              (joinType == LeftAnti &&
+                conf.logicalJoinAndFilterPolicy.allowRuntimeFilterPruneLeftAntiRight(conf))
             lazy val rightCreationSide = if (canPruneRightSide &&
                 (hasShuffle || probablyHasShuffle(right)) && !hasBloomFilter(newRight, r)) {
               creationSide(right, r, left, l)

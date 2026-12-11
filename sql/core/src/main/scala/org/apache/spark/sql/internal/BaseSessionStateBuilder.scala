@@ -328,11 +328,29 @@ abstract class BaseSessionStateBuilder(
    */
   protected def optimizer: Optimizer = {
     new SparkOptimizer(catalogManager, catalog, experimentalMethods) {
+      override def preOptimizationBatches: Seq[Batch] = {
+        val extra = customPreOptimizationRules
+        if (extra.isEmpty) super.preOptimizationBatches
+        else super.preOptimizationBatches :+ Batch("User Pre Optimization", Once, extra: _*)
+      }
+
       override def earlyScanPushDownRules: Seq[Rule[LogicalPlan]] =
         super.earlyScanPushDownRules ++ customEarlyScanPushDownRules
 
       override def preCBORules: Seq[Rule[LogicalPlan]] =
         super.preCBORules ++ customPreCBORules
+
+      override def postRewriteSubqueryRules: Seq[Rule[LogicalPlan]] =
+        super.postRewriteSubqueryRules ++ customPostRewriteSubqueryRules
+
+      override def postHocOptimizationBatches: Seq[Batch] = {
+        val extra = customPostHocOptimizerRules
+        if (extra.isEmpty) {
+          super.postHocOptimizationBatches
+        } else {
+          super.postHocOptimizationBatches :+ Batch("User Post-Hoc Optimization", Once, extra: _*)
+        }
+      }
 
       override def extendedOperatorOptimizationRules: Seq[Rule[LogicalPlan]] =
         super.extendedOperatorOptimizationRules ++ customOperatorOptimizationRules
@@ -380,6 +398,18 @@ abstract class BaseSessionStateBuilder(
     extensions.buildPreCBORules(session)
   }
 
+  protected def customPreOptimizationRules: Seq[Rule[LogicalPlan]] = {
+    extensions.buildPreOptimizationRules(session)
+  }
+
+  protected def customPostRewriteSubqueryRules: Seq[Rule[LogicalPlan]] = {
+    extensions.buildPostRewriteSubqueryRules(session)
+  }
+
+  protected def customPostHocOptimizerRules: Seq[Rule[LogicalPlan]] = {
+    extensions.buildPostHocOptimizerRules(session)
+  }
+
   /**
    * Planner that converts optimized logical plans to physical plans.
    *
@@ -411,7 +441,10 @@ abstract class BaseSessionStateBuilder(
       extensions.buildQueryStagePrepRules(session),
       extensions.buildRuntimeOptimizerRules(session),
       extensions.buildQueryStageOptimizerRules(session),
-      extensions.buildQueryPostPlannerStrategyRules(session))
+      extensions.buildQueryPostPlannerStrategyRules(session),
+      extensions.buildResultStageOptimizerRules(session),
+      extensions.buildPhysicalPreparationRules(session),
+      extensions.buildExchangePlacementPolicies(session))
   }
 
   protected def planNormalizationRules: Seq[Rule[LogicalPlan]] = {
@@ -471,6 +504,9 @@ abstract class BaseSessionStateBuilder(
    * Build the [[SessionState]].
    */
   def build(): SessionState = {
+    extensions.buildJoinAndFilterPolicy(session).foreach { policy =>
+      conf.setLogicalJoinAndFilterPolicy(policy)
+    }
     new SessionState(
       session.sharedState,
       conf,

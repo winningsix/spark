@@ -64,13 +64,17 @@ case class WindowGroupLimitExec(
   private def fullSortOrder: Seq[SortOrder] =
     partitionSpec.map(SortOrder(_, Ascending)) ++ orderSpec
 
-  private def useHashPartialLimit: Boolean =
+  private def useHashPartialLimit: Boolean = {
+    val hashPartialConf =
+      org.apache.spark.sql.internal.SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED
     mode == Partial &&
       partitionSpec.nonEmpty &&
       limit > 0 &&
       limit <= 1024 &&
-      conf.pipelinedHashJoinPolicyEnabled &&
+      (conf.getConf(hashPartialConf) ||
+        conf.logicalJoinAndFilterPolicy.enableHashPartialWindowGroupLimit(conf)) &&
       !SortOrder.orderingSatisfies(child.outputOrdering, fullSortOrder)
+  }
 
   override def requiredChildOrdering: Seq[Seq[SortOrder]] =
     if (useHashPartialLimit) Seq(Nil) else Seq(fullSortOrder)

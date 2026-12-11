@@ -25,11 +25,13 @@ import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TableFunctionRe
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
 import org.apache.spark.sql.catalyst.expressions.ExpressionInfo
+import org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan}
+import org.apache.spark.sql.execution.exchange.PipelinedExchangePlacementPolicy
 
 /**
  * :: Experimental ::
@@ -117,6 +119,9 @@ class SparkSessionExtensions {
   type QueryPostPlannerStrategyBuilder = SparkSession => Rule[SparkPlan]
   type QueryStagePrepRuleBuilder = SparkSession => Rule[SparkPlan]
   type QueryStageOptimizerRuleBuilder = SparkSession => Rule[SparkPlan]
+  type PhysicalPreparationRuleBuilder = SparkSession => Rule[SparkPlan]
+  type ExchangePlacementPolicyBuilder = SparkSession => PipelinedExchangePlacementPolicy
+  type LogicalJoinAndFilterPolicyBuilder = SparkSession => LogicalJoinAndFilterPolicy
 
   private[this] val columnarRuleBuilders = mutable.Buffer.empty[ColumnarRuleBuilder]
   private[this] val queryPostPlannerStrategyRuleBuilders =
@@ -125,6 +130,14 @@ class SparkSessionExtensions {
   private[this] val runtimeOptimizerRules = mutable.Buffer.empty[RuleBuilder]
   private[this] val queryStageOptimizerRuleBuilders =
     mutable.Buffer.empty[QueryStageOptimizerRuleBuilder]
+  private[this] val resultStageOptimizerRuleBuilders =
+    mutable.Buffer.empty[QueryStageOptimizerRuleBuilder]
+  private[this] val physicalPreparationRuleBuilders =
+    mutable.Buffer.empty[PhysicalPreparationRuleBuilder]
+  private[this] val exchangePlacementPolicyBuilders =
+    mutable.Buffer.empty[ExchangePlacementPolicyBuilder]
+  private[this] val joinAndFilterPolicyBuilders =
+    mutable.Buffer.empty[LogicalJoinAndFilterPolicyBuilder]
 
   /**
    * Build the override rules for columnar execution.
@@ -205,6 +218,53 @@ class SparkSessionExtensions {
    */
   def injectQueryStageOptimizerRule(builder: QueryStageOptimizerRuleBuilder): Unit = {
     queryStageOptimizerRuleBuilders += builder
+  }
+
+  private[sql] def buildResultStageOptimizerRules(session: SparkSession): Seq[Rule[SparkPlan]] = {
+    resultStageOptimizerRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a physical rule applied to the final / pipelined stage of adaptive query execution
+   * after blocking child query stages have materialized.
+   */
+  def injectResultStageOptimizerRule(builder: QueryStageOptimizerRuleBuilder): Unit = {
+    resultStageOptimizerRuleBuilders += builder
+  }
+
+  private[sql] def buildPhysicalPreparationRules(session: SparkSession): Seq[Rule[SparkPlan]] = {
+    physicalPreparationRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a physical plan preparation rule executed during non-AQE query preparation.
+   */
+  def injectPhysicalPreparationRule(builder: PhysicalPreparationRuleBuilder): Unit = {
+    physicalPreparationRuleBuilders += builder
+  }
+
+  private[sql] def buildExchangePlacementPolicies(
+      session: SparkSession): Seq[PipelinedExchangePlacementPolicy] = {
+    exchangePlacementPolicyBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a policy controlling pipelined and barrier shuffle exchange placement.
+   */
+  def injectExchangePlacementPolicy(builder: ExchangePlacementPolicyBuilder): Unit = {
+    exchangePlacementPolicyBuilders += builder
+  }
+
+  private[sql] def buildJoinAndFilterPolicy(
+      session: SparkSession): Option[LogicalJoinAndFilterPolicy] = {
+    joinAndFilterPolicyBuilders.lastOption.map(_.apply(session))
+  }
+
+  /**
+   * Inject a policy customizing logical join cardinality estimation and runtime filter sizing.
+   */
+  def injectJoinAndFilterPolicy(builder: LogicalJoinAndFilterPolicyBuilder): Unit = {
+    joinAndFilterPolicyBuilders += builder
   }
 
   private[this] val resolutionRuleBuilders = mutable.Buffer.empty[RuleBuilder]
@@ -339,6 +399,48 @@ class SparkSessionExtensions {
    */
   def injectPreCBORule(builder: RuleBuilder): Unit = {
     preCBORules += builder
+  }
+
+  private[this] val preOptimizationRuleBuilders = mutable.Buffer.empty[RuleBuilder]
+
+  private[sql] def buildPreOptimizationRules(session: SparkSession): Seq[Rule[LogicalPlan]] = {
+    preOptimizationRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a logical rule executed once before `FinishAnalysis` and `InlineCTE`.
+   */
+  def injectPreOptimizationRule(builder: RuleBuilder): Unit = {
+    preOptimizationRuleBuilders += builder
+  }
+
+  private[this] val postRewriteSubqueryRuleBuilders = mutable.Buffer.empty[RuleBuilder]
+
+  private[sql] def buildPostRewriteSubqueryRules(
+      session: SparkSession): Seq[Rule[LogicalPlan]] = {
+    postRewriteSubqueryRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a logical optimizer rule executed once immediately after `RewriteSubquery` has lowered
+   * predicate subqueries into semi/anti joins and before runtime filter injection.
+   */
+  def injectPostRewriteSubqueryRule(builder: RuleBuilder): Unit = {
+    postRewriteSubqueryRuleBuilders += builder
+  }
+
+  private[this] val postHocOptimizerRuleBuilders = mutable.Buffer.empty[RuleBuilder]
+
+  private[sql] def buildPostHocOptimizerRules(session: SparkSession): Seq[Rule[LogicalPlan]] = {
+    postHocOptimizerRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject a logical optimizer rule executed in `SparkOptimizer.postHocOptimizationBatches`
+   * after regular optimization and runtime filter batches and before CTE lowering.
+   */
+  def injectPostHocOptimizerRule(builder: RuleBuilder): Unit = {
+    postHocOptimizerRuleBuilders += builder
   }
 
   private[this] val plannerStrategyBuilders = mutable.Buffer.empty[StrategyBuilder]

@@ -102,4 +102,22 @@ class PipelinedStageGroupSuite extends SparkFunSuite with MockitoSugar {
     }
     assert(error.getMessage.contains("A materialized dependency cannot be internal"))
   }
+
+  test("connectedStages isolates pipelined subgroups across regular barrier boundaries") {
+    val scan = stage(0, 64)
+    val barrierSink = stage(1, 16, List(scan), pipelined = false)
+    val probe = stage(2, 16, List(barrierSink))
+    val result = stage(3, 8, List(probe), pipelined = false)
+    val all = Seq(scan, barrierSink, probe, result)
+
+    val group1 = PipelinedStageGroup.connectedStages(all, scan)
+    val group2 = PipelinedStageGroup.connectedStages(all, result)
+    assert(group1.map(_.id) === Set(0, 1))
+    assert(group2.map(_.id) === Set(2, 3))
+
+    val desc2 = PipelinedStageGroup.admissionGroupForStages(9, group2)
+    assert(desc2.jobId === 9)
+    assert(desc2.stages.map(s => (s.stageId, s.reader, s.producer)) ===
+      Seq((2, false, true), (3, true, false)))
+  }
 }

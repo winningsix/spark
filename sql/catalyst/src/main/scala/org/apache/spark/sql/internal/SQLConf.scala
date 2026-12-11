@@ -1555,6 +1555,72 @@ object SQLConf {
       .doubleConf
       .createWithDefault(0.75)
 
+  val PIPELINED_SHUFFLE_GROUP_MAX_MEMORY_FRACTION =
+    buildConf("spark.sql.shuffle.distributedPipelined.groupMaxMemoryFraction")
+      .internal()
+      .doc("Maximum fraction of per-executor execution memory that concurrent stateful " +
+        "operators inside one connected pipelined group may reserve before inserting a " +
+        "durable shuffle barrier. Zero or negative disables the memory bound.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doubleConf
+      .createWithDefault(0.80)
+
+  val PIPELINED_SHUFFLE_GROUP_MAX_RETRY_BYTES =
+    buildConf("spark.sql.shuffle.distributedPipelined.groupMaxRetryBytes")
+      .internal()
+      .doc("Maximum estimated cumulative input and intermediate shuffle bytes inside one " +
+        "connected pipelined group before inserting a durable regular shuffle barrier to " +
+        "bound failure-recovery recomputation cost. Zero or negative disables the bound.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefaultString("256g")
+
+  val PIPELINED_SHUFFLE_GROUP_MAX_DEPTH =
+    buildConf("spark.sql.shuffle.distributedPipelined.groupMaxDepth")
+      .internal()
+      .doc("Maximum number of consecutive pipelined shuffle hops inside one connected " +
+        "pipelined stage group before inserting a durable shuffle barrier. Zero or negative " +
+        "disables the depth bound.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .createWithDefault(4)
+
+  val PIPELINED_SHUFFLE_PARTIAL_AQE_ENABLED =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.partialAqe.enabled")
+      .internal()
+      .doc("When true under AQE and distributed pipelined shuffle, retain blocking shuffle " +
+        "query stages where AQE requires global runtime statistics (such as uncertain join " +
+        "build sides, skew handling, and reused exchanges) while delaying and pipelining " +
+        "eligible downstream probe and unary shuffles.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val PIPELINED_SHUFFLE_FALLBACK_ON_FAILURE_ENABLED =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.fallbackOnFailure.enabled")
+      .internal()
+      .doc("When true under AQE, if an execution group containing pipelined shuffles fails " +
+        "before committing output, fall back the remaining unmaterialized pipelined " +
+        "exchanges to regular blocking shuffles while reusing already-materialized stages.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED =
+    buildConf("spark.sql.window.groupLimit.hashPartial.enabled")
+      .internal()
+      .doc("When true, partial WindowGroupLimitExec with bounded k (<= 1024) uses a " +
+        "single-pass hash top-k buffer instead of requiring a pre-shuffle local sort.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PIPELINED_HASH_JOIN_POLICY_ENABLED =
     buildConf("spark.sql.shuffle.distributedPipelined.hashJoinPolicy.enabled")
       .internal()
@@ -10256,16 +10322,25 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def runtimeBloomFilterPerPartitionEnabled: Boolean =
     getConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_ENABLED)
 
-  def runtimeFilterCreationSideThreshold: Long = {
-    val threshold = getConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
-    if (pipelinedHashJoinPolicyEnabled) {
-      math.max(threshold, getConf(PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD))
-    } else {
-      threshold
-    }
+  @transient private var _logicalJoinAndFilterPolicy:
+    org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy =
+    org.apache.spark.sql.catalyst.optimizer.DefaultLogicalJoinAndFilterPolicy
+
+  private[sql] def logicalJoinAndFilterPolicy:
+      org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy =
+    _logicalJoinAndFilterPolicy
+
+  private[sql] def setLogicalJoinAndFilterPolicy(
+      policy: org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy): Unit = {
+    _logicalJoinAndFilterPolicy =
+      if (policy != null) policy
+      else org.apache.spark.sql.catalyst.optimizer.DefaultLogicalJoinAndFilterPolicy
   }
 
-  /** Whether the pipelined join policy applies (see PIPELINED_HASH_JOIN_POLICY_ENABLED). */
+  def runtimeFilterCreationSideThreshold: Long =
+    logicalJoinAndFilterPolicy.runtimeFilterCreationSideThreshold(this)
+
+  /** Whether the pipelined join policy config is set (requires extension policy to take effect). */
   def pipelinedHashJoinPolicyEnabled: Boolean =
     getConf(PIPELINED_HASH_JOIN_POLICY_ENABLED) &&
       (getConf(DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) ||
@@ -11810,6 +11885,7 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def clone(): SQLConf = {
     val result = new SQLConf
+    result.setLogicalJoinAndFilterPolicy(this.logicalJoinAndFilterPolicy)
     getAllConfs.foreach {
       case(k, v) => if (v ne null) result.setConfString(k, v)
     }

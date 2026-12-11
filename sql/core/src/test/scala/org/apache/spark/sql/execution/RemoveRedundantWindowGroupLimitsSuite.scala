@@ -117,14 +117,20 @@ class RemoveRedundantWindowGroupLimitsSuiteAE extends RemoveRedundantWindowGroup
                |""".stripMargin
         }
         val expected = withSQLConf(
-            org.apache.spark.sql.internal.SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key ->
+            org.apache.spark.sql.internal.SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key ->
               "false") {
-          sql(q).collect().sortBy(r => (r.getLong(0), r.getLong(1), r.getLong(2)))
+          val baseDf = sql(q)
+          val basePartials = collectWithSubqueries(baseDf.queryExecution.executedPlan) {
+            case w: WindowGroupLimitExec
+                if w.mode == org.apache.spark.sql.execution.window.Partial => w
+          }
+          assert(basePartials.nonEmpty)
+          assert(unwrapCodegen(basePartials.head.child).isInstanceOf[SortExec],
+            "expected SortExec below Partial WindowGroupLimit when hash partial is off")
+          baseDf.collect().sortBy(r => (r.getLong(0), r.getLong(1), r.getLong(2)))
         }
         withSQLConf(
-            org.apache.spark.sql.internal.SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key ->
-              "true",
-            org.apache.spark.sql.internal.SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key ->
+            org.apache.spark.sql.internal.SQLConf.WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED.key ->
               "true") {
           val df = sql(q)
           val actual = df.collect().sortBy(r => (r.getLong(0), r.getLong(1), r.getLong(2)))

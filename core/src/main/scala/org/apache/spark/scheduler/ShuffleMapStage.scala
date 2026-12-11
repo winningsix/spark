@@ -86,6 +86,12 @@ private[spark] class ShuffleMapStage(
     pipelinedCompletedPartitions += partitionId
   }
 
+  /** Clear transient completed-partition state before a subgroup-atomic retry. */
+  private[scheduler] def resetPipelinedOutputs(): Unit = {
+    pipelinedCompletedPartitions.clear()
+    pendingPartitions.clear()
+  }
+
   override def toString: String = "ShuffleMapStage " + id
 
   /**

@@ -90,4 +90,47 @@ private[scheduler] object PipelinedStageGroup {
     }
     groups.toSeq
   }
+
+  /**
+   * Connected pipelined subgroup containing `target` among `jobStages`, bounded by regular
+   * shuffle dependencies. Returns `Set.empty` when `target` is neither a pipelined producer nor
+   * a consumer of a pipelined parent in `jobStages`.
+   */
+  def connectedStages(jobStages: Iterable[Stage], target: Stage): Set[Stage] = {
+    val stagesById = jobStages.iterator.map(s => s.id -> s).toMap
+    if (!stagesById.contains(target.id)) return Set.empty
+    val adjacent = new HashMap[Int, HashSet[Int]]
+    stagesById.values.foreach { child =>
+      child.parents.filter(p => isPipelinedProducer(p) && stagesById.contains(p.id)).foreach { p =>
+        adjacent.getOrElseUpdate(child.id, new HashSet[Int]) += p.id
+        adjacent.getOrElseUpdate(p.id, new HashSet[Int]) += child.id
+      }
+    }
+    if (!adjacent.contains(target.id) && !isPipelinedProducer(target)) {
+      return Set.empty
+    }
+    val visited = new HashSet[Int]
+    val stack = new mutable.Stack[Int]
+    stack.push(target.id)
+    while (stack.nonEmpty) {
+      val cur = stack.pop()
+      if (visited.add(cur)) {
+        adjacent.getOrElse(cur, Iterable.empty).foreach(stack.push)
+      }
+    }
+    visited.iterator.flatMap(stagesById.get).toSet
+  }
+
+  /** Build a fresh admission descriptor for a specific subgroup about to be resubmitted. */
+  def admissionGroupForStages(jobId: Int, members: Iterable[Stage]): PipelinedGroupAdmission = {
+    val descriptors = members.toSeq.sortBy(_.id).map { stage =>
+      PipelinedStageAdmission(
+        stage.id,
+        stage.getNextAttemptId,
+        stage.numTasks,
+        reader = StreamingShuffleStagePlanning.shuffleIdsReadByStage(stage.rdd).nonEmpty,
+        producer = isPipelinedProducer(stage))
+    }
+    PipelinedGroupAdmission(jobId, descriptors)
+  }
 }

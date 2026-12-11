@@ -100,6 +100,12 @@ private[scheduler] abstract class Stage(
    */
   private[scheduler] var latestFailedBarrierAttemptId: Option[Int] = None
 
+  /**
+   * The latest failed pipelined subgroup attempt when in-place subgroup retry is active.
+   * Straggler completions from this and older attempts are ignored on retry.
+   */
+  private[scheduler] var latestFailedPipelinedGroupAttemptId: Option[Int] = None
+
   val name: String = callSite.shortForm
   val details: String = callSite.longForm
 

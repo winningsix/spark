@@ -58,6 +58,8 @@ private[spark] trait TaskScheduler {
 
   def releasePipelinedGroups(jobId: Int): Unit = { }
 
+  def releasePipelinedGroupStages(stageIds: Set[Int]): Unit = { }
+
   // Submit a sequence of tasks to run.
   def submitTasks(taskSet: TaskSet): Unit
 

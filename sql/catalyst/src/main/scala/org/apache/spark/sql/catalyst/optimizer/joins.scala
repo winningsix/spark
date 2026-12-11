@@ -27,14 +27,11 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.{ExtractAllEquiJoinKeys, ExtractEquiJoinKeys, ExtractFiltersAndInnerJoins, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StringType
-import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
 /**
@@ -362,51 +359,32 @@ trait JoinSelectionHelper extends Logging {
       join: Join,
       hintOnly: Boolean,
       conf: SQLConf): Option[BuildSide] = {
-    lazy val equiKeysOpt = join match {
-      case ExtractEquiJoinKeys(_, lKeys, rKeys, _, _, _, _, _) => Some((lKeys, rKeys))
-      case _ => None
-    }
-    def runtimeBuildAllowed(
-        build: LogicalPlan,
-        streamed: LogicalPlan,
-        streamedCanBroadcast: Boolean): Boolean = {
-      if (hasSelectiveReduction(build) || !build.stats.isRuntime) {
-        true
-      } else {
-        !streamedCanBroadcast || streamed.stats.isRuntime || !hasSelectiveReduction(streamed)
-      }
-    }
+    val policy = conf.logicalJoinAndFilterPolicy
     def shouldBuildLeft(): Boolean = {
       if (hintOnly) {
         hintToShuffleHashJoinLeft(join.hint)
       } else {
-        (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.left, conf) &&
-          runtimeBuildAllowed(join.left, join.right, canBuildBroadcastRight(join.joinType)) &&
-          muchSmaller(join.left, join.right, conf) &&
-          (!pipelinedHashJoinPolicy(conf) ||
-            !equiKeysOpt.exists { case (_, rKeys) =>
-              streamedSideAlreadyMergeSortedOnKeys(join.right, rKeys, conf)
-            })) || forceApplyShuffledHashJoin(conf)
+        (!policy.preferSortMergeJoin(conf) &&
+          canBuildLocalHashMapBySize(join.left, conf) &&
+          policy.canBuildShuffledHashJoinSide(
+            join, buildLeft = true, canBuildBroadcastRight(join.joinType), conf) &&
+          muchSmaller(join.left, join.right, conf)) || forceApplyShuffledHashJoin(conf)
       }
     }
     def shouldBuildRight(): Boolean = {
       if (hintOnly) {
         hintToShuffleHashJoinRight(join.hint)
       } else {
-        (!preferSortMergeJoin(conf) && canBuildLocalHashMapBySize(join.right, conf) &&
-          runtimeBuildAllowed(join.right, join.left, canBuildBroadcastLeft(join.joinType)) &&
-          muchSmaller(join.right, join.left, conf) &&
-          (!pipelinedHashJoinPolicy(conf) ||
-            !equiKeysOpt.exists { case (lKeys, _) =>
-              streamedSideAlreadyMergeSortedOnKeys(join.left, lKeys, conf)
-            })) || forceApplyShuffledHashJoin(conf)
+        (!policy.preferSortMergeJoin(conf) &&
+          canBuildLocalHashMapBySize(join.right, conf) &&
+          policy.canBuildShuffledHashJoinSide(
+            join, buildLeft = false, canBuildBroadcastLeft(join.joinType), conf) &&
+          muchSmaller(join.right, join.left, conf)) || forceApplyShuffledHashJoin(conf)
       }
     }
     getBuildSide(
-      canBuildShuffledHashJoinLeft(join.joinType) && shouldBuildLeft() &&
-        (hintOnly || !pipelinedHashJoinPolicy(conf) || join.joinType != LeftOuter),
-      canBuildShuffledHashJoinRight(join.joinType) && shouldBuildRight() &&
-        (hintOnly || !pipelinedHashJoinPolicy(conf) || join.joinType != RightOuter),
+      canBuildShuffledHashJoinLeft(join.joinType) && shouldBuildLeft(),
+      canBuildShuffledHashJoinRight(join.joinType) && shouldBuildRight(),
       join.left,
       join.right
     )
@@ -504,7 +482,8 @@ trait JoinSelectionHelper extends Logging {
 
   def getSmallerSide(left: LogicalPlan, right: LogicalPlan): BuildSide = {
     val conf = SQLConf.get
-    if (hashJoinSizeEstimate(right, conf) <= hashJoinSizeEstimate(left, conf)) {
+    val policy = conf.logicalJoinAndFilterPolicy
+    if (policy.estimateJoinSideBytes(right, conf) <= policy.estimateJoinSideBytes(left, conf)) {
       BuildRight
     } else {
       BuildLeft
@@ -515,18 +494,8 @@ trait JoinSelectionHelper extends Logging {
    * Matches a plan whose output should be small enough to be used in broadcast join.
    */
   def canBroadcastBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val autoBroadcastJoinThreshold = if (plan.stats.isRuntime) {
-      conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
-        .getOrElse(conf.autoBroadcastJoinThreshold)
-    } else if (pipelinedHashJoinPolicy(conf)) {
-      // A tiny build side keyed on a low-cardinality column (for example a filtered nation or
-      // region table) would co-partition the whole probe side into one or a few shuffle
-      // partitions. Broadcasting it instead keeps the probe side evenly parallel.
-      math.max(conf.autoBroadcastJoinThreshold,
-        conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_BROADCAST_THRESHOLD))
-    } else {
-      conf.autoBroadcastJoinThreshold
-    }
+    val autoBroadcastJoinThreshold =
+      conf.logicalJoinAndFilterPolicy.broadcastJoinThreshold(plan, conf)
     plan.stats.sizeInBytes >= 0 && plan.stats.sizeInBytes <= autoBroadcastJoinThreshold
   }
 
@@ -709,20 +678,6 @@ trait JoinSelectionHelper extends Logging {
     }
   }
 
-  private def hasSelectiveReduction(plan: LogicalPlan): Boolean = {
-    plan.exists {
-      case Filter(cond, _) =>
-        filterSelectivity(cond) < 1.0 ||
-          cond.exists {
-            case _: BloomFilterMightContain | _: DynamicPruning => true
-            case _ => false
-          }
-      case _: Join | _: Aggregate => true
-      case s: LogicalQueryStage => hasSelectiveReduction(s.logicalPlan)
-      case _ => false
-    }
-  }
-
   /**
    * Matches a plan whose single partition should be small enough to build a hash table.
    *
@@ -730,36 +685,16 @@ trait JoinSelectionHelper extends Logging {
    * dynamic.
    */
   private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val inSharedCte = plan.exists(
-      _.getTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE).contains(true)) ||
-      (plan match {
-        case s: LogicalQueryStage =>
-          s.logicalPlan.exists(
-            _.getTagValue(ReplaceCTERefWithRepartition.MATERIALIZE_FOR_REUSE).contains(true))
-        case _ => false
-      })
-    val selectiveReduction =
-      hasSelectiveReduction(plan) || (!inSharedCte && plan.stats.isRuntime)
-    val localMapThreshold = if (pipelinedHashJoinPolicy(conf) &&
-        (!conf.adaptiveExecutionEnabled || selectiveReduction)) {
-      Some(conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_LOCAL_MAP_THRESHOLD))
-    } else {
-      conf.getConf(SQLConf.MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD)
-    }
-    localMapThreshold match {
-      case Some(threshold) =>
-        val size = hashJoinSizeEstimate(plan, conf)
-        !plan.isStreaming && threshold > 0 && size < conf.defaultSizeInBytes &&
-          size <= BigInt(threshold) * conf.numShufflePartitions
-      case None =>
-        val size = if (pipelinedHashJoinPolicy(conf)) {
-          hashJoinSizeEstimate(plan, conf)
-        } else {
-          plan.stats.sizeInBytes
-        }
-        (!pipelinedHashJoinPolicy(conf) || !conf.adaptiveExecutionEnabled ||
-          selectiveReduction) &&
-          !inSharedCte && size < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+    val policy = conf.logicalJoinAndFilterPolicy
+    policy.canBuildLocalHashMapBySize(plan, conf).getOrElse {
+      conf.getConf(SQLConf.MAX_SHUFFLE_HASH_JOIN_LOCAL_MAP_THRESHOLD) match {
+        case Some(threshold) =>
+          val size = policy.estimateJoinSideBytes(plan, conf)
+          !plan.isStreaming && threshold > 0 && size < conf.defaultSizeInBytes &&
+            size <= BigInt(threshold) * conf.numShufflePartitions
+        case None =>
+          plan.stats.sizeInBytes < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+      }
     }
   }
 
@@ -772,275 +707,19 @@ trait JoinSelectionHelper extends Logging {
    * use the size of bytes here as estimation.
    */
   private def muchSmaller(a: LogicalPlan, b: LogicalPlan, conf: SQLConf): Boolean = {
-    val factor = if (pipelinedHashJoinPolicy(conf)) {
-      conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_FACTOR)
-    } else {
-      conf.getConf(SQLConf.SHUFFLE_HASH_JOIN_FACTOR)
-    }
-    hashJoinSizeEstimate(a, conf) * factor <= hashJoinSizeEstimate(b, conf)
+    val policy = conf.logicalJoinAndFilterPolicy
+    val factor = policy.shuffleHashJoinFactor(conf)
+    policy.estimateJoinSideBytes(a, conf) * factor <= policy.estimateJoinSideBytes(b, conf)
   }
 
-  /**
-   * Whether the pipelined-execution hash join policy applies to this query.
-   *
-   * A sort is a pipeline breaker: a sort-merge join cannot emit a row until both inputs are
-   * fully sorted, which defeats concurrent producer/consumer execution and forces large
-   * sorts to spill. Pipelined execution already materializes every shuffled-hash-join build
-   * subtree before its probe pipeline starts, so the build side is a bounded, durable input
-   * and the large side can stream through the probe without sorting. When distributed
-   * pipelined shuffle is enabled for the query and this policy is on, static join selection
-   * therefore prefers a shuffled hash join whenever the (join-aware) estimated build input
-   * fits the policy's per-partition threshold and is at least the policy factor smaller than
-   * the streamed side. It never builds the preserved side of an outer join, whose hash table
-   * must also track matches. Regular (non-pipelined) queries are unaffected.
-   */
-  private def pipelinedHashJoinPolicy(conf: SQLConf): Boolean =
-    conf.pipelinedHashJoinPolicyEnabled
-
-  private def preferSortMergeJoin(conf: SQLConf): Boolean =
-    conf.preferSortMergeJoin && !pipelinedHashJoinPolicy(conf)
-
-  /** Byte size estimate used by the pipelined hash join policy (filter- and join-aware). */
   def pipelinedPolicyByteEstimate(plan: LogicalPlan, conf: SQLConf): BigInt =
-    hashJoinSizeEstimate(plan, conf)
+    conf.logicalJoinAndFilterPolicy.estimateJoinSideBytes(plan, conf)
 
-  /** Row estimate used by the pipelined hash join policy (filter- and join-aware). */
   def pipelinedPolicyRowEstimate(plan: LogicalPlan, conf: SQLConf): BigInt =
-    hashJoinSizeEstimate(plan, conf) / EstimationUtils.getSizePerRow(plan.output).max(1)
+    conf.logicalJoinAndFilterPolicy.estimateJoinSideRows(plan, conf)
 
-  /**
-   * Size estimate used only for static shuffled-hash-join selection (and, under the pipelined
-   * hash join policy, to skip saturated runtime bloom filters).
-   *
-   * Without CBO, an equi-join's sizeInBytes is the product of its children's sizes and a filter
-   * keeps its child's size, which makes every join output ineligible as a hash-join build side
-   * and makes a filtered fact table look as large as an unfiltered one. When
-   * SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE or the pipelined hash join policy is enabled:
-   *  - a filter scales its child's rows by a heuristic selectivity;
-   *  - an inner equi-join is treated as a key/foreign-key join: it keeps the larger input's rows
-   *    scaled by the fraction of base rows that survive the smaller input's filters (a filtered
-   *    dimension filters the fact side);
-   *  - a semi join keeps its left rows scaled by the right side's fraction, and an anti or outer
-   *    join keeps its preserved side's rows;
-   * all scaled by output row width and capped by the logical sizeInBytes. This only changes
-   * which side may be built; it does not alter logical statistics used by any other rule.
-   */
-  private def hashJoinSizeEstimate(plan: LogicalPlan, conf: SQLConf): BigInt = {
-    if (!conf.getConf(SQLConf.HASH_JOIN_EQUI_JOIN_SIZE_ESTIMATE) &&
-        !pipelinedHashJoinPolicy(conf)) {
-      return plan.stats.sizeInBytes
-    }
-    def width(p: LogicalPlan): BigInt = EstimationUtils.getSizePerRow(p.output)
-    def rows(p: LogicalPlan): BigInt = estimate(p) / width(p).max(1)
-    def scale(n: BigInt, f: Double): BigInt = (BigDecimal(n) * BigDecimal(f)).toBigInt.max(1)
-    // Fraction of the underlying base rows that survive filters (and filtered dimension joins).
-    // A foreign-key join keeps the larger side's rows scaled by the smaller side's fraction.
-    def extractGroupedAgg(p: LogicalPlan): Option[Aggregate] = p match {
-      case a: Aggregate if a.groupingExpressions.nonEmpty => Some(a)
-      case Project(_, child) => extractGroupedAgg(child)
-      case r: RepartitionOperation => extractGroupedAgg(r.child)
-      case s: LogicalQueryStage => extractGroupedAgg(s.logicalPlan)
-      case _ => None
-    }
-    def isPostAggHavingFilter(condition: Expression, child: LogicalPlan): Boolean = {
-      extractGroupedAgg(child).exists { agg =>
-        val groupAttrs = AttributeSet(agg.groupingExpressions.collect {
-          case ne: NamedExpression => ne.toAttribute
-        })
-        condition.references.intersect(agg.outputSet -- groupAttrs).nonEmpty
-      }
-    }
-    def baseBytes(p: LogicalPlan): BigInt = p match {
-      case Filter(_, child) => baseBytes(child)
-      case Project(_, child) => baseBytes(child)
-      case r: RepartitionOperation => baseBytes(r.child)
-      case a: Aggregate => baseBytes(a.child)
-      case s: LogicalQueryStage => baseBytes(s.logicalPlan)
-      case ExtractEquiJoinKeys(_, _, _, _, _, left, right, _) =>
-        baseBytes(left).max(baseBytes(right))
-      case _ => p.stats.sizeInBytes
-    }
-    def splitConjuncts(e: Expression): Seq[Expression] = e match {
-      case And(l, r) => splitConjuncts(l) ++ splitConjuncts(r)
-      case other => Seq(other)
-    }
-    def fraction(p: LogicalPlan): Double = p match {
-      case Filter(condition, child) if isPostAggHavingFilter(condition, child) =>
-        fraction(child) * math.min(0.02, filterSelectivity(condition))
-      case Filter(condition, child) => fraction(child) * filterSelectivity(condition)
-      case Project(_, child) => fraction(child)
-      case r: RepartitionOperation => fraction(r.child)
-      case s: LogicalQueryStage => fraction(s.logicalPlan)
-      case ExtractEquiJoinKeys(joinType, _, _, _, _, left, right, _) => joinType match {
-        case Inner | LeftSemi => fraction(left) * fraction(right)
-        case LeftAnti | LeftOuter => fraction(left)
-        case RightOuter => fraction(right)
-        case _ => 1.0
-      }
-      case _ => 1.0
-    }
-    def stripKeyBloom(p: LogicalPlan, keys: AttributeSet): LogicalPlan = p match {
-      case f @ Filter(cond, child) if keys.nonEmpty =>
-        val allConjuncts = splitConjuncts(cond)
-        val kept = allConjuncts.filterNot {
-          case bf: BloomFilterMightContain => bf.right.references.subsetOf(keys)
-          case _ => false
-        }
-        val inner = stripKeyBloom(child, keys)
-        if (kept.isEmpty) inner
-        else if (kept.size == allConjuncts.size && (inner eq child)) f
-        else Filter(kept.reduceLeft(And), inner)
-      case pr @ Project(ps, child) if keys.nonEmpty =>
-        val aliasBack = AttributeSet(ps.filter(ne => keys.contains(ne.toAttribute))
-          .flatMap(_.references))
-        val inner = stripKeyBloom(child, if (aliasBack.nonEmpty) aliasBack else keys)
-        if (inner eq child) pr else pr.copy(child = inner)
-      case _ => p
-    }
-    def dimFraction(dim: LogicalPlan, dimKeys: AttributeSet): Double = dim match {
-      case s: LogicalQueryStage =>
-        val staticFrac = fraction(stripKeyBloom(s.logicalPlan, dimKeys))
-        s.stats.rowCount.filter(_ >= 0) match {
-          case Some(rc) =>
-            val rawRows = (baseBytes(s.logicalPlan) / width(s).max(1)).max(1)
-            val runtimeFrac = (rc.toDouble / rawRows.toDouble).min(1.0).max(1e-7)
-            math.min(staticFrac, runtimeFrac)
-          case None => staticFrac
-        }
-      case other => fraction(stripKeyBloom(other, dimKeys))
-    }
-    def estimate(p: LogicalPlan): BigInt = {
-      val estimated = p match {
-        case j @ ExtractEquiJoinKeys(joinType, lKeys, rKeys, _, _, left, right, _) =>
-          val maxBase = baseBytes(left).max(baseBytes(right))
-          val useAnchored = maxBase <= BigInt(16L * 1024 * 1024 * 1024)
-          val lKeySet = AttributeSet(lKeys.flatMap(_.references))
-          val rKeySet = AttributeSet(rKeys.flatMap(_.references))
-          joinType match {
-            case Inner if useAnchored =>
-              val leftIsFact = baseBytes(left) >= baseBytes(right)
-              val (fact, dim, factKeys, dimKeys) =
-                if (leftIsFact) (left, right, lKeySet, rKeySet)
-                else (right, left, rKeySet, lKeySet)
-              scale(rows(stripKeyBloom(fact, factKeys)), dimFraction(dim, dimKeys)) * width(j)
-            case Inner =>
-              val (l, r) = (rows(left), rows(right))
-              val smaller = if (l >= r) right else left
-              scale(l.max(r), fraction(smaller)) * width(j)
-            case LeftSemi if useAnchored =>
-              scale(rows(stripKeyBloom(left, lKeySet)), dimFraction(right, rKeySet)) * width(j)
-            case LeftSemi =>
-              scale(rows(left), fraction(right)) * width(j)
-            case LeftAnti | LeftOuter => rows(left) * width(j)
-            case RightOuter => rows(right) * width(j)
-            case _ => p.stats.sizeInBytes
-          }
-        case Project(_, child) => rows(child) * width(p)
-        case r: RepartitionOperation => rows(r.child) * width(p)
-        case Filter(condition, child) if isPostAggHavingFilter(condition, child) =>
-          scale(rows(child), math.min(0.02, filterSelectivity(condition))) * width(p)
-        case Filter(condition, child) => scale(rows(child), filterSelectivity(condition)) * width(p)
-        case a: Aggregate
-            if a.groupingExpressions.length >= 3 &&
-              !a.groupingExpressions.exists(_.dataType == StringType) =>
-          scale(rows(a.child), 0.5) * width(p)
-        case s: LogicalQueryStage
-            if extractGroupedAgg(s).exists(a =>
-              a.groupingExpressions.length >= 3 &&
-                !a.groupingExpressions.exists(_.dataType == StringType)) =>
-          val baseRows = s.stats.rowCount.filter(_ >= 0)
-            .getOrElse((p.stats.sizeInBytes / width(p).max(1)).max(1))
-          scale(baseRows.max(1), 0.5) * width(p)
-        case _ => p.stats.sizeInBytes
-      }
-      estimated.min(p.stats.sizeInBytes)
-    }
-    estimate(plan)
-  }
-
-  private def streamedSideAlreadyMergeSortedOnKeys(
-      streamed: LogicalPlan,
-      streamedKeys: Seq[Expression],
-      conf: SQLConf): Boolean = streamed match {
-    case Project(projectList, child) =>
-      val aliasMap = AttributeMap(projectList.collect {
-        case a: Alias => a.toAttribute -> a.child
-      })
-      val mappedKeys = streamedKeys.map(_.transform {
-        case attr: Attribute => aliasMap.getOrElse(attr, attr)
-      })
-      streamedSideAlreadyMergeSortedOnKeys(child, mappedKeys, conf)
-    case Filter(_, child) =>
-      streamedSideAlreadyMergeSortedOnKeys(child, streamedKeys, conf)
-    case childJoin @ ExtractEquiJoinKeys(Inner, lKeys, rKeys, _, _, _, _, _) =>
-      def sameKeySeq(a: Seq[Expression], b: Seq[Expression]): Boolean =
-        a.size == b.size && a.zip(b).forall { case (x, y) => x.semanticEquals(y) }
-      (sameKeySeq(lKeys, streamedKeys) || sameKeySeq(rKeys, streamedKeys)) &&
-        !canPlanAsBroadcastHashJoin(childJoin, conf) &&
-        getShuffleHashJoinBuildSide(childJoin, hintOnly = false, conf).isEmpty
-    case _ => false
-  }
-
-  protected def planFilterSelectivity(plan: LogicalPlan): Double = plan match {
-    case Filter(cond, child) => planFilterSelectivity(child) * filterSelectivity(cond)
-    case Project(_, child) => planFilterSelectivity(child)
-    case Join(l, r, Inner | LeftSemi, _, _) =>
-      planFilterSelectivity(l) * planFilterSelectivity(r)
-    case _ => 1.0
-  }
-
-  /**
-   * Heuristic selectivity of a filter condition, used only by [[hashJoinSizeEstimate]].
-   * Without column statistics, a filtered scan is otherwise estimated at its full size, which
-   * makes a heavily filtered fact table look larger than an unfiltered one and picks the wrong
-   * hash-join build side. Null checks are free; equality, IN lists, ranges and pattern
-   * matches each reduce the estimate by a fixed factor.
-   */
-  private def filterSelectivity(condition: Expression): Double = {
-    def collectConjuncts(e: Expression): Seq[Expression] = e match {
-      case And(l, r) => collectConjuncts(l) ++ collectConjuncts(r)
-      case other => Seq(other)
-    }
-    val conjuncts = collectConjuncts(condition)
-    val lowerCols = conjuncts.collect {
-      case GreaterThan(a: Attribute, _: Literal) => a.exprId
-      case GreaterThanOrEqual(a: Attribute, _: Literal) => a.exprId
-      case LessThan(_: Literal, a: Attribute) => a.exprId
-      case LessThanOrEqual(_: Literal, a: Attribute) => a.exprId
-    }.toSet
-    val upperCols = conjuncts.collect {
-      case LessThan(a: Attribute, _: Literal) => a.exprId
-      case LessThanOrEqual(a: Attribute, _: Literal) => a.exprId
-      case GreaterThan(_: Literal, a: Attribute) => a.exprId
-      case GreaterThanOrEqual(_: Literal, a: Attribute) => a.exprId
-    }.toSet
-    val boundedCols = lowerCols.intersect(upperCols)
-    def selectivity(e: Expression): Double = e match {
-      case And(left, right) => selectivity(left) * selectivity(right)
-      case Or(left, right) =>
-        val (l, r) = (selectivity(left), selectivity(right))
-        math.min(1.0, l + r - l * r)
-      case Not(child) => math.max(0.5, 1.0 - selectivity(child))
-      case _: IsNotNull => 1.0
-      // Without column statistics an equality may hit a low-cardinality column (e.g. a flag),
-      // so stay conservative: underestimating a hash build side risks an executor OOM.
-      // Single-character string codes are typically status flags with a tiny domain.
-      case EqualTo(_, Literal(v: UTF8String, _: StringType)) if v.numChars() <= 1 => 0.5
-      case EqualTo(Literal(v: UTF8String, _: StringType), _) if v.numChars() <= 1 => 0.5
-      case _: EqualTo | _: EqualNullSafe => 0.25
-      case _: BloomFilterMightContain => 0.2
-      case in: In => math.min(1.0, 0.25 * in.list.size)
-      case in: InSet => math.min(1.0, 0.25 * in.hset.size)
-      case LessThan(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
-      case LessThanOrEqual(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
-      case GreaterThan(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
-      case GreaterThanOrEqual(a: Attribute, _: Literal) if boundedCols.contains(a.exprId) => 0.2
-      case _: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual => 0.5
-      case _: Like | _: StartsWith | _: EndsWith | _: Contains => 0.25
-      case _ => 1.0
-    }
-    math.max(0.001, selectivity(condition))
-  }
+  protected def planFilterSelectivity(plan: LogicalPlan): Double =
+    SQLConf.get.logicalJoinAndFilterPolicy.planFilterSelectivity(plan)
 
   /**
    * Returns whether a shuffled hash join should be force applied.

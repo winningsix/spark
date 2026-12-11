@@ -905,7 +905,9 @@ object QueryExecution {
       // output ordering, so running sort-removal first could strip a sort that the scan appeared
       // to satisfy and then silently lose that ordering. (This also matches the AQE rule order,
       // see `AdaptiveSparkPlanExec.queryStagePreparationRules`.)
-      RemoveRedundantSorts,
+      RemoveRedundantSorts) ++
+      sparkSession.sessionState.adaptiveRulesHolder.physicalPreparationRules ++
+      Seq(
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),

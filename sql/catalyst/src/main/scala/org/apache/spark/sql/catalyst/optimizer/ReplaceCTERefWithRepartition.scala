@@ -62,7 +62,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
             inlined
           } else {
             val r = RepartitionByExpression(Seq.empty, inlined, None)
-            if (!plan.isStreaming && conf.pipelinedHashJoinPolicyEnabled) {
+            if (!plan.isStreaming && cteDef.getTagValue(MATERIALIZE_FOR_REUSE).contains(true)) {
               inlined.foreach(_.setTagValue(MATERIALIZE_FOR_REUSE, true))
               r.setTagValue(MATERIALIZE_FOR_REUSE, true)
             }

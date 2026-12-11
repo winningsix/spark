@@ -252,7 +252,7 @@ case class ShuffleExchangeExec(
   @transient private var pipelinedExchangeReuseKey: Int = id
   @transient private var pipelinedSequentialReplayCount: Int = 0
 
-  private[exchange] def pipelinedReuseKey: Int = pipelinedExchangeReuseKey
+  private[sql] def pipelinedReuseKey: Int = pipelinedExchangeReuseKey
 
   private[exchange] def setPipelinedReaderRouteMultiplicity(multiplicity: Int): Unit = {
     require(multiplicity > 0, s"Reader route multiplicity must be positive: $multiplicity")

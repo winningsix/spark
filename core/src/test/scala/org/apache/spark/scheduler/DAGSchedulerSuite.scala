@@ -6975,6 +6975,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
 
   private def assertDataStructuresEmpty(): Unit = {
     assert(scheduler.pendingPipelinedPrefixes.isEmpty)
+    assert(scheduler.pendingPipelinedSubgroups.isEmpty)
+    assert(scheduler.pipelinedSubgroupFailures.isEmpty)
     assert(scheduler.activeJobs.isEmpty)
     assert(scheduler.failedStages.isEmpty)
     assert(scheduler.jobIdToActiveJob.isEmpty)
@@ -10671,6 +10673,160 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       parameters = scala.collection.immutable.Map(
         "message" -> "Can't run submitMapStage on RDD with 0 partitions."))
     assertDataStructuresEmpty()
+  }
+
+  test("pipelined subgroup retry: retries only the failed subgroup above a regular barrier") {
+    val prevMaxAttempts = sc.conf.get(config.PIPELINED_GROUP_MAX_ATTEMPTS)
+    sc.conf.set(config.PIPELINED_GROUP_MAX_ATTEMPTS, 2)
+    try {
+      val regularRoot = new MyRDD(sc, 2, Nil)
+      val regularDep = new ShuffleDependency(regularRoot, new HashPartitioner(2))
+      val prefixReader = new MyRDD(sc, 2, List(regularDep), tracker = mapOutputTracker)
+      submit(prefixReader, Array(0, 1))
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets(1), Seq((Success, 1), (Success, 2)))
+      results.clear()
+
+      val taskSetsBefore = taskSets.size
+      val producerRdd = new MyRDD(sc, 2, List(regularDep), tracker = mapOutputTracker)
+      val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+      val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+      submit(consumerRdd, Array(0, 1))
+      assert(taskSets.size === taskSetsBefore + 2)
+
+      val attempt0Sets = taskSets.drop(taskSetsBefore)
+      val attempt0Producer = attempt0Sets.find { ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq producerRdd
+      }.get
+      val attempt0Consumer = attempt0Sets.find { ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd
+      }.get
+
+      // Complete 1 producer partition in attempt 0, then fail the consumer task set.
+      runEvent(makeCompletionEvent(attempt0Producer.tasks(0), Success, makeMapStatus("hostA", 2)))
+      failed(attempt0Consumer, "transient consumer task failure")
+      assert(failure === null, "first subgroup failure must schedule retry rather than abort job")
+      assert(scheduler.runningStages.isEmpty)
+
+      // Late straggler from attempt 0 must be ignored.
+      runEvent(makeCompletionEvent(attempt0Producer.tasks(1), Success, makeMapStatus("hostB", 2)))
+      val producerStage =
+        scheduler.stageIdToStage(attempt0Producer.stageId).asInstanceOf[ShuffleMapStage]
+      assert(producerStage.numAvailableOutputs === 0)
+
+      val beforeRetrySets = taskSets.size
+      scheduler.resubmitFailedStages()
+      assert(taskSets.size === beforeRetrySets + 2,
+        "only producer + consumer of the failed subgroup should be resubmitted")
+      assert(!scheduler.runningStages.exists(_.rdd eq regularRoot),
+        "materialized regular barrier prefix must not re-run")
+
+      val attempt1Sets = taskSets.drop(beforeRetrySets)
+      val attempt1Producer = attempt1Sets.find { ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq producerRdd
+      }.get
+      val attempt1Consumer = attempt1Sets.find { ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd
+      }.get
+      assert(attempt1Producer.stageAttemptId === 1)
+      assert(attempt1Consumer.stageAttemptId === 1)
+
+      complete(attempt1Producer, Seq(
+        (Success, makeMapStatus("hostA", 2)),
+        (Success, makeMapStatus("hostB", 2))))
+      complete(attempt1Consumer, Seq((Success, 100), (Success, 101)))
+      assert(results === Map(0 -> 100, 1 -> 101))
+      sc.listenerBus.waitUntilEmpty()
+      assertDataStructuresEmpty()
+    } finally {
+      sc.conf.set(config.PIPELINED_GROUP_MAX_ATTEMPTS, prevMaxAttempts)
+    }
+  }
+
+  test("pipelined subgroup retry: re-materializes lost regular barrier partition before retry") {
+    val prevMaxAttempts = sc.conf.get(config.PIPELINED_GROUP_MAX_ATTEMPTS)
+    sc.conf.set(config.PIPELINED_GROUP_MAX_ATTEMPTS, 2)
+    try {
+      val regularRoot = new MyRDD(sc, 2, Nil)
+      val regularDep = new ShuffleDependency(regularRoot, new HashPartitioner(2))
+      val prefixReader = new MyRDD(sc, 2, List(regularDep), tracker = mapOutputTracker)
+      submit(prefixReader, Array(0, 1))
+      val regStageId = taskSets.head.stageId
+      complete(taskSets.head, Seq(
+        (Success, makeMapStatus("hostA", 2)),
+        (Success, makeMapStatus("hostB", 2))))
+      complete(taskSets(1), Seq((Success, 1), (Success, 2)))
+      results.clear()
+
+      val taskSetsBefore = taskSets.size
+      val producerRdd = new MyRDD(sc, 2, List(regularDep), tracker = mapOutputTracker)
+      val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+      val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+      submit(consumerRdd, Array(0, 1))
+      val producerTs = taskSets.drop(taskSetsBefore).find { ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq producerRdd
+      }.get
+
+      // Producer hits FetchFailed on regularDep mapIndex 0 (hostA).
+      runEvent(makeCompletionEvent(
+        producerTs.tasks(0),
+        FetchFailed(makeBlockManagerId("hostA"), regularDep.shuffleId, 0L, 0, 0, "lost hostA"),
+        null))
+      assert(failure === null, "first FetchFailed should trigger subgroup recovery")
+      assert(scheduler.runningStages.isEmpty, "gang must release all slots before prefix rerun")
+
+      val beforePrefixResubmit = taskSets.size
+      scheduler.resubmitFailedStages()
+      // Only the missing partition of regularRoot runs first while the subgroup waits!
+      assert(taskSets.size === beforePrefixResubmit + 1)
+      val regRetryTs = taskSets.last
+      assert(scheduler.stageIdToStage(regRetryTs.stageId).rdd eq regularRoot)
+      assert(regRetryTs.tasks.length === 1, "only lost mapIndex 0 on hostA should rerun")
+
+      val beforeSubgroupResubmit = taskSets.size
+      complete(regRetryTs, Seq((Success, makeMapStatus("hostC", 2))))
+      // Once the regular barrier is complete again, the pipelined subgroup co-schedules!
+      assert(taskSets.size === beforeSubgroupResubmit + 2)
+      val retrySets = taskSets.drop(beforeSubgroupResubmit)
+      val retryProd = retrySets.find(ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq producerRdd).get
+      val retryCons = retrySets.find(ts =>
+        scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+
+      // Verify a second failure exhausts maxAttempts=2 and cleanly aborts the job.
+      failed(retryCons, "second failure exhausts maxAttempts")
+      assert(failure != null)
+      sc.listenerBus.waitUntilEmpty()
+      assertDataStructuresEmpty()
+    } finally {
+      sc.conf.set(config.PIPELINED_GROUP_MAX_ATTEMPTS, prevMaxAttempts)
+    }
+  }
+
+  test("pipelined shuffle: heterogeneous resource profiles are admitted per profile when enabled") {
+    val prevAllow = sc.conf.get(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES)
+    sc.conf.set(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES, true)
+    try {
+      val taskRp = new TaskResourceProfile(new TaskResourceRequests().cpus(1).requests)
+      val producerRdd = new MyRDD(sc, 2, Nil).withResources(taskRp)
+      val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+      val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+      submit(consumerRdd, Array(0, 1), properties = new Properties())
+      assert(failure === null, s"expected mixed-profile group to be admitted, got: $failure")
+      assert(taskSets.size === 2)
+      val prodTs = taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq producerRdd).get
+      val consTs = taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+      assert(prodTs.resourceProfileId === taskRp.id)
+      assert(consTs.resourceProfileId === ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+      complete(prodTs, Seq(
+        (Success, makeMapStatus("hostA", 2)),
+        (Success, makeMapStatus("hostB", 2))))
+      complete(consTs, Seq((Success, 77), (Success, 88)))
+      assert(results === Map(0 -> 77, 1 -> 88))
+      assertDataStructuresEmpty()
+    } finally {
+      sc.conf.set(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES, prevAllow)
+    }
   }
 
 }
