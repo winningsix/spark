@@ -578,7 +578,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
           val b = edgeShuffleBytes.getOrElse(k, 0L)
           retryCost = if (Long.MaxValue - retryCost < b) Long.MaxValue else retryCost + b
         }
-        if (retryCost > effectiveMaxRetryBytes) return false
+        val explicitRetryCap = conf.contains(SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_RETRY_BYTES.key)
+        if ((explicitRetryCap || groupKeys.size >= 2) && retryCost > effectiveMaxRetryBytes) {
+          return false
+        }
       }
       if (effectiveMaxDepth > 0) {
         val downstreamByProducer = mutable.HashMap.empty[Int, mutable.ArrayBuffer[Int]]

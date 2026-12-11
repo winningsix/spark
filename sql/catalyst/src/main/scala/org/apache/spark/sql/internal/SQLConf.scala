@@ -1575,7 +1575,7 @@ object SQLConf {
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
-      .createWithDefaultString("256g")
+      .createWithDefaultString("1024g")
 
   val PIPELINED_SHUFFLE_GROUP_MAX_DEPTH =
     buildConf("spark.sql.shuffle.distributedPipelined.groupMaxDepth")
