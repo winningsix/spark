@@ -275,15 +275,15 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val groupAdmissionEnabled =
       SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission ||
         SparkEnv.get.conf.getBoolean("spark.shuffle.streaming.groupAdmission.enabled", false)
-    val enforceSlotBudget = slotFraction > 0 &&
-      groupAdmissionEnabled &&
-      !context.requiresSingleExecutor &&
-      !context.isLocalMaster
-    val rawSlotBudget = if (enforceSlotBudget) {
+    val rawSlotBudget = if (slotFraction > 0 &&
+        groupAdmissionEnabled &&
+        !context.requiresSingleExecutor &&
+        !context.isLocalMaster) {
       math.floor(clusterSlots * slotFraction).toInt
     } else {
-      Int.MaxValue
+      0
     }
+    val enforceSlotBudget = rawSlotBudget > 0
     val enforceRetryBudget = !context.requiresSingleExecutor && maxRetryBytes > 0L &&
       (enforceSlotBudget || conf.contains(SQLConf.PIPELINED_SHUFFLE_GROUP_MAX_RETRY_BYTES.key))
     val enforceDepthBudget = !context.requiresSingleExecutor && maxGroupDepth > 0 &&
@@ -532,8 +532,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       }
       singleMainComponent = comps.size == 1 && !shouldCapHalf
       if (shouldCapHalf) math.min(rawSlotBudget, clusterSlots / 2).toLong else rawSlotBudget.toLong
-    } else {
+    } else if (enforceSlotBudget) {
       rawSlotBudget.toLong
+    } else {
+      Long.MaxValue
     }
 
     val supportsElasticCap =
