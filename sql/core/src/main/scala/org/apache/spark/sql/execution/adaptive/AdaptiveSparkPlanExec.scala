@@ -385,23 +385,39 @@ case class AdaptiveSparkPlanExec(
 
   /**
    * Prepare independent uncorrelated scalar subqueries sitting inside unmaterialized/pipelined
-   * branches concurrently while blocking query stages materialize.
+   * branches concurrently while blocking query stages materialize, provided the subquery itself
+   * uses regular blocking stages rather than competing for pipelined gang admission.
    */
   private def prepareConcurrentScalarSubqueries(plan: SparkPlan): Unit = {
-    val forcePrepare =
-      conf.getConfString("spark.sql.adaptive.prepareDerivedRange", "false").toBoolean ||
+    val legacyDerivedRange =
+      conf.getConfString("spark.sql.adaptive.prepareDerivedRange", "false").toBoolean
+    val partialAqeConcurrentScalars =
+      !conf.pipelinedShuffleFullPlanAQEEnabled &&
         AQEEnablePipelinedShuffle.supportsStagedAqePlacement(conf)
-    if (!forcePrepare) return
+    if (!legacyDerivedRange && !partialAqeConcurrentScalars) return
+
+    def hasPipelinedExchange(p: SparkPlan): Boolean = p match {
+      case a: AdaptiveSparkPlanExec => hasPipelinedExchange(a.initialPlan)
+      case s: ShuffleExchangeExec if s.pipelined => true
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) if s.pipelined => true
+      case other =>
+        other.children.exists(hasPipelinedExchange) ||
+          other.subqueries.exists(hasPipelinedExchange)
+    }
+
     def visitUnmaterialized(node: SparkPlan, underDelayedOrPipelined: Boolean): Unit = node match {
       case _: QueryStageExec =>
       case s: ShuffleExchangeExec if s.pipelined =>
-        visitNodeExpressions(s, active = true)
-        visitUnmaterialized(s.child, underDelayedOrPipelined = true)
+        val activeHere = partialAqeConcurrentScalars || legacyDerivedRange
+        visitNodeExpressions(s, active = activeHere)
+        visitUnmaterialized(s.child, underDelayedOrPipelined = activeHere)
       case other =>
-        visitNodeExpressions(other, active = underDelayedOrPipelined)
+        val activeHere = underDelayedOrPipelined || legacyDerivedRange
+        visitNodeExpressions(other, active = activeHere)
         other.children.foreach(visitUnmaterialized(_, underDelayedOrPipelined))
     }
     def visitNodeExpressions(node: SparkPlan, active: Boolean): Unit = {
+      if (!active) return
       node.expressions.foreach(_.foreach {
         case scalar: org.apache.spark.sql.execution.ScalarSubquery =>
           val subquery = scalar.plan match {
@@ -410,11 +426,11 @@ case class AdaptiveSparkPlanExec(
             case _ => None
           }
           subquery.foreach { s =>
-            val shouldPrepare = active || (s.child match {
-              case a: AdaptiveSparkPlanExec =>
-                a.context.eq(context) &&
-                  conf.getConfString("spark.sql.adaptive.prepareDerivedRange", "false").toBoolean
-              case _ => false
+            val shouldPrepare = !hasPipelinedExchange(s.child) && (!legacyDerivedRange || {
+              s.child match {
+                case a: AdaptiveSparkPlanExec => a.context.eq(context)
+                case _ => false
+              }
             })
             if (shouldPrepare) {
               context.subqueryCache.getOrElseUpdate(s.canonicalized, s).prepare()
