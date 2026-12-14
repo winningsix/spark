@@ -10964,8 +10964,23 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def runtimeBloomFilterPerPartitionEnabled: Boolean =
     getConf(RUNTIME_BLOOM_FILTER_PER_PARTITION_ENABLED)
 
+  @transient private var _logicalJoinAndFilterPolicy:
+    org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy =
+    org.apache.spark.sql.catalyst.optimizer.DefaultLogicalJoinAndFilterPolicy
+
+  private[sql] def logicalJoinAndFilterPolicy:
+      org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy =
+    _logicalJoinAndFilterPolicy
+
+  private[sql] def setLogicalJoinAndFilterPolicy(
+      policy: org.apache.spark.sql.catalyst.optimizer.LogicalJoinAndFilterPolicy): Unit = {
+    _logicalJoinAndFilterPolicy =
+      if (policy != null) policy
+      else org.apache.spark.sql.catalyst.optimizer.DefaultLogicalJoinAndFilterPolicy
+  }
+
   def runtimeFilterCreationSideThreshold: Long =
-    getConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
+    logicalJoinAndFilterPolicy.runtimeFilterCreationSideThreshold(this)
 
   def runtimeFilterMaterializedCreationSideThreshold: Long =
     getConf(RUNTIME_BLOOM_FILTER_MATERIALIZED_CREATION_SIDE_THRESHOLD)
@@ -12544,6 +12559,7 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def clone(): SQLConf = {
     val result = new SQLConf
+    result.setLogicalJoinAndFilterPolicy(this.logicalJoinAndFilterPolicy)
     getAllConfs.foreach {
       case(k, v) => if (v ne null) result.setConfString(k, v)
     }

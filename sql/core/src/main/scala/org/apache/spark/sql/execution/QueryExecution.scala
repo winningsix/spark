@@ -905,7 +905,9 @@ object QueryExecution {
       // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
       // operators rely on a scan's ordering, and before columnar transitions and codegen. A packed
       // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
-      PackV2ScanPartitions,
+      PackV2ScanPartitions) ++
+      sparkSession.sessionState.adaptiveRulesHolder.physicalPreparationRules ++
+      Seq(
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),

@@ -67,6 +67,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
     Set(
       "PartitionPruning",
       "RewriteSubquery",
+      "Post RewriteSubquery",
+      "User Pre Optimization",
+      "User Post-Hoc Optimization",
       "Extract UDFs",
       "Infer Filters")
 
@@ -299,6 +302,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    Batch("Post RewriteSubquery", Once, postRewriteSubqueryRules: _*),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
@@ -553,6 +557,12 @@ abstract class Optimizer(catalogManager: CatalogManager)
    * before any cost-based optimization rules that depend on stats.
    */
   def preCBORules: Seq[Rule[LogicalPlan]] = Nil
+
+  /**
+   * Override to provide additional rules executed once after `RewriteSubquery` has lowered
+   * predicate subqueries into joins and after cost-based join reordering.
+   */
+  def postRewriteSubqueryRules: Seq[Rule[LogicalPlan]] = Nil
 
   /**
    * Returns (defaultBatches - (excludedRules - nonExcludableRules)), the rule batches that

@@ -359,11 +359,15 @@ trait JoinSelectionHelper extends Logging {
       join: Join,
       hintOnly: Boolean,
       conf: SQLConf): Option[BuildSide] = {
+    val policy = conf.logicalJoinAndFilterPolicy
     def shouldBuildLeft(): Boolean = {
       if (hintOnly) {
         hintToShuffleHashJoinLeft(join.hint)
       } else {
-        (!conf.preferSortMergeJoin && canBuildLocalHashMapBySize(join.left, conf) &&
+        (!policy.preferSortMergeJoin(conf) &&
+          canBuildLocalHashMapBySize(join.left, conf) &&
+          policy.canBuildShuffledHashJoinSide(
+            join, buildLeft = true, canBuildBroadcastRight(join.joinType), conf) &&
           muchSmaller(join.left, join.right, conf)) || forceApplyShuffledHashJoin(conf)
       }
     }
@@ -371,7 +375,10 @@ trait JoinSelectionHelper extends Logging {
       if (hintOnly) {
         hintToShuffleHashJoinRight(join.hint)
       } else {
-        (!conf.preferSortMergeJoin && canBuildLocalHashMapBySize(join.right, conf) &&
+        (!policy.preferSortMergeJoin(conf) &&
+          canBuildLocalHashMapBySize(join.right, conf) &&
+          policy.canBuildShuffledHashJoinSide(
+            join, buildLeft = false, canBuildBroadcastLeft(join.joinType), conf) &&
           muchSmaller(join.right, join.left, conf)) || forceApplyShuffledHashJoin(conf)
       }
     }
@@ -474,19 +481,21 @@ trait JoinSelectionHelper extends Logging {
   }
 
   def getSmallerSide(left: LogicalPlan, right: LogicalPlan): BuildSide = {
-    if (right.stats.sizeInBytes <= left.stats.sizeInBytes) BuildRight else BuildLeft
+    val conf = SQLConf.get
+    val policy = conf.logicalJoinAndFilterPolicy
+    if (policy.estimateJoinSideBytes(right, conf) <= policy.estimateJoinSideBytes(left, conf)) {
+      BuildRight
+    } else {
+      BuildLeft
+    }
   }
 
   /**
    * Matches a plan whose output should be small enough to be used in broadcast join.
    */
   def canBroadcastBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    val autoBroadcastJoinThreshold = if (plan.stats.isRuntime) {
-      conf.getConf(SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD)
-        .getOrElse(conf.autoBroadcastJoinThreshold)
-    } else {
-      conf.autoBroadcastJoinThreshold
-    }
+    val autoBroadcastJoinThreshold =
+      conf.logicalJoinAndFilterPolicy.broadcastJoinThreshold(plan, conf)
     plan.stats.sizeInBytes >= 0 && plan.stats.sizeInBytes <= autoBroadcastJoinThreshold
   }
 
@@ -676,7 +685,9 @@ trait JoinSelectionHelper extends Logging {
    * dynamic.
    */
   private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    plan.stats.sizeInBytes < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+    conf.logicalJoinAndFilterPolicy.canBuildLocalHashMapBySize(plan, conf).getOrElse {
+      plan.stats.sizeInBytes < conf.autoBroadcastJoinThreshold * conf.numShufflePartitions
+    }
   }
 
   /**
@@ -688,7 +699,9 @@ trait JoinSelectionHelper extends Logging {
    * use the size of bytes here as estimation.
    */
   private def muchSmaller(a: LogicalPlan, b: LogicalPlan, conf: SQLConf): Boolean = {
-    a.stats.sizeInBytes * conf.getConf(SQLConf.SHUFFLE_HASH_JOIN_FACTOR) <= b.stats.sizeInBytes
+    val policy = conf.logicalJoinAndFilterPolicy
+    val factor = policy.shuffleHashJoinFactor(conf)
+    policy.estimateJoinSideBytes(a, conf) * factor <= policy.estimateJoinSideBytes(b, conf)
   }
 
   /**
