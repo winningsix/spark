@@ -1124,6 +1124,37 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       SparkEnv.get.conf.set(config.STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, prevAck)
     }
   }
+
+  test("unmaterialized LogicalQueryStage preserves inner selective byte estimate") {
+    withM2Policy(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "120") {
+      import testImplicits._
+      val k1 = AttributeReference("k1", LongType)()
+      val k2 = AttributeReference("k2", LongType)()
+      val k3 = AttributeReference("k3", LongType)()
+      val dk = AttributeReference("dk", LongType)()
+      val fact = SizedLeaf(Seq(k1, k2, k3), BigInt(40L * 1024 * 1024 * 1024))
+      val dim = Filter(
+        EqualTo(dk, Literal(2001L)),
+        SizedLeaf(Seq(dk), BigInt(16L * 1024 * 1024)))
+      val joined = Join(fact, dim, Inner, Some(EqualTo(k1, dk)), JoinHint.NONE)
+      val agg = Aggregate(Seq(k1, k2, k3), Seq(k1, k2, k3), joined)
+      val directEst = M2JoinAndRuntimeFilterPolicy.estimateJoinSideBytes(agg, SQLConf.get)
+
+      val dummyLeaf = spark.range(4).select($"id" as Symbol("a")).queryExecution.executedPlan
+      val dummyEx = ShuffleExchangeExec(HashPartitioning(dummyLeaf.output, 4), dummyLeaf)
+      val unmatStage = ShuffleQueryStageExec(0, dummyEx, dummyEx.canonicalized)
+      assert(!unmatStage.isMaterialized)
+      val lqs = LogicalQueryStage(agg, unmatStage)
+      val stageEst = M2JoinAndRuntimeFilterPolicy.estimateJoinSideBytes(lqs, SQLConf.get)
+
+      assert(stageEst === directEst)
+      assert(stageEst < BigInt(6L * 1024 * 1024 * 1024))
+    }
+  }
 }
 
 object AQEEnablePipelinedShuffleRuleSuite {

@@ -18,37 +18,50 @@
 package org.apache.spark.sql.execution.adaptive
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.classic.SparkSession
 
 class CompositeFactJoinSuite extends SparkFunSuite {
-  test("two connected dimensions contribute a second fact join key without changing row multiplicity") {
-    val s=SparkSession.builder().master("local[3]").appName("composite join")
-      .config("spark.ui.enabled","false").config("spark.sql.autoBroadcastJoinThreshold","-1")
-      .config("spark.sql.extensions",classOf[LookupMultiplicityExtension].getName).getOrCreate()
+  test("two connected dimensions contribute a second fact join key without changing multiplicity") {
+    val s = SparkSession.builder().master("local[3]").appName("composite join")
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .config("spark.sql.extensions", classOf[LookupMultiplicityExtension].getName)
+      .getOrCreate()
     try withTempDir { dir =>
       import s.implicits._
-      Seq((1,10,2),(1,10,2),(2,11,3),(3,12,4),(1,15,4)).toDF("i","da","x").write.parquet(s"$dir/a")
-      Seq((1,11,1),(1,12,1),(1,14,2),(2,10,7),(3,10,1)).toDF("j","db","y").write.parquet(s"$dir/b")
-      Seq((10,Some(8)),(10,Some(8)),(11,Some(8)),(12,Some(9)),(14,None)).toDF("day","week").write.parquet(s"$dir/d")
-      for (n<-Seq("a","b","d")) s.read.parquet(s"$dir/$n").createOrReplaceTempView(n)
-      val sql="select a.i,a.x,b.y,d1.week from a join b on a.i=b.j and b.y<a.x "+
+      Seq((1, 10, 2), (1, 10, 2), (2, 11, 3), (3, 12, 4), (1, 15, 4))
+        .toDF("i", "da", "x").write.parquet(s"$dir/a")
+      Seq((1, 11, 1), (1, 12, 1), (1, 14, 2), (2, 10, 7), (3, 10, 1))
+        .toDF("j", "db", "y").write.parquet(s"$dir/b")
+      Seq((10, Some(8)), (10, Some(8)), (11, Some(8)), (12, Some(9)), (14, None))
+        .toDF("day", "week").write.parquet(s"$dir/d")
+      for (n <- Seq("a", "b", "d")) {
+        s.read.parquet(s"$dir/$n").createOrReplaceTempView(n)
+      }
+      val sql = "select a.i,a.x,b.y,d1.week from a join b on a.i=b.j and b.y<a.x " +
         "join d d1 on a.da=d1.day join d d2 on b.db=d2.day and d1.week=d2.week"
-      def planned(text:String,mode:String)={
-        s.conf.set(CompositeFactJoin.setting,mode)
-        val df=s.sql(text);(df.queryExecution.optimizedPlan,df.collect().map(_.toString).sorted.toList)
+      def planned(text: String, mode: String): (LogicalPlan, List[String]) = {
+        s.conf.set(CompositeFactJoin.setting, mode)
+        val df = s.sql(text)
+        (df.queryExecution.optimizedPlan, df.collect().map(_.toString).sorted.toList)
       }
-      def composite(p:LogicalPlan)=p.exists {
-        case Join(_,_,Inner,Some(c),_)=>c.exists(_.isInstanceOf[LessThan]) && c.collect {case e:EqualTo=>e}.size>=2
-        case _=>false
+      def composite(p: LogicalPlan): Boolean = p.exists {
+        case Join(_, _, Inner, Some(c), _) =>
+          c.exists(_.isInstanceOf[LessThan]) &&
+            c.collect { case e: EqualTo => e }.size >= 2
+        case _ => false
       }
-      val (parent,rows)=planned(sql,"off");assert(rows.size==4 && !composite(parent))
-      for (mode<-Seq("keys","filters")){
-        val (next,actual)=planned(sql,mode);assert(actual==rows && composite(next),next.treeString)
-        val outer=sql.replace("from a join b","from a left outer join b")
-        val keep=planned(outer,mode);assert(keep._2==planned(outer,"off")._2)
+      val (parent, rows) = planned(sql, "off")
+      assert(rows.size == 4 && !composite(parent))
+      for (mode <- Seq("keys", "filters")) {
+        val (next, actual) = planned(sql, mode)
+        assert(actual == rows && composite(next), next.treeString)
+        val outer = sql.replace("from a join b", "from a left outer join b")
+        val keep = planned(outer, mode)
+        assert(keep._2 == planned(outer, "off")._2)
       }
       s.conf.set("spark.sql.optimizer.compositeFactJoin.buildSide", "left")
       val (hinted, withHint) = planned(sql, "filters")
@@ -73,8 +86,11 @@ class CompositeFactJoinSuite extends SparkFunSuite {
           assert(!tree.contains("count(1)") && tree.contains("count(week"), tree)
         }
       }
-    } finally s.stop()
+    } finally {
+      s.stop()
+    }
   }
+
   test("derived range scans preserve upper-bound overflow, nulls and empty inputs") {
     val session = SparkSession.builder().master("local[3]").appName("derived range bound")
       .config("spark.ui.enabled", false)
@@ -105,7 +121,8 @@ class CompositeFactJoinSuite extends SparkFunSuite {
       session.conf.set("spark.sql.adaptive.prepareDerivedRange", true)
       val range = session.sql(query)
       assert(range.queryExecution.optimizedPlan.collectWithSubqueries {
-        case a: Aggregate if a.getTagValue(PruneRelatedLookup.DERIVED_RANGE_BOUND).contains(true) => a
+        case a: Aggregate
+            if a.getTagValue(PruneRelatedLookup.DERIVED_RANGE_BOUND).contains(true) => a
       }.nonEmpty)
       assert(range.collect().toList == expected)
       assert(session.sql(query.replace("c.yr=0", "c.yr=99")).collect().isEmpty)
@@ -113,5 +130,4 @@ class CompositeFactJoinSuite extends SparkFunSuite {
       session.stop()
     }
   }
-
 }

@@ -373,6 +373,8 @@ object M2JoinAndRuntimeFilterPolicy extends LogicalJoinAndFilterPolicy with Join
             if a.groupingExpressions.length >= 3 &&
               !a.groupingExpressions.exists(_.dataType == StringType) =>
           scale(rows(a.child), 0.5) * width(p)
+        case s: LogicalQueryStage if !s.isMaterialized =>
+          estimate(s.logicalPlan)
         case s: LogicalQueryStage
             if extractGroupedAgg(s).exists(a =>
               a.groupingExpressions.length >= 3 &&
