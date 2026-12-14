@@ -17,16 +17,22 @@
 
 package org.apache.spark
 
-import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.{CyclicBarrier, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 import org.scalatest.BeforeAndAfter
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.matchers.should.Matchers
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.internal.config.SHUFFLE_MAPOUTPUT_DISPATCHER_NUM_THREADS
-import org.apache.spark.rpc.RpcEnv
+import org.apache.spark.rpc.{RpcCallContext, RpcEndpoint, RpcEnv}
+import org.apache.spark.shuffle.streaming.{PrepareStreamingShuffleReceiveInboxes,
+  ReleaseStreamingShuffleReceiveInbox, StreamingShuffleReaderKey, StreamingShuffleReaderPreparation,
+  StreamingShuffleReceiveInboxId}
 
 class StreamingShuffleOutputTrackerSuite
   extends SparkFunSuite
@@ -85,6 +91,49 @@ class StreamingShuffleOutputTrackerSuite
     tracker.trackerEndpoint = rpcEnv.setupEndpoint(
       StreamingShuffleOutputTracker.ENDPOINT_NAME,
       new StreamingShuffleOutputTrackerMasterEndpoint(rpcEnv, tracker, conf))
+  }
+
+  test("prepared receive coordination is routed through the shuffle tracker") {
+    val endpointRpcEnv = createRpcEnv("receive-endpoint-test")
+    val tracker = newTrackerMaster()
+    val coordinator = tracker.receiveCoordinator
+    val prepared = new java.util.concurrent.LinkedBlockingQueue[StreamingShuffleReceiveInboxId]()
+    val released = new java.util.concurrent.LinkedBlockingQueue[StreamingShuffleReceiveInboxId]()
+    val endpoint = endpointRpcEnv.setupEndpoint("receive-endpoint", new RpcEndpoint {
+      override val rpcEnv: RpcEnv = endpointRpcEnv
+
+      override def receive: PartialFunction[Any, Unit] = {
+        case ReleaseStreamingShuffleReceiveInbox(id) => released.add(id)
+      }
+
+      override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+        case PrepareStreamingShuffleReceiveInboxes(ids) =>
+          ids.foreach(prepared.add)
+          context.reply(true)
+      }
+    })
+    tracker.registerReceiveEndpoint("executor-1", endpoint) shouldBe true
+    val key = StreamingShuffleReaderKey(11, 2, 5)
+    coordinator.prepare(Seq(StreamingShuffleReaderPreparation(key, "executor-1", 5, Seq(7))))
+    val id = prepared.poll(10, TimeUnit.SECONDS)
+    id shouldBe StreamingShuffleReceiveInboxId(7, 11, 2, 5, -1L)
+    coordinator.snapshot(key).ready shouldBe false
+    tracker.markInboxDrainReady("executor-1", id)
+    tracker.markInboxDrainReady("executor-1", id)
+    eventually(Timeout(10.seconds)) {
+      coordinator.snapshot(key).ready shouldBe true
+    }
+
+    coordinator.releaseStage(11, 2)
+    released.poll(10, TimeUnit.SECONDS) shouldBe id
+    tracker.markInboxDrainReady("executor-1", id)
+    coordinator.snapshot shouldBe empty
+
+    coordinator.removeExecutor("executor-1")
+    coordinator.executorIds shouldBe empty
+    tracker.registerShuffle(7, numMaps = 1, numReduces = 1, jobId = 1)
+    tracker.unregisterShuffle(7)
+    coordinator.snapshot shouldBe empty
   }
 
   test("test tracker workflow") {

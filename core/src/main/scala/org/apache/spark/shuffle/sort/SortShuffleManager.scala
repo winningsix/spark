@@ -178,6 +178,7 @@ private[spark] class SortShuffleManager(conf: SparkConf)
 
   /** Remove a shuffle's metadata from the ShuffleManager. */
   override def unregisterShuffle(shuffleId: Int): Boolean = {
+    shuffleBlockResolver.removeShuffleFromMemory(shuffleId)
     Option(taskIdMapsForShuffle.remove(shuffleId)).foreach { mapTaskIds =>
       mapTaskIds.synchronized {
         mapTaskIds.iterator.foreach { mapTaskId =>

@@ -50,6 +50,8 @@ import org.apache.spark.resource.{CpuAmount, ResourceProfile, TaskResourceProfil
 import org.apache.spark.resource.ResourceProfile.{CPUS, DEFAULT_RESOURCE_PROFILE_ID, EXECUTOR_CORES_LOCAL_PROPERTY, MAX_TASKS_PER_EXECUTOR_LOCAL_PROPERTY, PYSPARK_MEMORY_LOCAL_PROPERTY}
 import org.apache.spark.rpc.RpcTimeout
 import org.apache.spark.rpc.RpcTimeoutException
+import org.apache.spark.scheduler.PipelinedStageGroup.isPipelinedProducer
+import org.apache.spark.shuffle.streaming.StreamingShuffleStagePlanning
 import org.apache.spark.storage._
 import org.apache.spark.storage.BlockManagerMessages.BlockManagerHeartbeat
 import org.apache.spark.util._
@@ -159,6 +161,20 @@ private[spark] class DAGScheduler(
    */
   private[scheduler] val shuffleIdToMapStage = new HashMap[Int, ShuffleMapStage]
   private[scheduler] val jobIdToActiveJob = new HashMap[Int, ActiveJob]
+
+  // A result job remains active and cancellable while the stages at its regular boundaries run.
+  private[scheduler] val pendingPipelinedPrefixes = new HashMap[Int, Seq[ShuffleMapStage]]
+
+  private[scheduler] case class PendingPipelinedSubgroup(
+      jobId: Int,
+      groupKey: Int,
+      members: Set[Stage],
+      sinks: Seq[Stage],
+      externalRegularParents: Seq[ShuffleMapStage])
+
+  private[scheduler] val pendingPipelinedSubgroups =
+    new HashMap[(Int, Int), PendingPipelinedSubgroup]
+  private[scheduler] val pipelinedSubgroupFailures = new HashMap[(Int, Int), Int]
 
   // Stages we need to run whose parents aren't done
   private[scheduler] val waitingStages = new HashSet[Stage]
@@ -680,7 +696,24 @@ private[spark] class DAGScheduler(
       firstJobId: Int): ShuffleMapStage = {
     shuffleIdToMapStage.get(shuffleDep.shuffleId) match {
       case Some(stage) =>
-        checkPipelinedShuffleOwnership(shuffleDep, stage, firstJobId)
+        if (shuffleDep.isInstanceOf[PipelinedShuffleDependency[_, _, _]] &&
+            !stage.jobIds.contains(firstJobId)) {
+          val replayable = stage.shuffleDep match {
+            case dependency: PipelinedShuffleDependency[_, _, _] =>
+              dependency.isReplayLeaseAvailable && stage.isAvailable &&
+                dependency.consumeReplayLease()
+            case _ => false
+          }
+          if (replayable) {
+            // RangePartitioner first samples this stream and then reads it for the real exchange.
+            // Bind the second job only to the completed direct producer whose writer retains the
+            // replay; its completed ancestors are not rerun or attached to the replay job.
+            stage.jobIds += firstJobId
+            jobIdToStageIds.getOrElseUpdate(firstJobId, new HashSet[Int]()) += stage.id
+            return stage
+          }
+          checkPipelinedShuffleOwnership(shuffleDep, stage, firstJobId)
+        }
         stage
 
       case None =>
@@ -702,15 +735,23 @@ private[spark] class DAGScheduler(
 
   private def checkPipelinedShuffleOwnership(
       shuffleDep: ShuffleDependency[_, _, _], stage: ShuffleMapStage, jobId: Int): Unit = {
-    // A pipelined shuffle has no retained output for a second job to read. Returning a stage
-    // already owned by this job is safe, but availability cannot authorize cross-job reuse.
+    // A pipelined shuffle has no retained output for a second job to read unless a bounded
+    // replay lease was explicitly reserved on a completed direct producer. Returning a stage
+    // already owned by this job is safe, but availability alone cannot authorize cross-job reuse.
     if (shuffleDep.isInstanceOf[PipelinedShuffleDependency[_, _, _]] &&
         !stage.jobIds.contains(jobId)) {
-      throw new SparkException(
-        errorClass = "PIPELINED_SHUFFLE_CROSS_JOB_REUSE",
-        messageParameters = scala.collection.immutable.Map(
-          "shuffleId" -> shuffleDep.shuffleId.toString),
-        cause = null)
+      val hasReplayLease = stage.shuffleDep match {
+        case dependency: PipelinedShuffleDependency[_, _, _] =>
+          dependency.isReplayLeaseAvailable && stage.isAvailable
+        case _ => false
+      }
+      if (!hasReplayLease) {
+        throw new SparkException(
+          errorClass = "PIPELINED_SHUFFLE_CROSS_JOB_REUSE",
+          messageParameters = scala.collection.immutable.Map(
+            "shuffleId" -> shuffleDep.shuffleId.toString),
+          cause = null)
+      }
     }
   }
 
@@ -853,11 +894,10 @@ private[spark] class DAGScheduler(
    * mis-scheduling. Inert for a regular ShuffleDependency.
    *
    * Group-level idioms are handled elsewhere, since they are properties of the group rather than a
-   * single producer stage: fan-out (a producer with more than one consumer) and a group with a
-   * non-default resource profile are rejected up front at job submission by
-   * `checkPipelinedJobSupported` (before any stage is created). A regular shuffle
-   * internal to a group does not arise for the all-pipelined job shape (groups are split at
-   * regular-shuffle boundaries) and so is not checked.
+   * single producer stage: unsupported fan-out and a group with a non-default resource profile are
+   * rejected up front at job submission by `checkPipelinedJobSupported` (before any stage is
+   * created). A regular shuffle internal to a group does not arise for the all-pipelined job shape
+   * (groups are split at regular-shuffle boundaries) and so is not checked.
    */
   private def checkPipelinedProducerSupported(shuffleDep: ShuffleDependency[_, _, _]): Unit = {
     if (!shuffleDep.isInstanceOf[PipelinedShuffleDependency[_, _, _]]) {
@@ -1158,7 +1198,7 @@ private[spark] class DAGScheduler(
               // Mark mapStage as available with shuffle outputs only after shuffle merge is
               // finalized with push based shuffle. If not, subsequent ShuffleMapStage won't
               // read from merged output as the MergeStatuses are not available.
-              if (!mapStage.isAvailable || !mapStage.shuffleDep.shuffleMergeFinalized) {
+              if (!mapStage.isReadyForReduce) {
                 missing += mapStage
               } else {
                 // Forward the nextAttemptId if skipped and visited for the first time.
@@ -1205,31 +1245,19 @@ private[spark] class DAGScheduler(
    * The supported shapes are:
    *  - all-regular (`hasPipelined` false, nothing pipelined anywhere);
    *  - all-pipelined (`hasPipelined` true, no regular boundary anywhere);
-   *  - MATERIALIZED-PREFIX MIXED: pipelined shuffles in the region reachable from the final RDD
-   *    without crossing a regular shuffle, where every regular boundary at the edge of that
-   *    region is FULLY MATERIALIZED (all map outputs registered with the MapOutputTracker) and
-   *    no pipelined shuffle sits below any regular boundary. The materialized prefix never
-   *    re-runs, so the job executes exactly like an all-pipelined job whose leaves read
-   *    already-materialized shuffle data; gang admission demand (final stage + suffix producers)
-   *    is unchanged. This is the shape adaptive execution produces: prior map-stage jobs
-   *    materialize the prefix stages, and the final job runs the pipelined tail.
+   *  - a regular prefix feeding a pipelined suffix. The suffix is reachable from the final RDD
+   *    without crossing a regular shuffle. AQE may already have materialized its inputs. For
+   *    missing inputs, the same job runs the prefix before admitting any member of the group.
    *
-   * An UNMATERIALIZED regular boundary in a pipelined job stays rejected: its stage would have to
-   * run while gang-admitted producers already hold slots (blocked on transport backpressure
-   * waiting for consumers), and admission does not account for the prefix's slots -- the prefix
-   * could be starved and deadlock the group. Sequencing the prefix before the gang is future
-   * work. A pipelined shuffle BELOW a regular boundary is also rejected: it is not part of the
-   * suffix group, and (if the boundary were unmaterialized) would have to run under a regime the
-   * group machinery does not cover.
+   * Starting the group earlier could occupy the slots needed by a missing prefix while writers
+   * wait for readers. A pipelined shuffle below a regular boundary is outside the suffix group
+   * and is supported only when the manager owns prepared executor inboxes and declares that
+   * capability.
    */
   private[scheduler] case class JobShuffleShape(
       hasPipelined: Boolean,
-      hasUnmaterializedRegularBoundary: Boolean,
-      hasPipelinedBelowRegular: Boolean) {
-    /** Mixed in a way the scheduler does not support (see class doc). */
-    def isUnsupportedMix: Boolean =
-      hasPipelinedBelowRegular || (hasPipelined && hasUnmaterializedRegularBoundary)
-  }
+      prefixToSchedule: Seq[Int],
+      hasPipelinedBelowRegular: Boolean)
 
   /**
    * Which KINDS of shuffle boundary the RDD graph rooted at `finalRDD` contains: any
@@ -1275,7 +1303,7 @@ private[spark] class DAGScheduler(
     if (!hasPipelinedKind || !hasRegularKind) {
       return JobShuffleShape(
         hasPipelined = hasPipelinedKind,
-        hasUnmaterializedRegularBoundary = false,
+        prefixToSchedule = Nil,
         hasPipelinedBelowRegular = false)
     }
     var hasPipelined = false
@@ -1318,40 +1346,22 @@ private[spark] class DAGScheduler(
       }
     }
 
-    // The materialization check only matters for a pipelined job: `isUnsupportedMix` consumes
-    // `hasUnmaterializedRegularBoundary` only when `hasPipelined` is true (a pipelined shuffle
-    // below an unmaterialized regular boundary is the rejected shape). A job with no pipelined
-    // dependency -- every job on a feature-off deployment -- would otherwise pay K
-    // getNumAvailableOutputs lookups (a read-locked shuffleStatuses count) for a value never read,
-    // on the single-threaded event loop. So skip the loop entirely unless the walk saw a pipelined
-    // dependency; a non-pipelined job reports hasUnmaterialized = false (unused).
-    var hasUnmaterialized = false
-    if (hasPipelined) {
-      regularBoundaries.values.foreach { sd =>
-        // Materialized means every MAP partition has a registered output: the tracker counts map
-        // outputs, so compare against the producer RDD's partition count (matching how
-        // ShuffleMapStage.isAvailable derives completeness), not the reducer-side partitioner.
-        // This is a point-in-time check at job submission. If a materialized prefix's output were
-        // LOST after this classification but before the pipelined suffix finished (executor loss),
-        // the prefix would need to re-run while the gang holds all slots -- the very deadlock this
-        // shape check forbids. That is safe here for two reasons: (1) the only supported deployment
-        // is single-executor local mode, where executor loss does not occur in normal operation;
-        // and (2) if a FetchFailed did strip the prefix, handleTaskCompletion routes it to a
-        // WHOLE-GROUP abort (the failing stage is a pipelined group member), not a lone-stage
-        // resubmit into the held slots. A caller must rematerialize lost prefixes before retrying;
-        // the SQL channel rules exclude this mixed shape.
-        if (mapOutputTracker.getNumAvailableOutputs(sd.shuffleId) != sd.rdd.partitions.length) {
-          hasUnmaterialized = true
-        }
-      }
+    // Count map outputs against the producer's partitions. Readers also need any push-shuffle
+    // merge to be finalized. Retain every boundary while waiting because an earlier branch
+    // can lose its outputs while a sibling runs.
+    val needsPrefix = hasPipelined && !pipelinedBelow && regularBoundaries.values.exists { sd =>
+      mapOutputTracker.getNumAvailableOutputs(sd.shuffleId) != sd.rdd.partitions.length ||
+        !sd.shuffleMergeFinalized
     }
-    JobShuffleShape(hasPipelined, hasUnmaterialized, pipelinedBelow)
+    JobShuffleShape(hasPipelined, if (needsPrefix) regularBoundaries.keys.toSeq.sorted else Nil,
+      pipelinedBelow)
   }
 
   /**
    * Classify a job's shuffle shape, or fail it via `listener` if it uses a pipelined shuffle with
    * an incompatible cluster feature. Checked before any stage is created, so a rejection leaves
-   * no partial scheduler state. The map-stage-job path rejects pipelined dependencies outright.
+   * no partial scheduler state. Regular map-stage jobs may have pipelined ancestors when the
+   * manager supports them.
    *
    * Rejected combinations:
    *  - Speculation: a speculative copy of a producer would race a consumer already reading the
@@ -1394,7 +1404,7 @@ private[spark] class DAGScheduler(
       // Reuse that result instead of walking the graph again to classify its shuffle shape.
       Some(JobShuffleShape(
         hasPipelined = false,
-        hasUnmaterializedRegularBoundary = false,
+        prefixToSchedule = Nil,
         hasPipelinedBelowRegular = false))
     } else {
       Some(classifyJobShuffleShape(finalRDD))
@@ -1411,15 +1421,14 @@ private[spark] class DAGScheduler(
    * Call only for a job that has a pipelined dependency (handleJobSubmitted gates on
    * hasPipelined): the resource-profile check below is not keyed on a pipelined dependency, so on a
    * regular job it would reject an ordinary RDD.withResources(...) use. Enforces:
-   *  - Fan-out: a pipelined producer feeding more than one consumer. 1:N is a supported model not
-   *    yet built (it needs multicast to N live readers), so it is rejected for now. A
-   *    PipelinedShuffleDependency's producer is `dep.rdd`; a "consumer" is any RDD that lists that
-   *    dependency. More than one distinct consumer RDD for the same pipelined shuffle is fan-out.
-   *  - Repeated reads: a single consumer RDD can still read a transient shuffle partition more
-   *    than once, for example through C.zipPartitions(C). Follow narrow partition dependencies
-   *    from each stage root, preserving multiplicity, and reject repeated reads before scheduling.
-   *    Shuffle boundaries start independent producer stages, rather than propagating consumer
-   *    multiplicity into shared, materialized ancestry.
+   *  - Fan-out: a pipelined producer feeding more than one consumer is rejected unless the
+   *    configured manager supports multicast. A PipelinedShuffleDependency's producer is
+   *    `dep.rdd`; a "consumer" is any RDD that lists that dependency. For a capable manager the
+   *    same graph walk configures the number of independent reader routes instead.
+   *  - Repeated reads: when the manager does not support fan-out, a single consumer RDD can still
+   *    read a transient shuffle partition more than once, for example through C.zipPartitions(C).
+   *    Follow narrow partition dependencies from each stage root, preserving multiplicity, and
+   *    reject repeated reads before scheduling.
    *  - Reliable RDD checkpoint in a group member's within-stage chain (producer OR consumer side):
    *    a reliable `checkpoint()` writes a durable, lineage-truncated snapshot, which both
    *    reintroduces cross-time reuse of a transient edge and requires a post-success recompute
@@ -1447,6 +1456,7 @@ private[spark] class DAGScheduler(
     // RDDs that read it (for the fan-out check), the producer RDDs that write it (roots of producer
     // member stages), and every reliably-checkpointed RDD (to locate ones inside a member stage).
     val consumersByShuffleId = new HashMap[Int, HashSet[Int]]
+    val dependencyByShuffleId = new HashMap[Int, PipelinedShuffleDependency[_, _, _]]
     val producerRoots = new HashSet[RDD[_]]           // RDDs that WRITE a pipelined shuffle
     val shuffleRoots = new HashMap[Int, RDD[_]]       // one execution root per shuffle stage
     val consumerRDDs = new HashSet[RDD[_]]            // RDDs that READ a pipelined shuffle
@@ -1459,6 +1469,7 @@ private[spark] class DAGScheduler(
       rdd.dependencies.foreach {
         case pd: PipelinedShuffleDependency[_, _, _] =>
           consumersByShuffleId.getOrElseUpdate(pd.shuffleId, new HashSet[Int]) += rdd.id
+          dependencyByShuffleId.getOrElseUpdate(pd.shuffleId, pd)
           producerRoots += pd.rdd
           shuffleRoots.getOrElseUpdate(pd.shuffleId, pd.rdd)
           consumerRDDs += rdd
@@ -1474,9 +1485,18 @@ private[spark] class DAGScheduler(
           enqueue(dep.rdd)
       }
     }
-    if (consumersByShuffleId.values.exists(_.size > 1)) {
+    val supportsFanOut = SparkEnv.get.pipelinedShuffleManager.supportsFanOut
+    if (!supportsFanOut &&
+        consumersByShuffleId.values.exists(_.size > 1)) {
       throw pipelinedUnsupportedError(
         "a pipelined producer with more than one consumer (fan-out / branching)")
+    }
+    if (supportsFanOut) {
+      consumersByShuffleId.foreach { case (shuffleId, consumers) =>
+        val dependency = dependencyByShuffleId(shuffleId)
+        dependency.setReaderRouteMultiplicity(
+          math.max(dependency.readerRouteMultiplicity, consumers.size))
+      }
     }
     // Resource profile. The gang slot check compares one demand against one profile's capacity
     // (maxNumConcurrentTasks is defined per profile) and measures it against the DEFAULT profile,
@@ -1487,21 +1507,24 @@ private[spark] class DAGScheduler(
     // documented assumption: nothing else enforces it.
     //
     // Check only the members' within-stage chains, rooted at the result stage and at each
-    // pipelined producer, the only stages this job runs. A materialized regular prefix (see
-    // JobShuffleShape) never runs, so its profile is not a member's. An RDD's EFFECTIVE profile is
-    // its explicit one, or the default when unset.
-    val usesDefaultProfile = (r: RDD[_]) => {
-      val rp = r.getResourceProfile()
-      rp == null || rp.id == ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
-    }
-    val memberVisited = new HashSet[RDD[_]]
-    val hasNonDefaultResourceProfile = (Iterator.single(finalRDD) ++ producerRoots).exists {
-      root => !traverseParentRDDsWithinStage(root, usesDefaultProfile, memberVisited)
-    }
-    if (hasNonDefaultResourceProfile) {
-      throw pipelinedUnsupportedError(
-        "a pipelined group member with a non-default resource profile (the whole group must run " +
-          "on the default profile)")
+    // pipelined producer. The regular prefix completes before admission and uses its own profile.
+    // An RDD's effective profile is its explicit one, or the default when unset.
+    val allowNonDefaultRp =
+      sc.conf.get(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES)
+    if (!allowNonDefaultRp) {
+      val usesDefaultProfile = (r: RDD[_]) => {
+        val rp = r.getResourceProfile()
+        rp == null || rp.id == ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+      }
+      val memberVisited = new HashSet[RDD[_]]
+      val hasNonDefaultResourceProfile = (Iterator.single(finalRDD) ++ producerRoots).exists {
+        root => !traverseParentRDDsWithinStage(root, usesDefaultProfile, memberVisited)
+      }
+      if (hasNonDefaultResourceProfile) {
+        throw pipelinedUnsupportedError(
+          "a pipelined group member with a non-default resource profile (the whole group must " +
+            "run on the default profile)")
+      }
     }
     // Reject a reliable checkpoint anywhere in a pipelined-group MEMBER's within-stage chain.
     // Keyed on checkpointData being ReliableRDDCheckpointData, not isCheckpointed, since the
@@ -1532,7 +1555,7 @@ private[spark] class DAGScheduler(
         "a reliable RDD checkpoint in a pipelined-group member's within-stage chain")
     }
     checkPipelinedShuffleRepeatedReads(
-      finalRDD, partitions, shuffleRoots.values, consumerRDDs, narrowChildren)
+      finalRDD, partitions, shuffleRoots.values, consumerRDDs, narrowChildren, supportsFanOut)
     checkPipelinedStageCreation(finalRDD, partitions, jobId)
   }
 
@@ -1549,7 +1572,8 @@ private[spark] class DAGScheduler(
       partitions: Array[Int],
       shuffleRoots: Iterable[RDD[_]],
       consumerRDDs: Iterable[RDD[_]],
-      narrowChildren: HashMap[RDD[_], ListBuffer[RDD[_]]]): Unit = {
+      narrowChildren: HashMap[RDD[_], ListBuffer[RDD[_]]],
+      supportsFanOut: Boolean): Unit = {
     val relevantRDDs = new HashSet[RDD[_]]
     val descendants = new ListBuffer[RDD[_]]
     descendants ++= consumerRDDs
@@ -1563,8 +1587,8 @@ private[spark] class DAGScheduler(
     val counts = new HashMap[(RDD[_], Int), Int]
     val pending = new ListBuffer[(RDD[_], Int)]
     // A known mapping identifies a reduce partition; an unknown one identifies a reader-RDD
-    // partition. The distinct-consumer check above ensures there is only one such RDD per shuffle.
-    val reads = new HashSet[(Int, Option[Int], Int)]
+    // partition. Multicast managers allow up to readerRouteMultiplicity reads per partition.
+    val reads = new HashMap[(Int, Option[Int], Int), Int]
     def enqueue(rdd: RDD[_], partition: Int): Unit = {
       if (relevantRDDs.contains(rdd)) {
         val key: (RDD[_], Int) = (rdd, partition)
@@ -1592,7 +1616,11 @@ private[spark] class DAGScheduler(
             case _ => None
           }
           val readerPartition = if (reducePartition.isDefined) -1 else partition
-          if (!reads.add((pd.shuffleId, reducePartition, readerPartition))) {
+          val key = (pd.shuffleId, reducePartition, readerPartition)
+          val seen = reads.getOrElse(key, 0) + 1
+          reads(key) = seen
+          val maxReads = if (supportsFanOut) pd.readerRouteMultiplicity else 1
+          if (seen > maxReads) {
             throw pipelinedUnsupportedError(
               "a pipelined producer with more than one consumer invocation for transient " +
                 s"shuffle ${pd.shuffleId} partition ${reducePartition.getOrElse(partition)} " +
@@ -1712,6 +1740,7 @@ private[spark] class DAGScheduler(
     }
   }
 
+
   /** Invoke `.partitions` on the given RDD and all of its ancestors  */
   private def eagerlyComputePartitionsForRddAndAncestors(rdd: RDD[_]): Unit = {
     val startTime = System.nanoTime
@@ -1798,8 +1827,21 @@ private[spark] class DAGScheduler(
             }
 
             jobSet -= jobId
-            if (jobSet.isEmpty) { // no other job needs this stage
+            val keepForPipelinedReplay = stage match {
+              case shuffleMapStage: ShuffleMapStage
+                  if shuffleMapStage.isPipelined && shuffleMapStage.isAvailable =>
+                shuffleMapStage.shuffleDep match {
+                  case dependency: PipelinedShuffleDependency[_, _, _] =>
+                    dependency.isReplayLeaseAvailable
+                  case _ => false
+                }
+              case _ => false
+            }
+            if (jobSet.isEmpty && !keepForPipelinedReplay) { // no other job needs this stage
               removeStage(stageId)
+            } else if (jobSet.isEmpty) {
+              logDebug("Keeping completed pipelined stage %d for its internal replay consumer"
+                .format(stageId))
             }
           }
       }
@@ -1817,6 +1859,10 @@ private[spark] class DAGScheduler(
     if (job.hasPipelinedDependency && pipelinedManagerWantsLiveReduceHints) {
       sc.env.pipelinedShuffleManager.endRun(job.jobId)
     }
+    pendingPipelinedPrefixes -= job.jobId
+    pendingPipelinedSubgroups.filterInPlace { case ((jId, _), _) => jId != job.jobId }
+    pipelinedSubgroupFailures.filterInPlace { case ((jId, _), _) => jId != job.jobId }
+    taskScheduler.releasePipelinedGroups(job.jobId)
     cleanupStagesForJob(job.jobId)
     jobIdToActiveJob -= job.jobId
     activeJobs -= job
@@ -2070,7 +2116,9 @@ private[spark] class DAGScheduler(
     // a context-wide cancellation, not because it failed on its own, so attribute the reason when
     // the caller supplied one.
     val updatedReason = reason.getOrElse(DAGScheduler.DEFAULT_CANCEL_ALL_JOBS_REASON)
-    runningStages.map(_.firstJobId).foreach(handleJobCancellation(_, Option(updatedReason)))
+    activeJobs.iterator.map(_.jobId).toArray.foreach { id =>
+      handleJobCancellation(id, Option(updatedReason))
+    }
     // Also fail the barrier jobs deferred for a slot-check retry: they are registered nowhere
     // else, and their pending re-posts are dropped once the entries are marked cancelled.
     deferredBarrierJobs.keySet().forEach { jobId =>
@@ -2127,6 +2175,10 @@ private[spark] class DAGScheduler(
         submitStage(stage)
       }
     }
+    if (pendingPipelinedSubgroups.nonEmpty) {
+      clearCacheLocs()
+      submitPendingPipelinedSubgroups()
+    }
   }
 
   /**
@@ -2143,6 +2195,169 @@ private[spark] class DAGScheduler(
     waitingStages --= childStages
     for (stage <- childStages.sortBy(_.firstJobId)) {
       submitStage(stage)
+    }
+    if (pendingPipelinedPrefixes.nonEmpty) {
+      parent.jobIds.toArray.sorted.foreach { id =>
+        pendingPipelinedPrefixes.get(id).filter(_.contains(parent)).foreach { prefix =>
+          submitPrefixOrGroup(jobIdToActiveJob(id), prefix)
+        }
+      }
+    }
+    if (pendingPipelinedSubgroups.nonEmpty &&
+        pendingPipelinedSubgroups.values.exists(_.externalRegularParents.contains(parent))) {
+      submitPendingPipelinedSubgroups()
+    }
+  }
+
+  private def submitPendingPipelinedSubgroups(): Unit = {
+    val entries = pendingPipelinedSubgroups.toArray.sortBy { case ((jobId, groupKey), _) =>
+      (jobId, groupKey)
+    }
+    entries.foreach { case (key, subgroup) =>
+      jobIdToActiveJob.get(subgroup.jobId) match {
+        case None =>
+          pendingPipelinedSubgroups -= key
+        case Some(job) =>
+          val missingRegular = subgroup.externalRegularParents.filterNot(_.isReadyForReduce)
+          if (missingRegular.nonEmpty) {
+            missingRegular.foreach(submitStage)
+          } else {
+            pendingPipelinedSubgroups -= key
+            if (job.hasPipelinedDependency && pipelinedManagerWantsLiveReduceHints) {
+              sc.env.pipelinedShuffleManager.startRun(job.jobId)
+            }
+            val registered = if (usesPipelinedGroupAdmission(job.properties)) {
+              try {
+                val desc = PipelinedStageGroup.admissionGroupForStages(
+                  job.jobId, subgroup.members)
+                taskScheduler.registerPipelinedGroups(Seq(desc))
+                true
+              } catch {
+                case NonFatal(error) =>
+                  abortStage(job.finalStage, error.getMessage, Some(error))
+                  false
+              }
+            } else {
+              true
+            }
+            if (registered) {
+              subgroup.sinks.foreach(submitStage)
+            }
+          }
+      }
+    }
+  }
+
+  private def tryRetryPipelinedSubgroup(
+      failedStage: Stage,
+      failedAttemptId: Option[Int],
+      reason: String): Boolean = {
+    if (failedAttemptId.exists(att =>
+        failedStage.latestFailedPipelinedGroupAttemptId.exists(_ >= att))) {
+      logInfo(log"Ignoring stale failure from already-reset pipelined subgroup stage " +
+        log"${MDC(FAILED_STAGE, failedStage)}: ${MDC(REASON, reason)}")
+      return true
+    }
+    val jobOpt = activeJobForStage(failedStage).flatMap(jobIdToActiveJob.get)
+    val job = jobOpt match {
+      case Some(j) if j.hasPipelinedDependency => j
+      case _ => return false
+    }
+    val maxAttempts = sc.conf.get(config.PIPELINED_GROUP_MAX_ATTEMPTS)
+    if (maxAttempts <= 1) return false
+
+    val jobStageIds = jobIdToStageIds.getOrElse(job.jobId, new HashSet[Int])
+    val jobStages = jobStageIds.iterator.flatMap(stageIdToStage.get).toSeq
+    val members = PipelinedStageGroup.connectedStages(jobStages, failedStage)
+    if (members.isEmpty) return false
+
+    val groupKey = members.iterator.map(_.id).min
+    val key = (job.jobId, groupKey)
+    if (pendingPipelinedSubgroups.contains(key)) {
+      return true
+    }
+
+    val failures = pipelinedSubgroupFailures.getOrElse(key, 0) + 1
+    if (failures >= maxAttempts) {
+      return false
+    }
+    pipelinedSubgroupFailures(key) = failures
+
+    val shouldInterrupt = shouldInterruptTaskThread(job)
+    val memberIds = members.map(_.id)
+    logInfo(log"Resetting pipelined subgroup ${MDC(STAGE_ID, groupKey)} of job " +
+      log"${MDC(JOB_ID, job.jobId)} (retry ${MDC(NUM_ATTEMPT, failures)}/" +
+      log"${MDC(MAX_ATTEMPTS, maxAttempts - 1)}) after failure: " +
+      log"${MDC(REASON, reason)}")
+
+    members.toSeq.sortBy(_.id).foreach { member =>
+      if (member.getNextAttemptId > 0) {
+        member.latestFailedPipelinedGroupAttemptId = Some(member.latestInfo.attemptNumber())
+      }
+      discardPipelinedTaskCompletions(member)
+      waitingStages -= member
+      failedStages -= member
+      if (runningStages.contains(member)) {
+        try {
+          taskScheduler.killAllTaskAttempts(
+            member.id,
+            shouldInterrupt,
+            s"Pipelined subgroup retry ($failures/${maxAttempts - 1}): $reason")
+        } catch {
+          case _: UnsupportedOperationException =>
+            logDebug(s"Backend does not support killing tasks for stage ${member.id}")
+        }
+        markStageAsFinished(member, errorMessage = Some(reason), willRetry = true)
+      }
+      member match {
+        case sms: ShuffleMapStage =>
+          if (sms.isPipelined) {
+            sms.resetPipelinedOutputs()
+          } else {
+            mapOutputTracker.unregisterAllMapAndMergeOutput(sms.shuffleDep.shuffleId)
+            sms.shuffleDep.newShuffleMergeState()
+            sms.pendingPartitions.clear()
+          }
+        case _ =>
+      }
+    }
+
+    taskScheduler.releasePipelinedGroupStages(memberIds)
+    if (pipelinedManagerWantsLiveReduceHints) {
+      sc.env.pipelinedShuffleManager.endRun(job.jobId)
+    }
+
+    val sinks = members.toSeq.sortBy(_.id).filterNot { m =>
+      isPipelinedProducer(m) && members.exists(_.parents.contains(m))
+    }
+    val externalRegularParents = members.toSeq
+      .flatMap(_.parents)
+      .distinct
+      .filterNot(members.contains)
+      .collect { case sms: ShuffleMapStage => sms }
+
+    pendingPipelinedSubgroups(key) = PendingPipelinedSubgroup(
+      job.jobId, groupKey, members, sinks, externalRegularParents)
+    scheduleResubmit()
+    true
+  }
+
+  private def submitPrefixOrGroup(job: ActiveJob, prefix: Seq[ShuffleMapStage]): Unit = {
+    val missing = prefix.filterNot(_.isReadyForReduce)
+    if (missing.nonEmpty) {
+      missing.foreach(submitStage)
+    } else {
+      pendingPipelinedPrefixes -= job.jobId
+      val requiresWholeGroupAdmission =
+        SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission
+      if (requiresWholeGroupAdmission && !usesPipelinedGroupAdmission(job.properties)) {
+        if (!rejectUnadmittablePipelinedGroup(job.jobId, job.finalStage.rdd, job.numPartitions)(
+            failJobAndIndependentStages(job, _))) {
+          submitStage(job.finalStage)
+        }
+      } else if (registerPipelinedAdmission(job)) {
+        submitStage(job.finalStage)
+      }
     }
   }
 
@@ -2174,11 +2389,6 @@ private[spark] class DAGScheduler(
   }
 
   /**
-   * Whether `stage` produces its output through a [[PipelinedShuffleDependency]] -- i.e. it is a
-   * pipelined producer, whose consumers may run concurrently with it. Callers that need the
-   * producer/consumer relationship check `child.parents.contains(stage)` separately.
-   */
-  /**
    * Whether the configured pipelined manager consumes the driver's live-reduce-partition hint and
    * per-run epoch (see `PipelinedShuffleManager.supportsLiveReducePartitionHints`). False for the
    * RPC streaming transport, whose writer reads neither -- so for a Real-Time Mode job the
@@ -2188,11 +2398,6 @@ private[spark] class DAGScheduler(
   private def pipelinedManagerWantsLiveReduceHints: Boolean = {
     val mgr = sc.env.pipelinedShuffleManager
     mgr != null && mgr.supportsLiveReducePartitionHints
-  }
-
-  private def isPipelinedProducer(stage: Stage): Boolean = stage match {
-    case m: ShuffleMapStage => m.shuffleDep.isInstanceOf[PipelinedShuffleDependency[_, _, _]]
-    case _ => false
   }
 
   /**
@@ -2331,11 +2536,8 @@ private[spark] class DAGScheduler(
 
   /**
    * The total concurrent-task demand of a pipelined job's group, computed from the RDD graph
-   * BEFORE any stage is created (so a rejection based on it leaves no partial scheduler state,
-   * exactly as the barrier slot check and the speculation/DA reject do). A pipelined job's group
-   * is the final result stage plus every pipelined producer; a materialized-prefix mixed job (see
-   * JobShuffleShape) contributes no additional members, since its regular prefix never re-runs
-   * and (by the shape check) has no pipelined shuffle below it. Each member's task count is its
+   * once its ordinary inputs are ready. The group contains the final result stage and every
+   * pipelined producer. The regular prefix has finished by then. Each producer contributes its
    * RDD's partition count (`rdd.partitions.length`), matching how `createShuffleMapStage` derives
    * `numTasks`. `finalNumPartitions` is the result stage's task count (the number of partitions
    * the job runs, which may be a subset of `finalRDD.partitions`).
@@ -2347,63 +2549,53 @@ private[spark] class DAGScheduler(
    * fit. Dedup on `shuffleId`, not `pd.rdd`: two distinct dependencies can share a producer RDD yet
    * carry distinct shuffle IDs and produce distinct stages, and both must be counted.
    */
-  private def pipelinedJobConcurrentTaskDemand(finalRDD: RDD[_], finalNumPartitions: Int): Int = {
-    var demand = finalNumPartitions
+  private def pipelinedJobConcurrentTaskDemandByProfile(
+      finalRDD: RDD[_],
+      finalNumPartitions: Int): scala.collection.Map[Int, Int] = {
+    val allowNonDefaultRp =
+      sc.conf.get(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES)
+    val defaultRpId = sc.resourceProfileManager.defaultResourceProfile.id
+    def profileIdForStageRoot(root: RDD[_]): Int = {
+      if (!allowNonDefaultRp) {
+        defaultRpId
+      } else {
+        val (_, profiles) = getShuffleDependenciesAndResourceProfiles(root)
+        if (profiles.isEmpty) defaultRpId else mergeResourceProfilesForStage(profiles).id
+      }
+    }
+    val demandByRp = new HashMap[Int, Int]
+    val finalRpId = profileIdForStageRoot(finalRDD)
+    demandByRp(finalRpId) = demandByRp.getOrElse(finalRpId, 0) + finalNumPartitions
     val countedShuffleIds = new HashSet[Int]
     traverseRDDGraph(finalRDD) { (rdd, enqueue) =>
       rdd.dependencies.foreach { dep =>
         dep match {
           case pd: PipelinedShuffleDependency[_, _, _] =>
             if (countedShuffleIds.add(pd.shuffleId)) {
-              demand += pd.rdd.partitions.length
+              val rpId = profileIdForStageRoot(pd.rdd)
+              demandByRp(rpId) = demandByRp.getOrElse(rpId, 0) + pd.rdd.partitions.length
             }
-          case _ => // narrow deps are not boundaries; a regular dep is a materialized prefix
-                    // boundary (JobShuffleShape), whose stages never run and are not members
+          case _ => // Only pipelined shuffle dependencies contribute producer stages.
         }
         enqueue(dep.rdd)
       }
     }
-    demand
+    demandByRp
   }
 
   /**
-   * Up-front gang admission for a pipelined job, checked BEFORE any stage exists. A pipelined
-   * job's runnable stage graph is one pipelined group (an unsupported mix is already rejected,
-   * and a materialized-prefix mixed job's regular stages never run -- see JobShuffleShape), so
-   * its full demand is known up front and the group is ready to admit immediately. Checking here
-   * (rather than in `submitStage` once a producer is already running) is true all-or-nothing gang
-   * admission: the whole group is admitted, or the job is failed before any member runs, so a
-   * member is never left running while a sibling cannot get slots -- and, like the barrier slot
-   * check, a rejection leaves no partial scheduler state.
+   * Up-front gang admission for the result stage and its pipelined producers. If the job must
+   * materialize a regular prefix, defer this check until all prefix stages are ready. Checking
+   * here (rather than in `submitStage` once a producer is already running) is true all-or-nothing
+   * gang admission: the whole group is admitted, or the job is failed before any member runs.
    *
-   * Free-slot accounting: demand vs. total capacity (`maxNumConcurrentTasks` for the default
-   * profile -- a group is required to be single-profile) minus what OTHER work (other jobs) has
-   * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
-   * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
-   * against slots other work is already committed to. A task that is running on a decommissioning
-   * executor is not charged, because that executor's slots are no longer part of the capacity. If
-   * its work has to run on another executor instead, it is charged again and competes with a group
-   * admitted in between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
-   * Fails the job via `listener` with no retry --
-   * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
-   * Returns true (job failed) if it does not fit.
-   *
-   * The likeness to barrier's slot check is only that both reject before any stage is created
-   * (leaving no partial state) and compute demand from the RDD graph. Retry behavior differs
-   * deliberately: barrier RE-POSTS the job and re-runs its check on a timer up to
-   * `spark.scheduler.barrier.maxConcurrentTasksCheck.maxFailures` times; pipelined admission is
-   * TERMINAL (one check, then fail), delegating transient-shortfall retry to the caller.
-   *
-   * The check can be turned off with `spark.scheduler.pipelinedGroup.slotCheck.enabled=false` (for
-   * deployments that admit capacity out-of-band, e.g. via a slot reservation).
+   * Free-slot accounting is evaluated per resource profile via `pipelinedGroupFreeSlots`, which
+   * reads `outstandingTasksForOtherWork` before `maxConcurrentTasksForProfile` and excludes tasks
+   * running on decommissioning executors (SPARK-62875).
    */
   private def rejectUnadmittablePipelinedGroup(
-      jobId: Int, finalRDD: RDD[_], partitions: Array[Int], listener: JobListener): Boolean = {
+      jobId: Int, finalRDD: RDD[_], numPartitions: Int)(fail: SparkException => Unit): Boolean = {
     if (!sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)) {
-      // The only deadlock-prevention check for gang admission is off. Legitimate only when the
-      // deployment admits capacity out-of-band (e.g. a slot reservation); otherwise a pipelined
-      // group that cannot co-fit will be gang-scheduled and can deadlock. Warn once so this is
-      // never a silent state.
       if (!warnedPipelinedSlotCheckDisabled) {
         warnedPipelinedSlotCheckDisabled = true
         logWarning(log"${MDC(CONFIG, config.PIPELINED_GROUP_SLOT_CHECK_ENABLED.key)}=false: " +
@@ -2412,23 +2604,25 @@ private[spark] class DAGScheduler(
       }
       return false
     }
-    val rp = sc.resourceProfileManager.defaultResourceProfile
-    val demand = pipelinedJobConcurrentTaskDemand(finalRDD, partitions.length)
-    // No stage of this job exists yet, so it has no outstanding tasks of its own to exclude; only
-    // other concurrent jobs' outstanding demand is charged, resource-profile-scoped.
-    val freeSlots = pipelinedGroupFreeSlots(rp.id, Set.empty)
-    if (demand > freeSlots) {
-      logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: pipelined stage group needs " +
-        log"${MDC(NUM_TASKS, demand)} concurrent task slots but only " +
-        log"${MDC(NUM_SLOTS, freeSlots)} are free")
-      listener.jobFailed(new SparkException(
-        errorClass = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
-        messageParameters = scala.collection.immutable.Map(
-          "numTasks" -> demand.toString, "numSlots" -> freeSlots.toString),
-        cause = null))
-      true
-    } else {
-      false
+    val demands = pipelinedJobConcurrentTaskDemandByProfile(finalRDD, numPartitions)
+    val failingProfile = demands.toSeq.sortBy(_._1).iterator.map { case (rpId, demand) =>
+      val freeSlots = pipelinedGroupFreeSlots(rpId, Set.empty)
+      (rpId, demand, freeSlots)
+    }.find { case (_, demand, freeSlots) => demand > freeSlots }
+
+    failingProfile match {
+      case Some((_, demand, freeSlots)) =>
+        logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: pipelined stage group needs " +
+          log"${MDC(NUM_TASKS, demand)} concurrent task slots but only " +
+          log"${MDC(NUM_SLOTS, freeSlots)} are free")
+        fail(new SparkException(
+          errorClass = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+          messageParameters = scala.collection.immutable.Map(
+            "numTasks" -> demand.toString, "numSlots" -> freeSlots.toString),
+          cause = null))
+        true
+      case None =>
+        false
     }
   }
 
@@ -2603,10 +2797,22 @@ private[spark] class DAGScheduler(
       taskSet: TaskSet,
       reason: String,
       exception: Option[Throwable]): Unit = {
-    stageIdToStage.get(taskSet.stageId).foreach { abortStage(_, reason, exception) }
+    val isUnsupportedPipelined = exception.exists { ex =>
+      ex.isInstanceOf[PipelinedShuffleUnsupportedException] ||
+        Utils.getRootCause(ex).isInstanceOf[PipelinedShuffleUnsupportedException]
+    }
+    stageIdToStage.get(taskSet.stageId).foreach { stage =>
+      if (isUnsupportedPipelined ||
+          !tryRetryPipelinedSubgroup(stage, Some(taskSet.stageAttemptId), reason)) {
+        abortStage(stage, reason, exception)
+      }
+    }
   }
 
   private[scheduler] def cleanUpAfterSchedulerStop(): Unit = {
+    pendingPipelinedPrefixes.clear()
+    pendingPipelinedSubgroups.clear()
+    pipelinedSubgroupFailures.clear()
     // No replay can run after the event loop stops. Notify before any stage/job teardown instead
     // of leaving payloads in the scheduler or active tasks in listener accounting.
     dependentStageMap.keys.toArray.foreach(discardPipelinedTaskCompletions)
@@ -2689,32 +2895,26 @@ private[spark] class DAGScheduler(
       case None => return
     }
 
-    // A job's shuffle graph must be all-regular, all-pipelined, or the materialized-prefix mixed
-    // shape (every regular boundary fully materialized and below the pipelined suffix -- see
-    // JobShuffleShape). Anything else is rejected up front (before any stage is created): an
-    // unmaterialized regular stage would have to run while gang-admitted producers hold slots
-    // blocked on transport backpressure, which admission does not account for and can deadlock.
-    val hasPipelined = shape.hasPipelined
-    if (shape.isUnsupportedMix) {
-      logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: a job mixing a pipelined shuffle with " +
-        log"a regular shuffle is only supported when every regular shuffle is a materialized " +
-        log"prefix below the pipelined shuffles")
-      // Clear the slot-check retry count an earlier deferral may have left.
+    // A supported regular shuffle-map stage may consume a pipelined boundary below it. Keep the
+    // job-level flag true for that shape too, so the stage receives reader metadata and the task
+    // scheduler prepares its executor-owned inboxes before launching it.
+    val hasPipelined = shape.hasPipelined || shape.hasPipelinedBelowRegular
+    if (shape.hasPipelinedBelowRegular && !StreamingShuffleStagePlanning.supportsMixedShape(
+        SparkEnv.get.pipelinedShuffleManager, shape.hasPipelined,
+        shape.hasPipelinedBelowRegular, shape.prefixToSchedule.nonEmpty)) {
       barrierJobIdToNumTasksCheckFailures.remove(jobId)
       listener.jobFailed(new SparkException(
-        "A job that mixes a pipelined shuffle dependency with a regular shuffle dependency is " +
-          "only supported when every regular shuffle is a fully-materialized prefix below the " +
-          "pipelined shuffles; otherwise a job must be either all-regular or all-pipelined."))
+        "A pipelined shuffle below a regular shuffle cannot run in the job's pipelined suffix."))
       return
     }
-
-    // Gang admission for a pipelined job: the runnable stage graph is one pipelined group (a
-    // materialized prefix's stages never run), so check up front (before any stage is created)
-    // that the cluster can run the entire group concurrently. If it cannot fit, fail the job now
-    // -- no partial scheduler state, and no member ever left running while a sibling waits on
-    // slots (true all-or-nothing gang admission). Inert for a regular job (no pipelined
-    // dependency).
-    if (hasPipelined && rejectUnadmittablePipelinedGroup(jobId, finalRDD, partitions, listener)) {
+    // With ready inputs, check the whole group before creating stages when whole-group admission
+    // is required. Otherwise submitPrefixOrGroup checks free slots (or registers reserved groups)
+    // after the last regular boundary becomes ready.
+    val requiresWholeGroupAdmission =
+      SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission
+    if (hasPipelined && shape.prefixToSchedule.isEmpty && requiresWholeGroupAdmission &&
+        !usesPipelinedGroupAdmission(properties) &&
+        rejectUnadmittablePipelinedGroup(jobId, finalRDD, partitions.length)(listener.jobFailed)) {
       // Clear the slot-check retry count an earlier deferral may have left.
       barrierJobIdToNumTasksCheckFailures.remove(jobId)
       return
@@ -2837,7 +3037,42 @@ private[spark] class DAGScheduler(
     if (hasPipelined && pipelinedManagerWantsLiveReduceHints) {
       sc.env.pipelinedShuffleManager.startRun(jobId)
     }
-    submitStage(finalStage)
+    if (shape.prefixToSchedule.isEmpty) {
+      if (registerPipelinedAdmission(job)) submitStage(finalStage)
+    } else {
+      val prefix = shape.prefixToSchedule.map(shuffleIdToMapStage)
+      pendingPipelinedPrefixes(jobId) = prefix
+      submitPrefixOrGroup(job, prefix)
+    }
+  }
+
+  private def usesPipelinedGroupAdmission(properties: Properties): Boolean = {
+    sc.conf.get(config.STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED) &&
+      !Option(properties).exists(p =>
+        p.getProperty(StructuredStreamingIdAwareSchedulerLogging.QUERY_ID_KEY) != null)
+  }
+
+  /** Register the complete stage components before any task set can trigger resource offers. */
+  private def registerPipelinedAdmission(job: ActiveJob): Boolean = {
+    if (!job.hasPipelinedDependency || !usesPipelinedGroupAdmission(job.properties)) return true
+    try {
+      require(sc.conf.get(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED) &&
+        sc.conf.get(config.STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY) > 0 &&
+        sc.conf.get(config.STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED) &&
+        sc.conf.get(config.STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED),
+        "Pipelined group reservations require executor-owned prepared receive")
+      require(sc.conf.get(config.PIPELINED_GROUP_ALLOW_NON_DEFAULT_RESOURCE_PROFILES) ||
+        sc.resourceProfileManager.defaultResourceProfile.taskResources.keys
+          .forall(_ == ResourceProfile.CPUS),
+        "Pipelined group reservations currently support CPU only")
+      val groups = PipelinedStageGroup.admissionGroups(job.jobId, job.finalStage)
+      taskScheduler.registerPipelinedGroups(groups)
+      true
+    } catch {
+      case NonFatal(error) =>
+        abortStage(job.finalStage, error.getMessage, Some(error))
+        false
+    }
   }
 
   private[scheduler] def handleMapStageSubmitted(jobId: Int,
@@ -2864,24 +3099,33 @@ private[spark] class DAGScheduler(
           "map output to produce statistics from. This is not supported."))
       return
     }
-    // A map-stage job also runs its missing ancestor stages, and submitStage co-schedules a
-    // pipelined producer with the stage reading it, but none of handleJobSubmitted's pipelined
-    // setup applies here (shape check, gang admission, idiom checks, run epoch, group-atomic
-    // failure). A pipelined shuffle anywhere below `dependency` is the pipelined-below-regular
-    // shape that handleJobSubmitted rejects, so reject it here too, before any stage is created.
-    if (rddGraphHasPipelinedDependency(dependency.rdd)) {
-      val e = pipelinedUnsupportedError("a map-stage job that depends on a pipelined shuffle")
-      logWarning(log"Rejecting map-stage job ${MDC(JOB_ID, jobId)}: unsupported " +
-        log"pipelined-shuffle idiom", e)
-      listener.jobFailed(e)
-      return
-    }
+    // AQE can materialize a regular exchange whose map tasks consume a pipelined input when
+    // the configured manager supports prepared receive. Otherwise reject up front before any
+    // stage is created.
+    var hasPipelined = false
     // Submitting this map stage might still require the creation of some parent stages, so make
     // sure that happens.
     var finalStage: ShuffleMapStage = null
     try {
       // New stage creation may throw an exception if, for example, jobs are run on a
       // HadoopRDD whose underlying HDFS files have been deleted.
+      hasPipelined = rddGraphHasPipelinedDependency(dependency.rdd)
+      if (hasPipelined) {
+        val manager = SparkEnv.get.pipelinedShuffleManager
+        if (!manager.supportsUnmaterializedRegularBoundary ||
+            manager.requiresWholeGroupSlotAdmission) {
+          val e = pipelinedUnsupportedError("a map-stage job that depends on a pipelined shuffle")
+          logWarning(log"Rejecting map-stage job ${MDC(JOB_ID, jobId)}: unsupported " +
+            log"pipelined-shuffle idiom", e)
+          listener.jobFailed(e)
+          return
+        }
+        if (classifyJobShuffleShapeAndCheckFeatures(jobId, dependency.rdd, listener).isEmpty) {
+          return
+        }
+        checkPipelinedJobSupported(
+          dependency.rdd, (0 until dependency.rdd.getNumPartitions).toArray, jobId)
+      }
       finalStage = getOrCreateShuffleMapStage(dependency, jobId)
     } catch {
       case e: Exception =>
@@ -2890,7 +3134,8 @@ private[spark] class DAGScheduler(
         return
     }
 
-    val job = new ActiveJob(jobId, finalStage, callSite, listener, artifacts, properties)
+    val job = new ActiveJob(jobId, finalStage, callSite, listener, artifacts, properties,
+      hasPipelinedDependency = hasPipelined)
     clearCacheLocs()
     logInfo(log"Got map stage job ${MDC(JOB_ID, jobId)} " +
       log"(${MDC(CALL_SITE_SHORT_FORM, callSite.shortForm)}) with " +
@@ -2914,6 +3159,7 @@ private[spark] class DAGScheduler(
     listenerBus.post(
       SparkListenerJobStart(job.jobId, jobSubmissionTime, stageInfos,
         Utils.cloneProperties(properties)))
+    if (!registerPipelinedAdmission(job)) return
     submitStage(finalStage)
 
     // If the whole stage has already finished, tell the listener and remove it
@@ -2945,7 +3191,15 @@ private[spark] class DAGScheduler(
             // If this stage is the pipelined producer of a waiting consumer, co-schedule it now.
             submitWaitingPipelinedChildStages(stage)
           } else {
-            for (parent <- missing) {
+            val (pipelinedMissing, regularMissing) = missing.partition(isPipelinedProducer)
+            // Materialize regular build inputs before launching a segment's probe producers.
+            val parentsToSubmit = if (pipelinedMissing.nonEmpty && regularMissing.nonEmpty &&
+                SparkEnv.get.pipelinedShuffleManager.supportsUnmaterializedRegularBoundary) {
+              regularMissing
+            } else {
+              missing
+            }
+            for (parent <- parentsToSubmit) {
               submitStage(parent)
             }
 
@@ -2968,7 +3222,6 @@ private[spark] class DAGScheduler(
             // stages (from getMissingParentStages), so classify them by their shuffle dependency
             // type -- no extra graph walk. For a job with no pipelined dependency, pipelinedMissing
             // is empty and this stage simply parks in waitingStages, exactly as before.
-            val (pipelinedMissing, regularMissing) = missing.partition(isPipelinedProducer)
             // Co-schedule only if EVERY missing parent is pipelined AND each is actually running
             // now. submitStage above may have parked a pipelined parent in waitingStages (e.g. it
             // has its own regular missing parent); running this stage against a not-yet-running
@@ -2980,13 +3233,10 @@ private[spark] class DAGScheduler(
               pipelinedMissing.nonEmpty && pipelinedMissing.forall(runningStages.contains)
 
             if (regularMissing.isEmpty && allPipelinedParentsRunning) {
-              // The whole group's capacity was already admitted up front (handleJobSubmitted ->
-              // rejectUnadmittablePipelinedGroup) before any member was submitted, so the group is
-              // known to fit; just co-schedule this consumer with its running producer(s). No slot
-              // check here -- that would re-measure capacity against a mid-flight snapshot and is
-              // unnecessary once admission is decided up front (gang admission). Group-level
-              // idiom rejection (fan-out, internal regular shuffle) already happened at job
-              // submission (checkPipelinedJobSupported + the all-pipelined check).
+              // A submitted parent makes the consumer eligible for submission, not immediate
+              // task launch. Reserved batch groups were registered before this recursion;
+              // TaskScheduler gates their launch until all members and resources are ready.
+              // Other modes retain the job-level capacity check where the transport requires it.
               logInfo(log"Submitting ${MDC(STAGE, stage)} concurrently with its running " +
                 log"pipelined producer(s) ${MDC(MISSING_PARENT_STAGES, pipelinedMissing)}")
               // Record that this stage is co-scheduled with still-running pipelined producers,
@@ -3316,6 +3566,7 @@ private[spark] class DAGScheduler(
     stage match {
       case sms: ShuffleMapStage
           if isPipelinedProducer(stage) && pipelinedManagerWantsLiveReduceHints =>
+        StreamingShuffleStagePlanning.configureReaderRoutes(sms.shuffleDep)
         val resultStage = jobIdToActiveJob.get(jobId).map(_.finalStage)
           .collect { case rs: ResultStage => rs }
         resultStage.foreach { rs =>
@@ -3327,6 +3578,7 @@ private[spark] class DAGScheduler(
           // through the narrow chain down to this shuffle (see liveReduceSet).
           liveReduceSet(rs.rdd, rs.partitions.toSet, sms.shuffleDep.shuffleId) match {
             case Some(reduceSet) =>
+              StreamingShuffleStagePlanning.configureReaderRoutes(sms.shuffleDep, Some(reduceSet))
               properties.setProperty(
                 SparkContext.SPARK_PIPELINED_LIVE_REDUCE_PARTITIONS,
                 reduceSet.toArray.sorted.mkString(","))
@@ -3386,7 +3638,7 @@ private[spark] class DAGScheduler(
         outputCommitCoordinator.stageStart(
           stage = s.id, maxPartitionId = s.rdd.partitions.length - 1)
     }
-    val taskIdToLocations: Map[Int, Seq[TaskLocation]] = try {
+    val initialTaskIdToLocations: Map[Int, Seq[TaskLocation]] = try {
       stage match {
         case s: ShuffleMapStage =>
           partitionsToCompute.map { id => (id, getPreferredLocs(stage.rdd, id))}.toMap
@@ -3405,6 +3657,21 @@ private[spark] class DAGScheduler(
         runningStages -= stage
         return
     }
+
+    val unionAffinityPlan = StreamingShuffleStagePlanning.taskAffinity(
+      sc.conf, isPipelinedProducer(stage), stage.rdd, partitionsToCompute,
+      initialTaskIdToLocations, blockManagerMaster.getMemoryStatus.keys)
+    unionAffinityPlan.foreach { plan =>
+      logInfo(log"Applying repeated-union input affinity to ${MDC(STAGE, stage)}: " +
+        log"${MDC(NUM_TASKS, plan.orderedPartitionIds.size)} tasks across " +
+        log"${MDC(NUM_EXECUTORS, plan.executorLocations.size)} executors")
+    }
+    val orderedPartitionsToCompute = unionAffinityPlan
+      .map(_.orderedPartitionIds)
+      .getOrElse(partitionsToCompute)
+    val taskIdToLocations = unionAffinityPlan
+      .map(_.preferredLocations)
+      .getOrElse(initialTaskIdToLocations)
 
     stage.makeNewStageAttempt(partitionsToCompute.size, taskIdToLocations.values.toSeq)
 
@@ -3483,7 +3750,7 @@ private[spark] class DAGScheduler(
       stage match {
         case stage: ShuffleMapStage =>
           stage.pendingPartitions.clear()
-          partitionsToCompute.map { id =>
+          orderedPartitionsToCompute.map { id =>
             val locs = taskIdToLocations(id)
             val part = partitions(id)
             stage.pendingPartitions += id
@@ -3494,7 +3761,7 @@ private[spark] class DAGScheduler(
           }
 
         case stage: ResultStage =>
-          partitionsToCompute.map { id =>
+          orderedPartitionsToCompute.map { id =>
             val p: Int = stage.partitions(id)
             val part = partitions(p)
             val locs = taskIdToLocations(id)
@@ -3524,9 +3791,19 @@ private[spark] class DAGScheduler(
       // group-membership graph walk on that cheap per-job flag so a regular job pays nothing here.
       val isPipelined = jobIdToActiveJob.get(jobId).exists(_.hasPipelinedDependency) &&
         isPipelinedGroupMember(stage)
+      val pipelinedReaderShuffleIds = if (isPipelined) {
+        StreamingShuffleStagePlanning.shuffleIdsReadByStage(stage.rdd)
+      } else {
+        Seq.empty
+      }
+      val isPipelinedShuffleProducer = isPipelinedProducer(stage)
       taskScheduler.submitTasks(new TaskSet(
         tasks.toArray, stage.id, stage.latestInfo.attemptNumber(), jobId, properties,
-        stage.resourceProfileId, shuffleId, isPipelined = isPipelined))
+        stage.resourceProfileId, shuffleId, isPipelined = isPipelined,
+        isPipelinedShuffleReader = pipelinedReaderShuffleIds.nonEmpty,
+        pipelinedReaderShuffleIds = pipelinedReaderShuffleIds,
+        isPipelinedShuffleProducer = isPipelinedShuffleProducer,
+        pipelinedGroupAdmissionRequired = isPipelined && usesPipelinedGroupAdmission(properties)))
     } else {
       // Because we posted SparkListenerStageSubmitted earlier, we should mark
       // the stage as completed here in case there are no tasks to run
@@ -3854,12 +4131,10 @@ private[spark] class DAGScheduler(
     if (clearShuffle) {
       logInfo(log"Cleaning up shuffle for stage ${MDC(STAGE, sms)} to ensure re-execution")
       // A pipelined shuffle is not registered with the MapOutputTracker, so unregistering there
-      // would throw ShuffleStatusNotFoundException. Not reachable today -- an indeterminate
-      // pipelined producer is rejected up front (checkPipelinedProducerSupported), and a job is
-      // all-regular or all-pipelined (mixed rejected), so a pipelined stage is never a succeeding
-      // stage of a regular indeterminate producer that rolls back -- but guard defensively, like
-      // the pipelined branch on the FetchFailed base path. (A transient pipelined producer cannot
-      // be rolled back and recomputed anyway; a genuine member failure fails the group, not this.)
+      // would throw ShuffleStatusNotFoundException. An indeterminate pipelined producer is
+      // rejected up front (checkPipelinedProducerSupported), and a genuine pipelined member
+      // failure fails the group rather than rolling back one ephemeral producer. Guard
+      // defensively here for supported mixed shapes as well as all-pipelined jobs.
       if (!sms.isPipelined) {
         mapOutputTracker.unregisterAllMapAndMergeOutput(sms.shuffleDep.shuffleId)
         sms.shuffleDep.newShuffleMergeState()
@@ -4033,6 +4308,11 @@ private[spark] class DAGScheduler(
 
     event.reason match {
       case Success =>
+        if (stage.latestFailedPipelinedGroupAttemptId.exists(_ >= task.stageAttemptId)) {
+          logInfo(log"Ignoring straggler ${MDC(TASK_NAME, task)} completion from reset " +
+            log"pipelined subgroup attempt ${MDC(STAGE_ATTEMPT_ID, task.stageAttemptId)}")
+          return
+        }
         // An earlier attempt of a stage (which is zombie) may still have running tasks. If these
         // tasks complete, they still count and we can mark the corresponding partitions as
         // finished if the stage is determinate. Here we notify the task scheduler to skip running
@@ -4217,16 +4497,15 @@ private[spark] class DAGScheduler(
             log"(${MDC(FAILED_STAGE_NAME, failedStage.name)}) atomically due to a fetch failure " +
             log"from ${MDC(STAGE, mapStage)} (${MDC(STAGE_NAME, mapStage.name)})")
           failedStage.failedAttemptIds.add(task.stageAttemptId)
-          // Still unregister the failed executor's outputs, exactly as the base FetchFailed path
-          // does -- aborting the group tears down only THIS job's stages, but the FetchFailed is
-          // authoritative evidence that the executor's shuffle data is gone, and other/concurrent
-          // jobs sharing that executor must not keep stale MapOutputTracker entries (with an
-          // external shuffle service, an ExecutorLost would NOT clean these, so this is the only
-          // proactive channel). Safe for the pipelined shuffle itself: it registers no map outputs
-          // in the tracker, so this can only strip regular/durable outputs.
+          if (!mapStage.isPipelined && mapIndex != -1 && bmAddress != null) {
+            mapOutputTracker.unregisterMapOutput(shuffleId, mapIndex, bmAddress)
+          }
           unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
-          abortStage(failedStage,
-            s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+          if (!tryRetryPipelinedSubgroup(
+              failedStage, Some(task.stageAttemptId), failureMessage)) {
+            abortStage(failedStage,
+              s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+          }
         } else {
           val ignoreStageFailure = ignoreDecommissionFetchFailure &&
             isExecutorDecommissioningOrDecommissioned(taskScheduler, bmAddress)
@@ -4260,17 +4539,11 @@ private[spark] class DAGScheduler(
           }
 
           if (mapStage.isPipelined) {
-            // Defense-in-depth for a pipelined-shuffle FetchFailed that reaches this base path
-            // rather than the group-atomic branch above (e.g. a job whose hasPipelinedDependency
-            // flag was not propagated through the group check). The base path is invalid for a
-            // pipelined shuffle in two ways: (a) the MapOutputTracker invalidation below would
-            // throw ShuffleStatusNotFoundException (a pipelined shuffle is never registered there,
-            // see createShuffleMapStage); (b) the resubmit branch would enqueue a lone-stage
-            // resubmit of the transient producer, which -- as the group-atomic branch's comment
-            // explains -- is never valid and would deadlock the group. So abort the group here
-            // instead, matching the group-atomic branch's outcome, and skip both.
-            abortStage(failedStage,
-              s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+            if (!tryRetryPipelinedSubgroup(
+                failedStage, Some(task.stageAttemptId), failureMessage)) {
+              abortStage(failedStage,
+                s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+            }
           } else {
             if (mapStage.rdd.isBarrier()) {
               // Mark all the map as broken in the map stage, to ensure retry all the tasks on
@@ -5666,21 +5939,16 @@ private[spark] object DAGScheduler {
    * can match the job.
    */
   private[scheduler] case class DeferredBarrierJob(listener: JobListener, properties: Properties)
+
 }
 
-/**
- * Metadata of a job cancelled by a tag cancellation, reported through the promise of
- * `SparkContext.cancelJobsWithTagWithFuture`. Not restricted to jobs with an `ActiveJob`: a
- * barrier job cancelled while deferred for its slot-check retry is reported too, and consumers
- * (e.g. classic `SparkSession.interruptTag`) read the SQL execution id from the submission-time
- * properties.
- */
+/** Metadata of an active or deferred job cancelled by a tag cancellation. */
 private[spark] case class CancelledJobInfo(jobId: Int, properties: Properties)
 
 /**
- * Thrown when a job uses a pipelined-shuffle idiom that is not supported (fan-out, a barrier /
- * indeterminate / checksum-retry / push-merge producer, a reliable checkpoint in a member's chain,
- * or a non-default resource profile on a member). `handleJobSubmitted` matches on this
+ * Thrown when a job uses a pipelined-shuffle idiom that is not supported (fan-out on an incapable
+ * manager, a barrier / indeterminate / checksum-retry / push-merge producer, a reliable checkpoint
+ * in a member's chain, or a non-default resource profile on a member). `handleJobSubmitted` matches
  * TYPE to distinguish an up-front idiom rejection from an ordinary stage-creation failure, not on
  * the error-condition string (which a rename or a wrapped cause would silently break). Carries the
  * `PIPELINED_SHUFFLE_UNSUPPORTED` error class so the user-facing message is unchanged.

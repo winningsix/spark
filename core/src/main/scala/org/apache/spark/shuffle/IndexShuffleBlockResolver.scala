@@ -76,6 +76,9 @@ private[spark] class IndexShuffleBlockResolver(
 
   private lazy val blockManager = Option(_blockManager).getOrElse(SparkEnv.get.blockManager)
 
+  private[spark] lazy val exchangeStore: ShuffleExchangeStore =
+    ShuffleExchangeStore.forBlockManager(blockManager, conf)
+
   private val transportConf = {
     val securityManager = new SecurityManager(conf)
     SparkTransportConf.fromSparkConf(
@@ -131,10 +134,25 @@ private[spark] class IndexShuffleBlockResolver(
    */
    def getDataFile(shuffleId: Int, mapId: Long, dirs: Option[Array[String]]): File = {
     val blockId = ShuffleDataBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
-    dirs
-      .map(d =>
-        new File(ExecutorDiskUtils.getFilePath(d, blockManager.subDirsPerLocalDir, blockId.name)))
-      .getOrElse(blockManager.diskBlockManager.getFile(blockId))
+    dirs match {
+      case Some(d) =>
+        val (shmOpt, diskDirs) = ShuffleExchangeStore.splitHostLocalDirs(d)
+        shmOpt.foreach { shmRoot =>
+          val shmFile = new File(ExecutorDiskUtils.getFilePath(
+            Array(shmRoot), blockManager.subDirsPerLocalDir, blockId.name))
+          if (shmFile.exists()) return shmFile
+        }
+        new File(ExecutorDiskUtils.getFilePath(
+          diskDirs, blockManager.subDirsPerLocalDir, blockId.name))
+      case None =>
+        if (ShuffleExchangeStore.isConfigured(conf) &&
+            exchangeStore.isStoredInShm(shuffleId, mapId)) {
+          exchangeStore.resolveShmFile(blockId.name).getOrElse(
+            blockManager.diskBlockManager.getFile(blockId))
+        } else {
+          blockManager.diskBlockManager.getFile(blockId)
+        }
+    }
   }
 
   /**
@@ -148,10 +166,25 @@ private[spark] class IndexShuffleBlockResolver(
       mapId: Long,
       dirs: Option[Array[String]] = None): File = {
     val blockId = ShuffleIndexBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
-    dirs
-      .map(d =>
-        new File(ExecutorDiskUtils.getFilePath(d, blockManager.subDirsPerLocalDir, blockId.name)))
-      .getOrElse(blockManager.diskBlockManager.getFile(blockId))
+    dirs match {
+      case Some(d) =>
+        val (shmOpt, diskDirs) = ShuffleExchangeStore.splitHostLocalDirs(d)
+        shmOpt.foreach { shmRoot =>
+          val shmFile = new File(ExecutorDiskUtils.getFilePath(
+            Array(shmRoot), blockManager.subDirsPerLocalDir, blockId.name))
+          if (shmFile.exists()) return shmFile
+        }
+        new File(ExecutorDiskUtils.getFilePath(
+          diskDirs, blockManager.subDirsPerLocalDir, blockId.name))
+      case None =>
+        if (ShuffleExchangeStore.isConfigured(conf) &&
+            exchangeStore.isStoredInShm(shuffleId, mapId)) {
+          exchangeStore.resolveShmFile(blockId.name).getOrElse(
+            blockManager.diskBlockManager.getFile(blockId))
+        } else {
+          blockManager.diskBlockManager.getFile(blockId)
+        }
+    }
   }
 
   private def getMergedBlockDataFile(
@@ -188,6 +221,9 @@ private[spark] class IndexShuffleBlockResolver(
    * Remove data file and index file that contain the output data from one map.
    */
   def removeDataByMap(shuffleId: Int, mapId: Long): Unit = {
+    if (exchangeStore.removeMapOutput(shuffleId, mapId)) {
+      return
+    }
     var file = getDataFile(shuffleId, mapId)
     if (file.exists() && !file.delete()) {
       logWarning(log"Error deleting data ${MDC(PATH, file.getPath())}")
@@ -388,12 +424,133 @@ private[spark] class IndexShuffleBlockResolver(
    * the cause when a block is corrupted. Note that empty `checksums` indicate that
    * checksum is disabled.
    */
+  def removeShuffleFromMemory(shuffleId: Int): Unit = {
+    exchangeStore.removeShuffle(shuffleId)
+  }
+
+  /**
+   * Commit consolidated map output bytes into the in-memory [[ShuffleExchangeStore]] when enabled
+   * and within budget, falling back seamlessly to local `.data` and `.index` files when full.
+   */
+  def commitToMemoryOrDisk(
+      shuffleId: Int,
+      mapId: Long,
+      lengths: Array[Long],
+      checksums: Array[Long],
+      memBuf: ShuffleExchangeStore.InMemoryMapOutputBuffer): Unit = {
+    this.synchronized {
+      exchangeStore.getExistingLengthsAndChecksums(shuffleId, mapId) match {
+        case Some((exLengths, exChecksums)) =>
+          System.arraycopy(exLengths, 0, lengths, 0, lengths.length)
+          if (checksums != null && checksums.nonEmpty && exChecksums.length == checksums.length) {
+            System.arraycopy(exChecksums, 0, checksums, 0, lengths.length)
+          }
+          memBuf.discard()
+          return
+        case None =>
+      }
+      val dataFile = getDataFile(shuffleId, mapId)
+      val indexFile = getIndexFile(shuffleId, mapId)
+      val existingDisk = checkIndexAndDataFile(indexFile, dataFile, lengths.length)
+      if (existingDisk != null) {
+        System.arraycopy(existingDisk, 0, lengths, 0, lengths.length)
+        if (checksums != null && checksums.nonEmpty) {
+          val existingCs =
+            getChecksums(getChecksumFile(shuffleId, mapId, algorithm), checksums.length)
+          if (existingCs != null) {
+            System.arraycopy(existingCs, 0, checksums, 0, lengths.length)
+          }
+        }
+        memBuf.discard()
+        return
+      }
+      val dataName = ShuffleDataBlockId(shuffleId, mapId, NOOP_REDUCE_ID).name
+      val indexName = ShuffleIndexBlockId(shuffleId, mapId, NOOP_REDUCE_ID).name
+      val csNameOpt = if (checksums != null && checksums.nonEmpty) {
+        val csBlock = ShuffleChecksumBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
+        Some(ShuffleChecksumHelper.getChecksumFileName(csBlock.name, algorithm))
+      } else {
+        None
+      }
+      if (exchangeStore.tryCommit(
+          shuffleId, mapId, memBuf, lengths, checksums, dataName, indexName, csNameOpt)) {
+        return
+      }
+    }
+    val tmpFile = createTempFile(getDataFile(shuffleId, mapId))
+    try {
+      memBuf.writeToFile(tmpFile)
+    } finally {
+      memBuf.discard()
+    }
+    writeMetadataFileAndCommit(shuffleId, mapId, lengths, checksums, tmpFile)
+  }
+
+  def isShmTempFile(file: File): Boolean = {
+    ShuffleExchangeStore.isConfigured(conf) && exchangeStore.isInShmDir(file)
+  }
+
+  /** Resolve the hot-tier SHM target file when `/dev/shm` can accept a new map output. */
+  def getPreferredTempDataFile(shuffleId: Int, mapId: Long): File = {
+    if (ShuffleExchangeStore.isConfigured(conf) && exchangeStore.canUseShmForTemp(0L)) {
+      val name = ShuffleDataBlockId(shuffleId, mapId, NOOP_REDUCE_ID).name
+      exchangeStore.resolveShmFile(name) match {
+        case Some(shmFile) =>
+          shmFile.getParentFile.mkdirs()
+          return createTempFile(shmFile)
+        case None =>
+      }
+    }
+    createTempFile(getDataFile(shuffleId, mapId))
+  }
+
   def writeMetadataFileAndCommit(
       shuffleId: Int,
       mapId: Long,
       lengths: Array[Long],
       checksums: Array[Long],
       dataTmp: File): Unit = {
+    if (ShuffleExchangeStore.isConfigured(conf)) {
+      this.synchronized {
+        exchangeStore.getExistingLengthsAndChecksums(shuffleId, mapId) match {
+          case Some((exLengths, exChecksums)) =>
+            System.arraycopy(exLengths, 0, lengths, 0, lengths.length)
+            if (checksums != null && checksums.nonEmpty &&
+                exChecksums.length == checksums.length) {
+              System.arraycopy(exChecksums, 0, checksums, 0, checksums.length)
+            }
+            if (dataTmp != null && dataTmp.exists()) {
+              dataTmp.delete()
+            }
+            return
+          case None =>
+        }
+      }
+      if (exchangeStore.hasShmTier &&
+          (dataTmp == null || exchangeStore.isInShmDir(dataTmp) ||
+            exchangeStore.canUseShmForTemp(lengths.sum))) {
+        val dataName = ShuffleDataBlockId(shuffleId, mapId, NOOP_REDUCE_ID).name
+        val indexName = ShuffleIndexBlockId(shuffleId, mapId, NOOP_REDUCE_ID).name
+        val csNameOpt = if (checksums != null && checksums.nonEmpty) {
+          val csBlock = ShuffleChecksumBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
+          Some(ShuffleChecksumHelper.getChecksumFileName(csBlock.name, algorithm))
+        } else {
+          None
+        }
+        // Write index/checksum temp files outside `this.synchronized` so concurrent map threads
+        // on the same executor do not serialize on metadata I/O.
+        exchangeStore.prepareShmCommit(
+            lengths, checksums, dataName, indexName, csNameOpt) match {
+          case Some(prep) =>
+            val committed = this.synchronized {
+              exchangeStore.finishShmCommit(
+                shuffleId, mapId, lengths, checksums, dataTmp, prep)
+            }
+            if (committed) return
+          case None =>
+        }
+      }
+    }
     val indexFile = getIndexFile(shuffleId, mapId)
     val indexTmp = createTempFile(indexFile)
 
@@ -442,8 +599,18 @@ private[spark] class IndexShuffleBlockResolver(
           if (dataFile.exists()) {
             dataFile.delete()
           }
-          if (dataTmp != null && dataTmp.exists() && !dataTmp.renameTo(dataFile)) {
-            throw SparkCoreErrors.failedRenameTempFileError(dataTmp, dataFile)
+          if (dataTmp != null && dataTmp.exists()) {
+            if (!dataTmp.renameTo(dataFile)) {
+              try {
+                Files.move(
+                  dataTmp.toPath,
+                  dataFile.toPath,
+                  java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+              } catch {
+                case _: IOException =>
+                  throw SparkCoreErrors.failedRenameTempFileError(dataTmp, dataFile)
+              }
+            }
           }
 
           // write the checksum file
@@ -606,10 +773,25 @@ private[spark] class IndexShuffleBlockResolver(
       dirs: Option[Array[String]] = None): File = {
     val blockId = ShuffleChecksumBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
     val fileName = ShuffleChecksumHelper.getChecksumFileName(blockId.name, algorithm)
-    dirs
-      .map(d =>
-        new File(ExecutorDiskUtils.getFilePath(d, blockManager.subDirsPerLocalDir, fileName)))
-      .getOrElse(blockManager.diskBlockManager.getFile(fileName))
+    dirs match {
+      case Some(d) =>
+        val (shmOpt, diskDirs) = ShuffleExchangeStore.splitHostLocalDirs(d)
+        shmOpt.foreach { shmRoot =>
+          val shmFile = new File(ExecutorDiskUtils.getFilePath(
+            Array(shmRoot), blockManager.subDirsPerLocalDir, fileName))
+          if (shmFile.exists()) return shmFile
+        }
+        new File(ExecutorDiskUtils.getFilePath(
+          diskDirs, blockManager.subDirsPerLocalDir, fileName))
+      case None =>
+        if (ShuffleExchangeStore.isConfigured(conf) &&
+            exchangeStore.isStoredInShm(shuffleId, mapId)) {
+          exchangeStore.resolveShmFile(fileName).getOrElse(
+            blockManager.diskBlockManager.getFile(fileName))
+        } else {
+          blockManager.diskBlockManager.getFile(fileName)
+        }
+    }
   }
 
   override def getBlockData(
@@ -624,17 +806,41 @@ private[spark] class IndexShuffleBlockResolver(
         throw SparkException.internalError(
           s"unexpected shuffle block id format: $blockId", category = "SHUFFLE")
     }
+    if (dirs.isEmpty) {
+      exchangeStore.getHeapBlockData(shuffleId, mapId, startReduceId, endReduceId) match {
+        case Some(memBuf) => return memBuf
+        case None =>
+      }
+    }
     // The block is actually going to be a range of a single map output file for this map, so
     // find out the consolidated file, then the offset within that from our index
-    val indexFile = getIndexFile(shuffleId, mapId, dirs)
+    // Fast path for hostLocal SHM reads: avoid 2x `.exists()` VFS stat() syscalls per block by
+    // attempting the SHM path directly and falling back to NVMe diskDirs only on NoSuchFile.
+    val (indexFile, resolvedDirs) = dirs match {
+      case Some(d) =>
+        val (shmOpt, diskDirs) = ShuffleExchangeStore.splitHostLocalDirs(d)
+        shmOpt match {
+          case Some(shmRoot) =>
+            val idxBlock = ShuffleIndexBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
+            val shmIdx = new File(ExecutorDiskUtils.getFilePath(
+              Array(shmRoot), blockManager.subDirsPerLocalDir, idxBlock.name))
+            (shmIdx, Some((shmRoot, diskDirs)))
+          case None =>
+            (getIndexFile(shuffleId, mapId, dirs), None)
+        }
+      case None =>
+        (getIndexFile(shuffleId, mapId, None), None)
+    }
 
-    // SPARK-22982: if this FileInputStream's position is seeked forward by another piece of code
-    // which is incorrectly using our file descriptor then this code will fetch the wrong offsets
-    // (which may cause a reducer to be sent a different reducer's data). The explicit position
-    // checks added here were a useful debugging aid during SPARK-22982 and may help prevent this
-    // class of issue from re-occurring in the future which is why they are left here even though
-    // SPARK-22982 is fixed.
-    val channel = Files.newByteChannel(indexFile.toPath)
+    var useDiskFallback = false
+    val channel = try {
+      Files.newByteChannel(indexFile.toPath)
+    } catch {
+      case _: java.nio.file.NoSuchFileException if resolvedDirs.isDefined =>
+        useDiskFallback = true
+        val diskIdx = getIndexFile(shuffleId, mapId, Some(resolvedDirs.get._2))
+        Files.newByteChannel(diskIdx.toPath)
+    }
     channel.position(startReduceId * 8L)
     val in = new DataInputStream(Channels.newInputStream(channel))
     try {
@@ -648,9 +854,19 @@ private[spark] class IndexShuffleBlockResolver(
           s" file reads: expected $expectedPosition but actual position was $actualPosition.",
           category = "SHUFFLE")
       }
+      val dataFile = resolvedDirs match {
+        case Some((shmRoot, diskDirs)) if !useDiskFallback =>
+          val dataBlock = ShuffleDataBlockId(shuffleId, mapId, NOOP_REDUCE_ID)
+          new File(ExecutorDiskUtils.getFilePath(
+            Array(shmRoot), blockManager.subDirsPerLocalDir, dataBlock.name))
+        case Some((_, diskDirs)) =>
+          getDataFile(shuffleId, mapId, Some(diskDirs))
+        case None =>
+          getDataFile(shuffleId, mapId, dirs)
+      }
       new FileSegmentManagedBuffer(
         transportConf,
-        getDataFile(shuffleId, mapId, dirs),
+        dataFile,
         startOffset,
         endOffset - startOffset)
     } finally {
@@ -665,7 +881,11 @@ private[spark] class IndexShuffleBlockResolver(
     )
   }
 
-  override def stop(): Unit = {}
+  override def stop(): Unit = {
+    if (_blockManager != null || SparkEnv.get != null) {
+      exchangeStore.clearAll()
+    }
+  }
 }
 
 private[spark] object IndexShuffleBlockResolver {

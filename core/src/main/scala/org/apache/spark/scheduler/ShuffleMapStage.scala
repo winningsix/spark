@@ -86,6 +86,12 @@ private[spark] class ShuffleMapStage(
     pipelinedCompletedPartitions += partitionId
   }
 
+  /** Clear transient completed-partition state before a subgroup-atomic retry. */
+  private[scheduler] def resetPipelinedOutputs(): Unit = {
+    pipelinedCompletedPartitions.clear()
+    pendingPartitions.clear()
+  }
+
   override def toString: String = "ShuffleMapStage " + id
 
   /**
@@ -119,6 +125,9 @@ private[spark] class ShuffleMapStage(
    * Returns true if the map stage is ready, i.e. all partitions have shuffle outputs.
    */
   def isAvailable: Boolean = numAvailableOutputs == numPartitions
+
+  /** All map outputs and, when enabled, the merged shuffle output are ready for readers. */
+  def isReadyForReduce: Boolean = isAvailable && shuffleDep.shuffleMergeFinalized
 
   /** Returns the sequence of partition ids that are missing (i.e. needs to be computed). */
   override def findMissingPartitions(): Seq[Int] = {

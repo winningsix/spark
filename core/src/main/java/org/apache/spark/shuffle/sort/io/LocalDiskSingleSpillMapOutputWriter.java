@@ -46,6 +46,13 @@ public class LocalDiskSingleSpillMapOutputWriter
       File mapSpillFile,
       long[] partitionLengths,
       long[] checksums) throws IOException {
+    // When mapSpillFile already resides in `/dev/shm`, commit it in-place inside `/dev/shm`
+    // without moving it onto NVMe and back.
+    if (blockResolver.isShmTempFile(mapSpillFile)) {
+      blockResolver
+        .writeMetadataFileAndCommit(shuffleId, mapId, partitionLengths, checksums, mapSpillFile);
+      return;
+    }
     // The map spill file already has the proper format, and it contains all of the partition data.
     // So just transfer it directly to the destination without any merging.
     File outputFile = blockResolver.getDataFile(shuffleId, mapId);
