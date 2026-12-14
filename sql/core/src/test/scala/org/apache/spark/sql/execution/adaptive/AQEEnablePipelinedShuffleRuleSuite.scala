@@ -1155,6 +1155,39 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       assert(stageEst < BigInt(6L * 1024 * 1024 * 1024))
     }
   }
+
+  test("M2 runtime bloom policy uses V2 for large filters and skips DPP-pruned small returns") {
+    withM2Policy(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "10m") {
+      val ck = AttributeReference("ck", LongType)()
+      val rk = AttributeReference("rk", LongType)()
+      val dt = AttributeReference("dt", IntegerType)()
+      val dsk = AttributeReference("dsk", IntegerType)()
+      val hash = new org.apache.spark.sql.catalyst.expressions.XxHash64(Seq(ck))
+      val creation = Filter(
+        EqualTo(ck, Literal(1L)),
+        SizedLeaf(Seq(ck), BigInt(48L * 1024 * 1024)))
+      val dppBuild = Filter(
+        And(EqualTo(dsk, Literal(2002)), EqualTo(dsk, Literal(11))),
+        SizedLeaf(Seq(dsk), BigInt(1024L)))
+      val dppExpr = org.apache.spark.sql.catalyst.expressions.DynamicPruningSubquery(
+        dt, dppBuild, Seq(dsk), Seq(0), onlyInBroadcast = true)()
+      val dppReturns = Filter(dppExpr, SizedLeaf(Seq(rk, dt), BigInt(8L * 1024 * 1024 * 1024)))
+      val unprunedFact = SizedLeaf(Seq(rk, dt), BigInt(140L * 1024 * 1024 * 1024))
+
+      val skipped = M2JoinAndRuntimeFilterPolicy.customBloomFilterAggregate(
+        hash, creation, BigInt(48L * 1024 * 1024), None, dppReturns, SQLConf.get)
+      assert(skipped === Some(None))
+
+      val built = M2JoinAndRuntimeFilterPolicy.customBloomFilterAggregate(
+        hash, creation, BigInt(48L * 1024 * 1024), None, unprunedFact, SQLConf.get)
+      assert(built.exists(_.exists(_.explicitVersion.contains(
+        org.apache.spark.util.sketch.BloomFilter.Version.V2))))
+    }
+  }
 }
 
 object AQEEnablePipelinedShuffleRuleSuite {

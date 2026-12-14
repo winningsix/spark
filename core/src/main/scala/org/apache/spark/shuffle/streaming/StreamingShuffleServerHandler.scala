@@ -194,10 +194,9 @@ class StreamingShuffleServerHandler(
   setShuffleIdForLogging(shuffleId)
 
   private def isConnectionOf(readerId: Int, client: TransportClient): Boolean = {
-    clientsByReader(readerId).contains(client) || {
-      val f = futureClients(readerId)
-      f.isDone && !f.isCompletedExceptionally && (f.join() eq client)
-    }
+    val f = futureClients(readerId)
+    (!f.isCompletedExceptionally && (f.getNow(null) eq client)) ||
+      clientsByReader(readerId).contains(client)
   }
 
   private[streaming] def isRegisteredReader(client: TransportClient): Boolean =
@@ -239,27 +238,28 @@ class StreamingShuffleServerHandler(
             s"Out-of-range shuffle reader id: $readerId (numReaders=$numReaders)")
         }
         val maxAllowed = expectedClientCounts(readerId)
-        clientsByReader(readerId).synchronized {
-          val alreadyRegisteredHere = isConnectionOf(readerId, client)
-          if (!alreadyRegisteredHere) {
-            val activeRegistered =
-              new java.util.IdentityHashMap[TransportClient, java.lang.Boolean]()
-            clientsByReader(readerId).forEach { c =>
-              if (!terminationAckedClients.contains(c)) {
-                activeRegistered.put(c, java.lang.Boolean.TRUE)
+        if (!isConnectionOf(readerId, client)) {
+          clientsByReader(readerId).synchronized {
+            if (!isConnectionOf(readerId, client)) {
+              val activeRegistered =
+                new java.util.IdentityHashMap[TransportClient, java.lang.Boolean]()
+              clientsByReader(readerId).forEach { c =>
+                if (!terminationAckedClients.contains(c)) {
+                  activeRegistered.put(c, java.lang.Boolean.TRUE)
+                }
               }
-            }
-            val f = futureClients(readerId)
-            if (f.isDone && !f.isCompletedExceptionally) {
-              val fc = f.join()
-              if (!terminationAckedClients.contains(fc)) {
-                activeRegistered.put(fc, java.lang.Boolean.TRUE)
+              val f = futureClients(readerId)
+              if (f.isDone && !f.isCompletedExceptionally) {
+                val fc = f.join()
+                if (!terminationAckedClients.contains(fc)) {
+                  activeRegistered.put(fc, java.lang.Boolean.TRUE)
+                }
               }
-            }
-            if (maxAllowed <= 0 || activeRegistered.size() >= maxAllowed) {
-              throw new IllegalStateException(
-                s"Shuffle reader $readerId cannot register on this " +
-                  "connection: it is registered on another connection or no longer awaited.")
+              if (maxAllowed <= 0 || activeRegistered.size() >= maxAllowed) {
+                throw new IllegalStateException(
+                  s"Shuffle reader $readerId cannot register on this " +
+                    "connection: it is registered on another connection or no longer awaited.")
+              }
             }
           }
         }

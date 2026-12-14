@@ -50,7 +50,8 @@ case class BloomFilterAggregate(
     override val mutableAggBufferOffset: Int,
     override val inputAggBufferOffset: Int,
     capped: Boolean = true,
-    foldToFpp: Option[Double] = None)
+    foldToFpp: Option[Double] = None,
+    explicitVersion: Option[BloomFilter.Version] = None)
   extends TypedImperativeAggregate[BloomFilter] with TernaryLike[Expression] {
 
   def this(child: Expression, estimatedNumItemsExpression: Expression,
@@ -189,8 +190,9 @@ case class BloomFilterAggregate(
   private lazy val version: BloomFilter.Version = if (foldToFpp.isDefined) {
     BloomFilter.Version.V3
   } else {
-    BloomFilter.Version.valueOf(
-      "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION))
+    explicitVersion.getOrElse(
+      BloomFilter.Version.valueOf(
+        "V" + SQLConf.get.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION)))
   }
 
   override def createAggregationBuffer(): BloomFilter = {

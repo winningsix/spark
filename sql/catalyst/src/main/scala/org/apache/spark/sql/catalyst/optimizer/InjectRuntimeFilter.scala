@@ -245,15 +245,16 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
     }
     val bloomFilterAgg =
-      if (rowCount.exists(_.longValue > 0L)) {
-        defaultBloomFilterAgg
-      } else {
-        conf.logicalJoinAndFilterPolicy.customBloomFilterAggregate(
-          hash, filterCreationSidePlan, filterCreationSide.sizeInBytes, conf) match {
-          case Some(Some(customAgg)) => customAgg
-          case Some(None) => return filterApplicationSidePlan
-          case None => defaultBloomFilterAgg
-        }
+      conf.logicalJoinAndFilterPolicy.customBloomFilterAggregate(
+        hash,
+        filterCreationSidePlan,
+        filterCreationSide.sizeInBytes,
+        rowCount,
+        filterApplicationSidePlan,
+        conf) match {
+        case Some(Some(customAgg)) => customAgg
+        case Some(None) => return filterApplicationSidePlan
+        case None => defaultBloomFilterAgg
       }
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()

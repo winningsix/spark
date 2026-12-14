@@ -396,10 +396,13 @@ case class AdaptiveSparkPlanExec(
   private def prepareConcurrentScalarSubqueries(plan: SparkPlan): Unit = {
     val legacyDerivedRange =
       conf.getConfString("spark.sql.adaptive.prepareDerivedRange", "false").toBoolean
+    val prepareSharedScalars =
+      conf.getConfString(
+        "spark.sql.adaptive.pipelinedShuffle.prepareSharedScalars", "false").toBoolean
     val partialAqeConcurrentScalars =
       !conf.pipelinedShuffleFullPlanAQEEnabled &&
         AQEEnablePipelinedShuffle.supportsStagedAqePlacement(conf)
-    if (!legacyDerivedRange && !partialAqeConcurrentScalars) return
+    if (!legacyDerivedRange && !prepareSharedScalars && !partialAqeConcurrentScalars) return
 
     def hasPipelinedExchange(p: SparkPlan): Boolean = p match {
       case a: AdaptiveSparkPlanExec => hasPipelinedExchange(a.initialPlan)
@@ -413,11 +416,13 @@ case class AdaptiveSparkPlanExec(
     def visitUnmaterialized(node: SparkPlan, underDelayedOrPipelined: Boolean): Unit = node match {
       case _: QueryStageExec =>
       case s: ShuffleExchangeExec if s.pipelined =>
-        val activeHere = partialAqeConcurrentScalars || legacyDerivedRange
+        val activeHere =
+          partialAqeConcurrentScalars || prepareSharedScalars || legacyDerivedRange
         visitNodeExpressions(s, active = activeHere)
         visitUnmaterialized(s.child, underDelayedOrPipelined = activeHere)
       case other =>
-        val activeHere = underDelayedOrPipelined || legacyDerivedRange
+        val activeHere =
+          underDelayedOrPipelined || prepareSharedScalars || legacyDerivedRange
         visitNodeExpressions(other, active = activeHere)
         other.children.foreach(visitUnmaterialized(_, underDelayedOrPipelined))
     }
@@ -431,7 +436,9 @@ case class AdaptiveSparkPlanExec(
             case _ => None
           }
           subquery.foreach { s =>
-            val shouldPrepare = !hasPipelinedExchange(s.child) && (!legacyDerivedRange || {
+            val requireSameContext =
+              legacyDerivedRange && !prepareSharedScalars && !partialAqeConcurrentScalars
+            val shouldPrepare = !hasPipelinedExchange(s.child) && (!requireSameContext || {
               s.child match {
                 case a: AdaptiveSparkPlanExec => a.context.eq(context)
                 case _ => false

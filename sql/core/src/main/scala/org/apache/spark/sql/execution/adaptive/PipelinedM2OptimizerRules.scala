@@ -106,15 +106,43 @@ object M2JoinAndRuntimeFilterPolicy extends LogicalJoinAndFilterPolicy with Join
       hash: Expression,
       creationPlan: LogicalPlan,
       creationSizeInBytes: BigInt,
+      rowCount: Option[BigInt],
+      applicationPlan: LogicalPlan,
       conf: SQLConf): Option[Option[BloomFilterAggregate]] = {
     if (!policyActive(conf)) return None
+    val baseCreationThreshold = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
+    val dppSelectivities = applicationPlan.collect {
+      case Filter(cond, _) =>
+        cond.collect {
+          case dpp: org.apache.spark.sql.catalyst.expressions.DynamicPruningSubquery =>
+            planFilterSelectivity(dpp.buildQuery)
+        }
+    }.flatten
+    if (creationSizeInBytes > baseCreationThreshold && dppSelectivities.nonEmpty) {
+      val dppFrac = dppSelectivities.foldLeft(1.0)(_ * _)
+      val prunedAppBytes =
+        (BigDecimal(estimateJoinSideBytes(applicationPlan, conf)) * BigDecimal(dppFrac)).toBigInt
+      if (prunedAppBytes <= BigInt(1024L * 1024 * 1024)) {
+        return Some(None)
+      }
+    }
+    if (rowCount.exists(_.longValue > 0L)) {
+      val items = rowCount.get.min(BigInt(Long.MaxValue)).longValue
+      val base = BloomFilterAggregate.sized(
+        hash, items, None, conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
+      val ver = if (items >= 1024L && base.foldToFpp.isEmpty) {
+        Some(BloomFilter.Version.V2)
+      } else {
+        None
+      }
+      return Some(Some(base.copy(explicitVersion = ver)))
+    }
     val hasDisjunctiveCreationFilter = creationPlan.exists {
       case Filter(cond, _) => cond.exists(_.isInstanceOf[Or])
       case _ => false
     }
     if (conf.adaptiveExecutionEnabled &&
-        creationSizeInBytes >
-          conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD) &&
+        creationSizeInBytes > baseCreationThreshold &&
         (hasDisjunctiveCreationFilter || planFilterSelectivity(creationPlan) >= 0.5)) {
       return Some(None)
     }
@@ -133,7 +161,10 @@ object M2JoinAndRuntimeFilterPolicy extends LogicalJoinAndFilterPolicy with Join
     val numBits = math.min(
       BloomFilter.optimalNumOfBits(expectedNumItems, 0.03),
       conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
-    Some(Some(new BloomFilterAggregate(hash, Literal(expectedNumItems), Literal(numBits))))
+    val ver = if (expectedNumItems >= 1024L) Some(BloomFilter.Version.V2) else None
+    Some(Some(BloomFilterAggregate(
+      hash, Literal(expectedNumItems), Literal(numBits), 0, 0,
+      capped = true, foldToFpp = None, explicitVersion = ver)))
   }
 
   override def extractCompositeRuntimeFilterCreationSide(
@@ -373,7 +404,8 @@ object M2JoinAndRuntimeFilterPolicy extends LogicalJoinAndFilterPolicy with Join
             if a.groupingExpressions.length >= 3 &&
               !a.groupingExpressions.exists(_.dataType == StringType) =>
           scale(rows(a.child), 0.5) * width(p)
-        case s: LogicalQueryStage if !s.isMaterialized =>
+        case s: LogicalQueryStage
+            if !s.isMaterialized && s.logicalPlan.exists(_.isInstanceOf[Aggregate]) =>
           estimate(s.logicalPlan)
         case s: LogicalQueryStage
             if extractGroupedAgg(s).exists(a =>

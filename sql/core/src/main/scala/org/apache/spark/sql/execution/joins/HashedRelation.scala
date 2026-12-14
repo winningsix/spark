@@ -556,7 +556,8 @@ private[execution] final class LongToUnsafeRowMap private (
     val mm: TaskMemoryManager,
     capacity: Int,
     ignoresDuplicatedKey: Boolean,
-    allocateOnInit: Boolean)
+    allocateOnInit: Boolean,
+    private var deferIndex: Boolean)
   extends MemoryConsumer(mm, LongToUnsafeRowMap.MIN_PAGE_SIZE_BYTES, mm.getTungstenMemoryMode)
   with Externalizable with KryoSerializable {
 
@@ -598,7 +599,15 @@ private[execution] final class LongToUnsafeRowMap private (
   private var numKeys = 0L
 
   def this(mm: TaskMemoryManager, capacity: Int, ignoresDuplicatedKey: Boolean = false) =
-    this(mm, capacity, ignoresDuplicatedKey, allocateOnInit = true)
+    this(mm, capacity, ignoresDuplicatedKey, allocateOnInit = true, deferIndex = false)
+
+  private[joins] def this(
+      mm: TaskMemoryManager,
+      capacity: Int,
+      ignoresDuplicatedKey: Boolean,
+      deferIndex: Boolean) =
+    this(mm, capacity, ignoresDuplicatedKey, allocateOnInit = true,
+      deferIndex = deferIndex && !ignoresDuplicatedKey)
 
   // needed by serializer. `read()` allocates `array` and `page` with the serialized sizes,
   // so skip the allocations in `init()`.
@@ -613,17 +622,25 @@ private[execution] final class LongToUnsafeRowMap private (
         0),
       0,
       ignoresDuplicatedKey = false,
-      allocateOnInit = false)
+      allocateOnInit = false,
+      deferIndex = false)
   }
 
   private def init(): Unit = {
     if (mm != null) {
       require(capacity < 512000000, "Cannot broadcast 512 million or more rows")
-      var n = 1
-      while (n < capacity) n *= 2
-      array = allocateArray(n * 2)
-      array.zeroOut()
-      mask = n * 2 - 2
+      if (deferIndex) {
+        val initialPairs = math.max(16L, capacity.toLong)
+        val initialSlots = math.min(1L << 30, initialPairs * 2L).toInt
+        array = allocateArray(initialSlots)
+        mask = 0
+      } else {
+        var n = 1
+        while (n < capacity) n *= 2
+        array = allocateArray(n * 2)
+        array.zeroOut()
+        mask = n * 2 - 2
+      }
       page = allocatePage(LongToUnsafeRowMap.INITIAL_PAGE_SIZE_BYTES - pageHeaderBytes)
       cursor = page.getBaseOffset
     }
@@ -647,8 +664,8 @@ private[execution] final class LongToUnsafeRowMap private (
    * Returns the first slot of array that store the keys (sparse mode).
    */
   private def firstSlot(key: Long): Int = {
-    val h = key * 0x9E3779B9L
-    (h ^ (h >> 32)).toInt & mask
+    val h = key * 0x9E3779B97F4A7C15L
+    ((h ^ (h >>> 32)).toInt) & mask
   }
 
   /**
@@ -786,6 +803,43 @@ private[execution] final class LongToUnsafeRowMap private (
       throw QueryExecutionErrors.rowLargerThan256MUnsupportedError()
     }
 
+    if (deferIndex) {
+      if (key < minKey) {
+        minKey = key
+      }
+      if (key > maxKey) {
+        maxKey = key
+      }
+      grow(sizeInBytes)
+      val offset = cursor
+      Platform.copyMemory(row.getBaseObject, row.getBaseOffset, page.getBaseObject, cursor,
+        sizeInBytes)
+      cursor += sizeInBytes
+      Platform.putLong(page.getBaseObject, cursor, 0)
+      cursor += 8
+      val addr = toAddress(offset - page.getBaseOffset, sizeInBytes)
+      if (numValues * 2L >= array.size()) {
+        if (array.size() >= (1 << 30)) {
+          throw QueryExecutionErrors.cannotBuildHashedRelationWithUniqueKeysExceededError()
+        }
+        val newLen = math.min(1L << 30, array.size().toLong * 2L).toInt
+        val nextArr = allocateArray(newLen)
+        Platform.copyMemory(
+          array.memoryBlock.getBaseObject,
+          array.memoryBlock.getBaseOffset,
+          nextArr.memoryBlock.getBaseObject,
+          nextArr.memoryBlock.getBaseOffset,
+          numValues * 16L)
+        freeArray(array)
+        array = nextArr
+      }
+      val slot = (numValues * 2L).toInt
+      array.set(slot, key)
+      array.set(slot + 1, addr)
+      numValues += 1
+      return
+    }
+
     val pos = findKeyPosition(key)
     if (ignoresDuplicatedKey && array.get(pos + 1) != 0) {
       return
@@ -896,6 +950,68 @@ private[execution] final class LongToUnsafeRowMap private (
    * Try to turn the map into dense mode, which is faster to probe.
    */
   def optimize(): Unit = {
+    if (deferIndex) {
+      deferIndex = false
+      val buffered = array
+      val count = numValues.toInt
+      if (count == 0) {
+        array = allocateArray(2)
+        array.zeroOut()
+        mask = 0
+        freeArray(buffered)
+        return
+      }
+      var sparseN = 1L
+      while (sparseN < count.toLong * 2L && sparseN < (1L << 29)) {
+        sparseN *= 2L
+      }
+      val sparseSlots = math.min(1L << 30, sparseN * 2L)
+      val range = maxKey - minKey
+      if (range >= 0 && (range < sparseSlots || range < 1024)) {
+        val denseOpt = try {
+          Some(allocateArray((range + 1).toInt))
+        } catch {
+          case e: SparkOutOfMemoryError if e.getCondition == "UNABLE_TO_ACQUIRE_MEMORY" =>
+            None
+        }
+        if (denseOpt.isDefined) {
+          val denseArray = denseOpt.get
+          denseArray.zeroOut()
+          var j = 0
+          while (j < count) {
+            val k = buffered.get(j * 2)
+            val addr = buffered.get(j * 2 + 1)
+            val idx = (k - minKey).toInt
+            val prev = denseArray.get(idx)
+            if (prev == 0L) {
+              denseArray.set(idx, addr)
+              numKeys += 1
+            } else {
+              val pointer = toOffset(addr) + toSize(addr)
+              Platform.putLong(page.getBaseObject, page.getBaseOffset + pointer, prev)
+              denseArray.set(idx, addr)
+            }
+            j += 1
+          }
+          array = denseArray
+          isDense = true
+          freeArray(buffered)
+          return
+        }
+      }
+      array = allocateArray(sparseSlots.toInt)
+      array.zeroOut()
+      mask = sparseSlots.toInt - 2
+      var j = 0
+      while (j < count) {
+        val k = buffered.get(j * 2)
+        val addr = buffered.get(j * 2 + 1)
+        updateIndex(k, findKeyPosition(k), addr)
+        j += 1
+      }
+      freeArray(buffered)
+      return
+    }
     val range = maxKey - minKey
     // Convert to dense mode if it does not require more memory or could fit within L1 cache
     // SPARK-16740: Make sure range doesn't overflow if minKey has a large negative value
@@ -1136,7 +1252,10 @@ private[joins] object LongHashedRelation {
       isNullAware: Boolean = false,
       ignoresDuplicatedKey: Boolean = false): HashedRelation = {
 
-    val map = new LongToUnsafeRowMap(taskMemoryManager, sizeEstimate, ignoresDuplicatedKey)
+    val useDeferredIndex =
+      !ignoresDuplicatedKey && sizeEstimate >= 4096 && sizeEstimate < 512000000
+    val map = new LongToUnsafeRowMap(
+      taskMemoryManager, sizeEstimate, ignoresDuplicatedKey, deferIndex = useDeferredIndex)
     val keyGenerator = UnsafeProjection.create(key)
 
     // Create a mapping of key -> rows

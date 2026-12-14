@@ -52,7 +52,7 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
     TreeNodeTag[Set[Int]]("aqe_propagated_broadcast_bloom_stages")
 
   private val bloomCache =
-    Collections.synchronizedMap(new WeakHashMap[SparkPlan, Map[DataType, Array[Byte]]]())
+    Collections.synchronizedMap(new WeakHashMap[SparkPlan, Map[DataType, Option[Array[Byte]]]]())
 
   override def apply(plan: SparkPlan): SparkPlan = {
     if (!conf.pipelinedHashJoinPolicyEnabled) {
@@ -114,8 +114,15 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
       bqs: BroadcastQueryStageExec,
       targetType: DataType): Option[Array[Byte]] = {
     val cacheKey = bqs.broadcast.canonicalized
-    val existing = Option(bloomCache.get(cacheKey)).flatMap(_.get(targetType))
-    if (existing.isDefined) return existing
+    Option(bloomCache.get(cacheKey)).flatMap(_.get(targetType)) match {
+      case Some(cached) => return cached
+      case None =>
+    }
+    def cacheAndReturn(res: Option[Array[Byte]]): Option[Array[Byte]] = {
+      val prev = Option(bloomCache.get(cacheKey)).getOrElse(Map.empty)
+      bloomCache.put(cacheKey, prev.updated(targetType, res))
+      res
+    }
 
     val modeKeyTypeOpt = bqs.broadcast match {
       case be: BroadcastExchangeExec =>
@@ -129,7 +136,7 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
         }
       case _ => None
     }
-    if (modeKeyTypeOpt.isEmpty) return None
+    if (modeKeyTypeOpt.isEmpty) return cacheAndReturn(None)
     val modeKeyType = modeKeyTypeOpt.get
 
     val hrOpt = bqs.resultOption.get().collect {
@@ -138,10 +145,15 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
       case hr: HashedRelation
         if (hr ne EmptyHashedRelation) && (hr ne HashedRelationWithAllNullKeys) => hr
     }
-    if (hrOpt.isEmpty) return None
+    if (hrOpt.isEmpty) return cacheAndReturn(None)
+    val hr = hrOpt.get
+    if (hr.keyIsUnique &&
+        bqs.broadcast.metrics.get("numOutputRows").exists(_.value > MAX_DISTINCT_KEYS)) {
+      return cacheAndReturn(None)
+    }
 
     val hashes = new mutable.LongMap[Boolean](1024)
-    val iter = hrOpt.get.keys()
+    val iter = hr.keys()
     while (iter.hasNext) {
       val row = iter.next()
       if (!row.isNullAt(0)) {
@@ -165,20 +177,18 @@ object AQEPropagateBroadcastFilter extends Rule[SparkPlan] {
           hashes.update(h, true)
         }
         if (hashes.size > MAX_DISTINCT_KEYS) {
-          return None
+          return cacheAndReturn(None)
         }
       }
     }
-    if (hashes.isEmpty) return None
+    if (hashes.isEmpty) return cacheAndReturn(None)
 
     val expected = math.max(64L, hashes.size.toLong)
     val numBits = math.min(BloomFilter.optimalNumOfBits(expected, 0.01), 1048576L)
-    val bf = BloomFilter.create(expected, numBits)
+    val bf = BloomFilter.create(BloomFilter.Version.V2, expected, numBits, 0)
     hashes.keysIterator.foreach(bf.putLong)
     val bytes = BloomFilterAggregate.serialize(bf)
-    val prev = Option(bloomCache.get(cacheKey)).getOrElse(Map.empty)
-    bloomCache.put(cacheKey, prev.updated(targetType, bytes))
-    Some(bytes)
+    cacheAndReturn(Some(bytes))
   }
 
   private def mapAttrThroughNamed(
