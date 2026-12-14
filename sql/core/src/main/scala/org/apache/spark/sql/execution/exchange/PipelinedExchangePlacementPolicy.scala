@@ -169,6 +169,21 @@ object DefaultPipelinedExchangePlacementPolicy
    * (SPARK-60271) must remain durable regular barrier shuffles (`pipelined = false`).
    */
   private[sql] def structuralBarrierExchangeKeys(plan: SparkPlan): Set[Int] = {
+    def hasAnyCandidate(node: SparkPlan, isRoot: Boolean): Boolean = node match {
+      case s: ShuffleExchangeExec if s.isCreatedForSubplanReuse => true
+      case _: CTEReuseExchange => true
+      case _: org.apache.spark.sql.execution.adaptive.CTEReuseQueryStageExec => true
+      case n if PipelinedShuffleEligibility.isPersistedOrCachedBoundary(n) => true
+      case n if !isRoot && PipelinedShuffleEligibility.buildsHiddenShuffleWhenNonRoot(n) => true
+      case _: QueryStageExec => false
+      case other =>
+        other.children.exists(hasAnyCandidate(_, isRoot = false)) ||
+          other.subqueries.exists(hasAnyCandidate(_, isRoot = true))
+    }
+    if (!hasAnyCandidate(plan, isRoot = true)) {
+      return Set.empty
+    }
+
     def withinStageContainsHiddenShuffleOrCte(node: SparkPlan): Boolean = node match {
       case _: ShuffleExchangeExec | _: BroadcastExchangeLike | _: QueryStageExec => false
       case n if PipelinedShuffleEligibility.buildsHiddenShuffleWhenNonRoot(n) => true

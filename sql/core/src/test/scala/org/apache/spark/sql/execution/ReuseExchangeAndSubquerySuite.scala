@@ -103,9 +103,9 @@ class ReuseExchangeAndSubquerySuite extends SharedSparkSession with AdaptiveSpar
   test("pipelined AQE reuses shuffle inputs before broadcast stage preparation") {
     withSQLConf(SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
       val leaf = spark.range(4).queryExecution.sparkPlan
-      def broadcast = BroadcastExchangeExec(IdentityBroadcastMode, leaf)
-      def shuffle = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), leaf)
-      val plan = UnionExec(Seq(broadcast, broadcast, shuffle, shuffle))
+      def broadcast(): SparkPlan = BroadcastExchangeExec(IdentityBroadcastMode, leaf)
+      def shuffle(): SparkPlan = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), leaf)
+      val plan = UnionExec(Seq(broadcast(), broadcast(), shuffle(), shuffle()))
       val early = ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan)
       assert(early.children.take(2).forall(_.isInstanceOf[BroadcastExchangeExec]))
       assert(early.children.last.asInstanceOf[ReusedExchangeExec].child eq early.children(2))

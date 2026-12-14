@@ -74,7 +74,7 @@ trait LogicalJoinAndFilterPolicy extends Serializable {
       conf: SQLConf): BigInt = rawBytes
 
   /**
-   * Optional custom bloom filter sizing when the creation side has no exact row count:
+   * Optional custom bloom filter sizing for runtime filter injection:
    *  - `None`: use Spark's standard [[BloomFilterAggregate]] sizing;
    *  - `Some(None)`: skip injecting the bloom filter;
    *  - `Some(Some(agg))`: inject `agg`.
@@ -83,6 +83,8 @@ trait LogicalJoinAndFilterPolicy extends Serializable {
       hash: Expression,
       creationPlan: LogicalPlan,
       creationSizeInBytes: BigInt,
+      rowCount: Option[BigInt],
+      applicationPlan: LogicalPlan,
       conf: SQLConf): Option[Option[BloomFilterAggregate]] = None
 
   def allowRuntimeFilterLikeFamily(conf: SQLConf): Boolean = false

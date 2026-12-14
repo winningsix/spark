@@ -997,6 +997,55 @@ abstract class HashedRelationSuite extends SharedSparkSession {
     map.free()
     assert(smallUmm.executionMemoryUsed === 0)
   }
+
+  test("LongHashedRelation deferred indexing matches eager indexing across dense and sparse keys") {
+    val unsafeProj = UnsafeProjection.create(
+      Seq(BoundReference(0, LongType, true), BoundReference(1, IntegerType, false)))
+    val key = Seq(BoundReference(0, LongType, true))
+
+    // 1. Dense keys with duplicates and capacity growth beyond initial estimate
+    val denseRows = (0 until 5000).flatMap { i =>
+      if (i % 500 == 0) {
+        Seq(
+          unsafeProj(InternalRow(i.toLong, i)).copy(),
+          unsafeProj(InternalRow(i.toLong, i + 100000)).copy())
+      } else {
+        Seq(unsafeProj(InternalRow(i.toLong, i)).copy())
+      }
+    }
+    val denseRel = LongHashedRelation(denseRows.iterator, key, 4096, mm)
+    try {
+      assert(!denseRel.keyIsUnique)
+      assert(denseRel.get(0L).map(_.getInt(1)).toSeq === Seq(100000, 0))
+      assert(denseRel.getValue(1234L).getInt(1) === 1234)
+      assert(denseRel.getValue(999999L) === null)
+    } finally {
+      denseRel.close()
+    }
+
+    // 2. Wide sparse keys
+    val sparseRows = (0 until 4200).map { i =>
+      val k = if (i == 4199) Long.MaxValue - 7L else i.toLong * 1000000L
+      unsafeProj(InternalRow(k, i)).copy()
+    }
+    val sparseRel = LongHashedRelation(sparseRows.iterator, key, 4200, mm)
+    try {
+      assert(sparseRel.keyIsUnique)
+      assert(sparseRel.getValue(Long.MaxValue - 7L).getInt(1) === 4199)
+      assert(sparseRel.getValue(2100L * 1000000L).getInt(1) === 2100)
+    } finally {
+      sparseRel.close()
+    }
+
+    // 3. All-null keys under non-null-aware build
+    val nullRows = (0 until 4100).map(i => unsafeProj(InternalRow(null, i)).copy())
+    val nullRel = LongHashedRelation(nullRows.iterator, key, 4100, mm)
+    try {
+      assert(nullRel.getValue(0L) === null)
+    } finally {
+      nullRel.close()
+    }
+  }
 }
 
 class HashedRelationOnHeapSuite extends HashedRelationSuite {
