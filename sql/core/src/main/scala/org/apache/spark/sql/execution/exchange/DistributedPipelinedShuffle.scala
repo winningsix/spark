@@ -29,6 +29,8 @@ import org.apache.spark.scheduler.PipelinedGroupLostException
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -38,6 +40,8 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveS
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -97,7 +101,27 @@ private[sql] class DistributedPipelinedShuffle(inTransaction: Boolean)
       case a: AdaptiveSparkPlanExec => a.initialPlan
       case other => other
     }
-    val group = singleSourceGroup(consumerInput(candidatePlan)) match {
+    val consumer = consumerInput(candidatePlan)
+    val groupResult = if (candidatePlan.exists(_.isInstanceOf[BaseJoinExec])) {
+      // An exchange can also be referenced twice without a reuse wrapper.
+      val ids = candidatePlan.collect { case s: ShuffleExchangeExec => s.id }
+      probe(consumer) match {
+        case Right(s) if s.pipelined =>
+          Left("plan already contains a pipelined shuffle")
+        case Right(s) if !s.outputPartitioning.isInstanceOf[HashPartitioning] =>
+          val partName = s.outputPartitioning.getClass.getSimpleName.stripSuffix("$")
+          Left(s"unsupported shuffle partitioning $partName")
+        case Right(s) if ids.count(_ == s.id) != 1 =>
+          Left("plan references the probe shuffle exchange more than once")
+        case Right(s) =>
+          Right(List(s))
+        case Left(reason) =>
+          Left(reason)
+      }
+    } else {
+      singleSourceGroup(consumer)
+    }
+    val group = groupResult match {
       case Right(exchanges) => exchanges
       case Left(reason) =>
         logSkip(reason)
@@ -153,6 +177,8 @@ private[sql] class DistributedPipelinedShuffle(inTransaction: Boolean)
 private[sql] object DistributedPipelinedShuffle extends DistributedPipelinedShuffle(false) {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
 
+  val pipelinedProbe = TreeNodeTag[Int]("pipelinedBroadcastProbe")
+
   private[sql] val inTransaction: Rule[SparkPlan] = new DistributedPipelinedShuffle(true)
 
   private val aqeWarned = new AtomicBoolean(false)
@@ -169,11 +195,70 @@ private[sql] object DistributedPipelinedShuffle extends DistributedPipelinedShuf
     case other => other
   }
 
+  // Get the producer task count without executing joins or materializing
+  // FileSourceScanExec.inputRDD. Ordinary exchanges cut the stage; a shuffled join zips two
+  // equally partitioned RDDs.
   private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
+    case s: ShuffleExchangeExec => Some(s.outputPartitioning.numPartitions)
     case r: RangeExec => Some(r.outputPartitioning.numPartitions)
     case f: FileSourceScanExec => f.staticNumPartitions
+    case j: BroadcastHashJoinExec =>
+      val (streamed, build) =
+        if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+      boundary(build) match {
+        case _: BroadcastExchangeExec => stageWidth(streamed)
+        case _ => None
+      }
+    case j @ (_: SortMergeJoinExec | _: ShuffledHashJoinExec) =>
+      stageWidth(j.children.head).filter(n => stageWidth(j.children.last).contains(n))
     case _ => None
   }
+
+  private def exchange(plan: SparkPlan): Either[String, ShuffleExchangeExec] =
+    boundary(plan) match {
+      case s: ShuffleExchangeExec => Right(s)
+      case p => Left(s"no eligible probe shuffle exchange under ${p.nodeName}")
+    }
+
+  private def sortedInput(plan: SparkPlan): Either[String, ShuffleExchangeExec] = plan match {
+    case s: SortExec if !s.global => exchange(s.child)
+    case _: WholeStageCodegenExec | _: InputAdapter => sortedInput(plan.children.head)
+    case p => Left(s"merge join probe input is not locally sorted (${p.nodeName})")
+  }
+
+  private def probe(input: SparkPlan): Either[String, ShuffleExchangeExec] =
+    boundary(input) match {
+      case j: BroadcastHashJoinExec if j.joinType == Inner ||
+          (j.joinType == LeftOuter && j.buildSide == BuildRight) ||
+          (j.joinType == RightOuter && j.buildSide == BuildLeft) =>
+        // The broadcast job materializes the build independently of the probe's full-group gate.
+        val (streamed, build) =
+          if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+        if (boundary(build).isInstanceOf[BroadcastExchangeExec]) {
+          probe(streamed)
+        } else {
+          Left("broadcast join build input is not a BroadcastExchange")
+        }
+      case j: ShuffledHashJoinExec =>
+        // An outer join drains the preserved probe even when the build partition is empty.
+        // An inner hash join may skip the probe and leave its pipelined writer blocked.
+        (j.joinType, j.buildSide) match {
+          case (LeftOuter, BuildRight) if boundary(j.right).isInstanceOf[ShuffleExchangeExec] =>
+            exchange(j.left)
+          case (RightOuter, BuildLeft) if boundary(j.left).isInstanceOf[ShuffleExchangeExec] =>
+            exchange(j.right)
+          case _ =>
+            Left(s"unsupported ShuffledHashJoin shape (${j.joinType}, ${j.buildSide})")
+        }
+      case j: SortMergeJoinExec if j.joinType == Inner && stageWidth(j.right).isDefined =>
+        // Inner merge joins request the streamed (left) input even for an empty right
+        // partition. Its local sort drains the reader before the join can stop early.
+        sortedInput(j.left)
+      case j: BaseJoinExec =>
+        Left(s"multi-input operator ${j.nodeName} (${j.joinType}) is not supported")
+      case other =>
+        exchange(other)
+    }
 
   // Walk from the final reader to the scan. One unsupported edge disqualifies the whole chain.
   @tailrec
@@ -213,16 +298,41 @@ private[sql] object DistributedPipelinedShuffle extends DistributedPipelinedShuf
     case other => other
   }
 
-  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
-    PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
+  private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan = {
+    val selected = PipelinedShuffleEligibility.markExchanges(plan)(
+      _.getTagValue(candidate).exists(ids.contains))
+    // Only the full-input plan needs the empty-build shortcut for a pipelined probe.
+    selected.foreach {
+      case j: BroadcastHashJoinExec if j.joinType == Inner =>
+        probe(j).toOption.filter(_.pipelined).foreach { s =>
+          j.setTagValue(pipelinedProbe, s.outputPartitioning.numPartitions)
+        }
+      case _ =>
+    }
+    selected
+  }
 
-  def cleanup(plan: SparkPlan): Unit = {
-    plan.session.sparkContext.cleaner.foreach { cleaner =>
-      plan.foreach {
-        case s: ShuffleExchangeExec =>
-          s.initializedShuffleId.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
-        case _ =>
-      }
+  private[exchange] def regularize(plan: SparkPlan): SparkPlan = {
+    val converted = plan.transformUp {
+      case s: ShuffleExchangeExec if s.pipelined =>
+        val regular = s.copy(pipelined = false)
+        regular.copyTagsFrom(s)
+        regular
+    }
+    converted.foreach { p =>
+      p.unsetTagValue(candidate)
+      p.unsetTagValue(pipelinedProbe)
+    }
+    converted
+  }
+
+  def cleanup(plan: SparkPlan): Unit = cleanupAll(Seq(plan))
+
+  private[exchange] def cleanupAll(plans: Seq[SparkPlan]): Unit = {
+    plans.headOption.flatMap(_.session.sparkContext.cleaner).foreach { cleaner =>
+      plans.flatMap(_.collect {
+        case s: ShuffleExchangeExec => s.initializedShuffleId
+      }.flatten).distinct.foreach(cleaner.doCleanupShuffle(_, blocking = Utils.isTesting))
     }
   }
 }
@@ -325,18 +435,24 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
 
     // A fresh plan owns its shuffle dependencies and SQL metrics for this action.
     val pipelined = fullInput.clone()
+    var slotFallback: SparkPlan = null
     try {
-      try {
-        select(pipelined)
-        collect(pipelined)
-      } finally {
-        DistributedPipelinedShuffle.cleanup(pipelined)
-      }
+      select(pipelined)
+      collect(pipelined)
     } catch {
       case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
-        runFallback("insufficient free task slots", e)
+        // Admission rejects before any pipelined stage runs; reuse completed regular prefixes.
+        logInfo(log"Falling back to ordinary shuffle for SQL execution " +
+          log"${MDC(EXECUTION_ID, executionId)}: ${MDC(REASON, "insufficient free task slots")}.")
+        logDebug(s"Distributed pipelined shuffle fallback details for execution $executionId", e)
+        slotFallback = DistributedPipelinedShuffle.regularize(pipelined)
+        select(slotFallback)
+        collect(slotFallback)
       case e: PipelinedGroupLostException =>
+        DistributedPipelinedShuffle.cleanup(pipelined)
         runFallback("executor loss or shuffle fetch failure", e)
+    } finally {
+      DistributedPipelinedShuffle.cleanupAll(Seq(pipelined) ++ Option(slotFallback))
     }
   }
 
