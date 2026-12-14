@@ -19,10 +19,14 @@ package org.apache.spark.sql.execution.adaptive
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkEnv
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, BinaryExecNode, ExecSubqueryExpression, ReusedSubqueryExec, SparkPlan}
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, EnablePipelinedShuffle, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
+import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Opt-in channel shuffle rewrite under AQE. Candidates have no stats-sensitive consumer above
@@ -45,24 +49,125 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
  */
 object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
 
+  private[adaptive] def supportsStagedAqePlacement(conf: SQLConf): Boolean = {
+    conf.pipelinedShuffleFullPlanAQEEnabled ||
+      (conf.getConf(SQLConf.PIPELINED_SHUFFLE_PARTIAL_AQE_ENABLED) &&
+        conf.getConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED) &&
+        SparkEnv.get != null &&
+        SparkEnv.get.pipelinedShuffleManager != null &&
+        SparkEnv.get.pipelinedShuffleManager.supportsUnmaterializedRegularBoundary)
+  }
+
   override def apply(plan: SparkPlan): SparkPlan = {
-    // Shared environment gate (opt-in flag, single-executor local mode, channel manager active),
+    // Shared environment gate (opt-in flag and manager-specific deployment requirements),
     // identical to the non-AQE rule's -- see PipelinedShuffleEligibility for why it is a
     // correctness gate that must not drift between the two rules.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
-    flipEligibleExchanges(plan)
+    if (supportsStagedAqePlacement(conf)) {
+      // AQE normally discovers equivalent exchanges when it creates materialized query stages.
+      // Pipelined exchanges deliberately do not become query stages, so waiting for that cache
+      // would duplicate their producers. Preserve the same exchange-reuse decision first, then
+      // let the distributed transport attach every logical consumer to the shared producer.
+      // This changes only exchange wrappers and transport flags; join algorithms and build sides
+      // are untouched.
+      // AQE owns broadcast stage reuse. Its stage preparation inserts columnar-to-row
+      // transitions before a broadcast is collected. An eager ReusedExchangeExec is a
+      // leaf and can retain the original broadcast child before those transitions run.
+      val rewritten = EnablePipelinedShuffle.apply(
+        ReuseExchangeAndSubquery.reuseShufflesAndSubqueries(plan))
+      // Unwrap any eagerly reused exchange that remained regular so AQE prepares it with
+      // columnar transitions and shares it through its own query-stage cache. Memoize
+      // unwrapped subquery plans by identity so ReusedSubqueryExec wrappers keep sharing
+      // the exact same target BaseSubqueryExec instance.
+      val defaultParts = conf.numShufflePartitions
+      val decisionByCanonical = mutable.HashMap.empty[SparkPlan, (Boolean, Int)]
+      rewritten.foreachWithSubqueries {
+        case s: ShuffleExchangeExec =>
+          val entry = (s.pipelined, s.outputPartitioning.numPartitions)
+          decisionByCanonical.put(s.canonicalized, entry)
+          s.outputPartitioning match {
+            case hp: HashPartitioning if hp.numPartitions != defaultParts =>
+              val preResize = s.copy(outputPartitioning = hp.copy(numPartitions = defaultParts))
+              decisionByCanonical.put(preResize.canonicalized, entry)
+            case _ =>
+          }
+        case _ =>
+      }
+      val subqueryMemo =
+        new java.util.IdentityHashMap[BaseSubqueryExec, BaseSubqueryExec]()
+      def unwrapSubquery(sub: BaseSubqueryExec): BaseSubqueryExec = {
+        val cached = subqueryMemo.get(sub)
+        if (cached != null) {
+          cached
+        } else {
+          val res = sub match {
+            case rs: ReusedSubqueryExec =>
+              val target = unwrapSubquery(rs.child)
+              if (target eq rs.child) rs else ReusedSubqueryExec(target)
+            case other =>
+              unwrapRegularReused(other).asInstanceOf[BaseSubqueryExec]
+          }
+          subqueryMemo.put(sub, res)
+          res
+        }
+      }
+      def applyDecision(s: ShuffleExchangeExec, wantPipe: Boolean, wantParts: Int): SparkPlan = {
+        val resized = s.outputPartitioning match {
+          case hp: HashPartitioning if hp.numPartitions != wantParts =>
+            val upd = s.copy(outputPartitioning = hp.copy(numPartitions = wantParts))
+            upd.copyTagsFrom(s)
+            upd
+          case _ => s
+        }
+        if (resized.pipelined == wantPipe) {
+          resized
+        } else if (wantPipe) {
+          resized.withPipelinedShuffle
+        } else {
+          val upd = resized.copy(pipelined = false)
+          upd.copyTagsFrom(resized)
+          upd
+        }
+      }
+      def syncUnwrapped(p: SparkPlan): SparkPlan = p.transformUp {
+        case s: ShuffleExchangeExec =>
+          decisionByCanonical.get(s.canonicalized) match {
+            case Some((wantPipe, wantParts)) =>
+              applyDecision(s, wantPipe, wantParts)
+            case None => s
+          }
+      }
+      def unwrapRegularReused(p: SparkPlan): SparkPlan = {
+        p.transformUp {
+          case r @ ReusedExchangeExec(_, e: ShuffleExchangeExec) if !e.pipelined =>
+            r.getTagValue(ReuseExchangeAndSubquery.ORIGINAL_EXCHANGE)
+              .map { orig =>
+                val synced = syncUnwrapped(unwrapRegularReused(orig))
+                synced match {
+                  case s: ShuffleExchangeExec =>
+                    applyDecision(s, e.pipelined, e.outputPartitioning.numPartitions)
+                  case other => other
+                }
+              }
+              .getOrElse(r)
+          case other =>
+            other.transformExpressionsUp {
+              case sub: ExecSubqueryExpression =>
+                sub.withNewPlan(unwrapSubquery(sub.plan))
+            }
+        }
+      }
+      unwrapRegularReused(rewritten)
+    } else {
+      flipEligibleExchanges(plan)
+    }
   }
 
   /**
    * The plan-shape core of the rule, factored out of [[apply]]'s environment guards (opt-in flag,
-   * local mode, channel manager) so it can be unit-tested on a hand-built plan directly. Collects
-   * the eligible exchanges and returns the plan with each flipped to `pipelined = true`.
-   *
-   * The pipelined field participates in canonicalization, so already-flipped exchanges do not
-   * pair with unflipped twins in the duplicate scan. Reuse normally collapses twins before this
-   * rule runs; if a shared pipelined producer escapes the scan, the scheduler's fan-out check
-   * rejects it rather than producing wrong results.
+   * manager deployment requirements) so it can be unit-tested on a hand-built plan directly.
+   * Collects eligible exchanges and returns the plan with each flipped to `pipelined = true`.
    */
   private[adaptive] def flipEligibleExchanges(plan: SparkPlan): SparkPlan = {
     val shared =
@@ -87,6 +192,9 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       case s: ShuffleExchangeExec =>
         (!s.pipelined && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
       case _: CTEReuseQueryStageExec | _: CTEReuseExchange => true
+      case n if !(n eq plan) && PipelinedShuffleEligibility.buildsHiddenShuffleWhenNonRoot(n) =>
+        true
+      case n if PipelinedShuffleEligibility.isPersistedOrCachedBoundary(n) => true
       case q: QueryStageExec => hasRegularPrefix(q.plan)
       case r: ReusedExchangeExec => hasRegularPrefix(r.child)
       case other => other.children.exists(hasRegularPrefix)
@@ -97,13 +205,11 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it
     // reaches the upper candidate that node is a NEW instance whose (already flipped) child
-    // no longer matches the collected original structurally, and the upper flip is silently
+    // caused it to be rebuilt with a fresh ID. toFlip holds the original ID, so the upper flip is
     // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
     // rejects. transformDown hands each candidate to the pattern before its subtree is
     // rebuilt, so both nested flips apply.
-    plan.transformDown {
-      case s: ShuffleExchangeExec if toFlip.contains(s.id) => s.copy(pipelined = true)
-    }
+    PipelinedShuffleEligibility.markExchanges(plan)(s => toFlip.contains(s.id))
   }
 
   private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =

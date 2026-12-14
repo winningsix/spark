@@ -48,7 +48,8 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, Adapti
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
-import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
+import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
+import org.apache.spark.sql.execution.metric.SQLLastAttemptAccumulator
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadata
 import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, InsertShuffleBeforeStatefulCartesianProduct, WatermarkPropagator}
@@ -411,6 +412,7 @@ class QueryExecution(
   /**
    * RDD consumers and partition-at-a-time iterators can outlive one SQL job. Give them a
    * separate plan whose shuffles retain output, without changing this execution's plan.
+   * Distributed batch reuses the ordinary child prepared by the rule. In laptop mode we replan.
    * Reuse one fallback per execution and retain its session for lazy planning and AQE.
    * Closing that session here would stop the shared SparkContext.
    */
@@ -421,20 +423,45 @@ class QueryExecution(
       case q: QueryStageExec => hasShuffle(q.plan)
       case other => other.children.exists(hasShuffle)
     }
-    if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled ||
-        !PipelinedShuffleEligibility.enabled(executedPlan, sparkSession.sessionState.conf) ||
-        !hasShuffle(executedPlan)) {
-      this
-    } else {
-      val session = SparkSession.getOrCloneSessionWithConfigsOff(
-        sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED))
-      new QueryExecution(session, commandExecuted, mode = mode,
-        shuffleCleanupModeOpt = shuffleCleanupModeOpt,
-        refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
+    executedPlan match {
+      case p: exchange.PipelinedShuffleResultExec => withExecutedPlan(p.child)
+      case _ if !PipelinedShuffleEligibility.enabled(
+          executedPlan, sparkSession.sessionState.conf) || !hasShuffle(executedPlan) =>
+        this
+      case _ =>
+        val session = SparkSession.getOrCloneSessionWithConfigsOff(
+          sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED,
+            SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED))
+        new QueryExecution(session, commandExecuted, mode = mode,
+          shuffleCleanupModeOpt = shuffleCleanupModeOpt,
+          refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
     }
   }
 
   private[sql] def withRegularShuffle: QueryExecution = lazyRegularShuffle.get
+
+  // Keep only the last completed action's RDD scopes. Listener views retain their own plan.
+  @volatile private var completedScopes: Option[Either[String, Seq[String]]] = None
+  private[execution] def metricScopes: Either[String, Seq[String]] = completedScopes.getOrElse {
+    val plan = executedPlan match {
+      case p: exchange.PipelinedShuffleResultExec => p.child
+      case other => other
+    }
+    SQLLastAttemptAccumulator.extractStageRDDScopes(plan)
+  }
+  private[execution] def recordMetricScopes(): Unit = {
+    if (completedScopes.isDefined) completedScopes = None
+  }
+
+  private[execution] def withExecutedPlan(plan: SparkPlan): QueryExecution =
+    new QueryExecution(sparkSession, commandExecuted, tracker, mode, shuffleCleanupModeOpt,
+        refreshPhaseEnabled, analyzerOpt = Some(analyzer)) {
+      override def executedPlan: SparkPlan = plan
+      override val id: Long = QueryExecution.this.id
+      override def recordMetricScopes(): Unit = {
+        QueryExecution.this.completedScopes = Some(metricScopes)
+      }
+    }
 
   val lazyToRdd = LazyTry {
     new SQLExecutionRDD(
@@ -466,9 +493,10 @@ class QueryExecution(
   }
 
   protected def preparations: Seq[Rule[SparkPlan]] = {
-    QueryExecution.preparations(sparkSession,
+    val rules = QueryExecution.preparations(sparkSession,
       Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false,
       verifyCTEReuse = hasCTEReuse)
+    if (transactionOpt.isDefined) rules.filterNot(_ eq DistributedPipelinedShuffle) else rules
   }
 
   /**
@@ -905,7 +933,9 @@ object QueryExecution {
       // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
       // operators rely on a scan's ordering, and before columnar transitions and codegen. A packed
       // shuffle's input width is unknown, so `EnablePipelinedShuffle` keeps such a plan regular.
-      PackV2ScanPartitions,
+      PackV2ScanPartitions) ++
+      sparkSession.sessionState.adaptiveRulesHolder.physicalPreparationRules ++
+      Seq(
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),
@@ -926,11 +956,11 @@ object QueryExecution {
               sparkSession.sessionState.conf.getConf(SQLConf.FAIL_ON_CTE_REUSE_WITHOUT_AQE)))
           } else {
             Nil
-          })
+          }) :+ DistributedPipelinedShuffle
       }) ++
-      // Opt-in (SPARK-57399): runs last so it observes the final reuse decision (a reused
-      // exchange means fan-out, which it refuses to make pipelined).
-      // No-op unless spark.sql.shuffle.localPipelined.enabled=true and AQE is off.
+      // Opt-in (SPARK-57399): runs last so it observes the final reuse decision and can preserve
+      // it when the configured transport supports fan-out or sequential replay.
+      // No-op unless the local or distributed batch opt-in is enabled and AQE is off.
       Seq(EnablePipelinedShuffle)
   }
 
