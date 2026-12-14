@@ -80,6 +80,23 @@ case class AdaptiveSparkPlanExec(
 
   @transient private val lock = new Object()
 
+  @transient private var pipelinedFallbackTriggered: Boolean = false
+
+  private def stripPipelinedExchanges(plan: SparkPlan): SparkPlan = {
+    plan.transformUpWithSubqueries {
+      case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec) if s.pipelined =>
+        val updChild = s.copy(pipelined = false)
+        updChild.copyTagsFrom(s)
+        val upd = r.copy(child = updChild)
+        upd.copyTagsFrom(r)
+        upd
+      case s: ShuffleExchangeExec if s.pipelined =>
+        val upd = s.copy(pipelined = false)
+        upd.copyTagsFrom(s)
+        upd
+    }
+  }
+
   // Access is serialized by the execution context's stage lifecycle lock.
   @transient private val uncancelledObsoleteStageIds = mutable.HashSet.empty[Int]
 
@@ -201,16 +218,22 @@ case class AdaptiveSparkPlanExec(
       // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
       // operators rely on a scan's ordering, and before `AQEEnablePipelinedShuffle`, which then
       // sees that a packed shuffle's input width is unknown and keeps the plan regular.
-      PackV2ScanPartitions,
-      // Flips the final unmaterialized tail's exchanges to pipelined (SPARK-57399 pipelined
-      // channel, opt-in). Runs last so skew handling and sort cleanup have settled
-      // before placement is decided.
-      AQEEnablePipelinedShuffle
+      PackV2ScanPartitions
     ) ++ SnapshotUnionPreparationConf.before(
-      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) :+
+      unionConf, context.session.sessionState.adaptiveRulesHolder.queryStagePrepRules) ++ Seq(
+      // Flips eligible unmaterialized exchanges to pipelined (opt-in Partial-AQE or local
+      // channel). Runs after all prep rules (including injected extensions) so skew handling,
+      // sort cleanup, and custom rewrites have settled before placement is decided.
+      new Rule[SparkPlan] {
+        override def apply(plan: SparkPlan): SparkPlan = {
+          if (pipelinedFallbackTriggered) stripPipelinedExchanges(plan)
+          else AQEEnablePipelinedShuffle.apply(plan)
+        }
+      },
       // A barrier for a `UnionExec` an injected prep rule just created. Decisions already stamped
       // above are kept.
       new StampUnionDecisions(unionConf)
+    )
   }
 
   // A list of physical optimizer rules to be applied to a new stage before its execution. These
@@ -244,11 +267,16 @@ case class AdaptiveSparkPlanExec(
   )
 
   private def optimizeQueryStage(plan: SparkPlan, isFinalStage: Boolean): SparkPlan = {
-    val rules = if (isFinalStage &&
+    val baseRules = if (isFinalStage &&
         !conf.getConf(SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS)) {
       queryStageOptimizerRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
     } else {
       queryStageOptimizerRules
+    }
+    val rules = if (isFinalStage) {
+      context.session.sessionState.adaptiveRulesHolder.resultStageOptimizerRules ++ baseRules
+    } else {
+      baseRules
     }
     val optimized = rules.foldLeft(plan) { case (latestPlan, rule) =>
       val applied = rule.apply(latestPlan)
@@ -360,6 +388,65 @@ case class AdaptiveSparkPlanExec(
     !isSubquery && getExecutionId.exists(SQLExecution.getQueryExecution(_) eq context.qe)
   }
 
+  /**
+   * Prepare independent uncorrelated scalar subqueries sitting inside unmaterialized/pipelined
+   * branches concurrently while blocking query stages materialize, provided the subquery itself
+   * uses regular blocking stages rather than competing for pipelined gang admission.
+   */
+  private def prepareConcurrentScalarSubqueries(plan: SparkPlan): Unit = {
+    val legacyDerivedRange =
+      conf.getConfString("spark.sql.adaptive.prepareDerivedRange", "false").toBoolean
+    val partialAqeConcurrentScalars =
+      !conf.pipelinedShuffleFullPlanAQEEnabled &&
+        AQEEnablePipelinedShuffle.supportsStagedAqePlacement(conf)
+    if (!legacyDerivedRange && !partialAqeConcurrentScalars) return
+
+    def hasPipelinedExchange(p: SparkPlan): Boolean = p match {
+      case a: AdaptiveSparkPlanExec => hasPipelinedExchange(a.initialPlan)
+      case s: ShuffleExchangeExec if s.pipelined => true
+      case ReusedExchangeExec(_, s: ShuffleExchangeExec) if s.pipelined => true
+      case other =>
+        other.children.exists(hasPipelinedExchange) ||
+          other.subqueries.exists(hasPipelinedExchange)
+    }
+
+    def visitUnmaterialized(node: SparkPlan, underDelayedOrPipelined: Boolean): Unit = node match {
+      case _: QueryStageExec =>
+      case s: ShuffleExchangeExec if s.pipelined =>
+        val activeHere = partialAqeConcurrentScalars || legacyDerivedRange
+        visitNodeExpressions(s, active = activeHere)
+        visitUnmaterialized(s.child, underDelayedOrPipelined = activeHere)
+      case other =>
+        val activeHere = underDelayedOrPipelined || legacyDerivedRange
+        visitNodeExpressions(other, active = activeHere)
+        other.children.foreach(visitUnmaterialized(_, underDelayedOrPipelined))
+    }
+    def visitNodeExpressions(node: SparkPlan, active: Boolean): Unit = {
+      if (!active) return
+      node.expressions.foreach(_.foreach {
+        case scalar: org.apache.spark.sql.execution.ScalarSubquery =>
+          val subquery = scalar.plan match {
+            case s: SubqueryExec => Some(s)
+            case ReusedSubqueryExec(s: SubqueryExec) => Some(s)
+            case _ => None
+          }
+          subquery.foreach { s =>
+            val shouldPrepare = !hasPipelinedExchange(s.child) && (!legacyDerivedRange || {
+              s.child match {
+                case a: AdaptiveSparkPlanExec => a.context.eq(context)
+                case _ => false
+              }
+            })
+            if (shouldPrepare) {
+              context.subqueryCache.getOrElseUpdate(s.canonicalized, s).prepare()
+            }
+          }
+        case _ =>
+      })
+    }
+    visitUnmaterialized(plan, underDelayedOrPipelined = false)
+  }
+
   def finalPhysicalPlan: SparkPlan = withFinalPlanUpdate(identity)
 
   /**
@@ -457,8 +544,16 @@ case class AdaptiveSparkPlanExec(
         val events = new LinkedBlockingQueue[StageMaterializationEvent]()
         val errors = new mutable.ArrayBuffer[Throwable]()
         val obsoleteCancelledStageIds = new mutable.HashSet[Int]
+        var prepareConcurrentSubqueries =
+          !isSubquery && executionId.isDefined && conf.subqueryReuseEnabled
+        var preResultPhysicalPlan: Option[SparkPlan] = None
         var stagesToReplace = Seq.empty[QueryStageExec]
         while (!result.allChildStagesMaterialized) {
+          result.newPlan match {
+            case _: ResultQueryStageExec if preResultPhysicalPlan.isEmpty =>
+              preResultPhysicalPlan = Some(currentPhysicalPlan)
+            case _ =>
+          }
           currentPhysicalPlan = result.newPlan
           if (result.newStages.nonEmpty) {
             stagesToReplace = result.newStages ++ stagesToReplace
@@ -504,17 +599,74 @@ case class AdaptiveSparkPlanExec(
           // Wait on the next completed stage, which indicates new stats are available and probably
           // new stages can be created. There might be other stages that finish at around the same
           // time, so we process those stages too in order to reduce re-planning.
+          if (prepareConcurrentSubqueries) {
+            prepareConcurrentSubqueries = false
+            prepareConcurrentScalarSubqueries(currentPhysicalPlan)
+          }
           val nextMsg = events.take()
           val rem = new util.ArrayList[StageMaterializationEvent]()
           events.drainTo(rem)
-          (Seq(nextMsg) ++ rem.asScala).foreach {
+          val batchEvents = Seq(nextMsg) ++ rem.asScala
+          val failedStagesInBatch = mutable.ArrayBuffer.empty[(QueryStageExec, Throwable)]
+          batchEvents.foreach {
             case StageSuccess(stage, res) =>
               stage.resultOption.set(Some(res))
             case StageFailure(stage, ex) =>
               stage.error.set(Some(ex))
               if (!shouldIgnoreObsoleteStageFailure(stage, ex, obsoleteCancelledStageIds)) {
                 errors.append(ex)
+                failedStagesInBatch.append((stage, ex))
               }
+          }
+
+          def isPipelinedUnsupported(t: Throwable): Boolean = t match {
+            case se: SparkException if se.getCondition == "PIPELINED_SHUFFLE_UNSUPPORTED" => true
+            case _ =>
+              org.apache.spark.util.Utils.getRootCause(t) match {
+                case se: SparkException => se.getCondition == "PIPELINED_SHUFFLE_UNSUPPORTED"
+                case _ => false
+              }
+          }
+
+          val canFallbackPipelined =
+            errors.nonEmpty &&
+              !pipelinedFallbackTriggered &&
+              conf.getConf(SQLConf.PIPELINED_SHUFFLE_FALLBACK_ON_FAILURE_ENABLED) &&
+              failedStagesInBatch.size == errors.size &&
+              failedStagesInBatch.forall { case (st, ex) =>
+                !ex.isInstanceOf[SparkFatalException] &&
+                  !isPipelinedUnsupported(ex) &&
+                  st.plan.exists {
+                    case s: ShuffleExchangeExec => s.pipelined
+                    case _ => false
+                  }
+              }
+
+          if (canFallbackPipelined) {
+            logWarning(
+              log"Falling back unmaterialized pipelined exchanges to regular AQE stages after " +
+                log"pipelined stage failure: ${MDC(ERROR, errors.head.getMessage)}")
+            pipelinedFallbackTriggered = true
+            errors.clear()
+            failedStagesInBatch.foreach {
+              case (exs: ExchangeQueryStageExec, _) =>
+                context.withStageLifecycleLock {
+                  removeStageFromCache(exs)
+                }
+              case _ =>
+            }
+            val failedStageIds = failedStagesInBatch.map(_._1.id).toSet
+            val basePlan = currentPhysicalPlan match {
+              case _: ResultQueryStageExec => preResultPhysicalPlan.getOrElse(currentPhysicalPlan)
+              case other =>
+                other.transformUp {
+                  case exs: ExchangeQueryStageExec if failedStageIds.contains(exs.id) =>
+                    exs.plan
+                }
+            }
+            preResultPhysicalPlan = None
+            stagesToReplace = stagesToReplace.filterNot(s => failedStageIds.contains(s.id))
+            currentPhysicalPlan = stripPipelinedExchanges(basePlan)
           }
 
           // In case of errors, we cancel all running stages and throw exception.
@@ -1094,11 +1246,51 @@ case class AdaptiveSparkPlanExec(
     // here) plus a pipelined suffix group. Recurse through it so child stages still
     // materialize normally.
     case s: ShuffleExchangeExec if s.pipelined =>
-      val result = createNonResultQueryStages(s.child)
-      CreateStageResult(
-        newPlan = s.withNewChildren(Seq(result.newPlan)),
-        allChildStagesMaterialized = result.allChildStagesMaterialized,
-        newStages = result.newStages)
+      val quickReused = if (conf.exchangeReuseEnabled && !context.stageCache.isEmpty) {
+        withStageCacheEntry(s.canonicalized) {
+          _.map(reuseQueryStage(_, s))
+        }
+      } else {
+        None
+      }
+      quickReused match {
+        case Some(stage) =>
+          val isMaterialized = stage.isMaterialized
+          CreateStageResult(
+            newPlan = stage,
+            allChildStagesMaterialized = isMaterialized,
+            newStages = if (isMaterialized) Seq.empty else Seq(stage))
+        case None =>
+          val result = createNonResultQueryStages(s.child)
+          val cachedAfterOpt =
+            if (conf.exchangeReuseEnabled && result.allChildStagesMaterialized &&
+                !context.stageCache.isEmpty) {
+              val candidate = s.copy(pipelined = false)
+                .withNewChildren(Seq(optimizeQueryStage(result.newPlan, isFinalStage = false)))
+              val prepared = applyPhysicalRules(
+                candidate,
+                postStageCreationRules(outputsColumnar = s.supportsColumnar),
+                "AQE Post Stage Creation")
+              withStageCacheEntry(prepared.canonicalized) {
+                _.map(reuseQueryStage(_, s))
+              }
+            } else {
+              None
+            }
+          cachedAfterOpt match {
+            case Some(stage) =>
+              val isMaterialized = stage.isMaterialized
+              CreateStageResult(
+                newPlan = stage,
+                allChildStagesMaterialized = isMaterialized,
+                newStages = if (isMaterialized) Seq.empty else Seq(stage))
+            case None =>
+              CreateStageResult(
+                newPlan = s.withNewChildren(Seq(result.newPlan)),
+                allChildStagesMaterialized = result.allChildStagesMaterialized,
+                newStages = result.newStages)
+          }
+      }
 
     case e: Exchange =>
       // First have a quick check in the `stageCache` without having to traverse down the node.
@@ -1201,10 +1393,20 @@ case class AdaptiveSparkPlanExec(
       resultHandler: SparkPlan => Any,
       plan: SparkPlan): ResultQueryStageExec = {
     // Run the final plan when there's no more unfinished stages.
-    val optimizedRootPlan = applyPhysicalRules(
+    val postProcessedRootPlan = applyPhysicalRules(
       optimizeQueryStage(plan, isFinalStage = true),
       postStageCreationRules(supportsColumnar),
       "AQE Post Stage Creation")
+    // Whole-stage codegen above may copy a direct pipelined exchange while a ReusedExchangeExec
+    // leaf still wraps its pre-codegen instance. Re-run the staged transport rule after those
+    // final copies so reuse is rewired to one producer before DAGScheduler sees the RDD graph.
+    val optimizedRootPlan =
+      if (!pipelinedFallbackTriggered &&
+          AQEEnablePipelinedShuffle.supportsStagedAqePlacement(conf)) {
+        AQEEnablePipelinedShuffle.apply(postProcessedRootPlan)
+      } else {
+        postProcessedRootPlan
+      }
     val resultStage = ResultQueryStageExec(currentStageId, optimizedRootPlan, resultHandler)
     currentStageId += 1
     setLogicalLinkForNewQueryStage(resultStage, plan)
