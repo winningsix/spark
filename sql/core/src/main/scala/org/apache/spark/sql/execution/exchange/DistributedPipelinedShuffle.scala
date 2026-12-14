@@ -30,7 +30,7 @@ import org.apache.spark.shuffle.streaming.StreamingShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.Command
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -240,15 +240,19 @@ private[sql] object DistributedPipelinedShuffle extends DistributedPipelinedShuf
           Left("broadcast join build input is not a BroadcastExchange")
         }
       case j: ShuffledHashJoinExec =>
-        // An outer join drains the preserved probe even when the build partition is empty.
-        // An inner hash join may skip the probe and leave its pipelined writer blocked.
-        (j.joinType, j.buildSide) match {
-          case (LeftOuter, BuildRight) if boundary(j.right).isInstanceOf[ShuffleExchangeExec] =>
-            exchange(j.left)
-          case (RightOuter, BuildLeft) if boundary(j.left).isInstanceOf[ShuffleExchangeExec] =>
-            exchange(j.right)
-          case _ =>
-            Left(s"unsupported ShuffledHashJoin shape (${j.joinType}, ${j.buildSide})")
+        // ShuffledHashJoinExec drains a pipelined streamed input even when a build partition is
+        // empty (SPARK-62377 / M1-4), while the build input stays an ordinary prefix shuffle.
+        val (streamed, build) =
+          if (j.buildSide == BuildLeft) (j.right, j.left) else (j.left, j.right)
+        val supported = (j.joinType, j.buildSide) match {
+          case (Inner | LeftOuter | RightOuter | FullOuter, _) => true
+          case (LeftSemi | LeftAnti | _: ExistenceJoin, BuildRight) => true
+          case _ => false
+        }
+        if (supported && boundary(build).isInstanceOf[ShuffleExchangeExec]) {
+          exchange(streamed)
+        } else {
+          Left(s"unsupported ShuffledHashJoin shape (${j.joinType}, ${j.buildSide})")
         }
       case j: SortMergeJoinExec if j.joinType == Inner && stageWidth(j.right).isDefined =>
         // Inner merge joins request the streamed (left) input even for an empty right

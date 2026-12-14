@@ -1128,6 +1128,50 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  test("shuffled hash inner, semi, and anti joins drain pipelined probe on empty build") {
+    withCluster(2) { spark =>
+      val sc = spark.sparkContext
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      @volatile var executed = Seq.empty[ShuffleExchangeExec]
+      spark.listenerManager.register(new QueryExecutionListener {
+        override def onSuccess(name: String, qe: QueryExecution, nanos: Long): Unit =
+          executed = collect(qe.executedPlan) { case s: ShuffleExchangeExec => s }
+        override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      })
+      for {
+        codegen <- Seq(false, true)
+        buildFilter <- Seq("spark_partition_id() < 0", "id = 0", "id < 3")
+        querySql <- Seq(
+          s"SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 400, 1, 2) a " +
+            s"JOIN (SELECT id FROM range(0, 4, 1, 2) WHERE $buildFilter) b ON a.id % 7 = b.id",
+          s"SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM (SELECT id FROM range(0, 4, 1, 2) " +
+            s"WHERE $buildFilter) b JOIN range(0, 400, 1, 2) a ON b.id = a.id % 7",
+          s"SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 400, 1, 2) a " +
+            s"LEFT SEMI JOIN (SELECT id FROM range(0, 4, 1, 2) WHERE $buildFilter) b " +
+            s"ON a.id % 7 = b.id",
+          s"SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 400, 1, 2) a " +
+            s"LEFT ANTI JOIN (SELECT id FROM range(0, 4, 1, 2) WHERE $buildFilter) b " +
+            s"ON a.id % 7 = b.id")
+      } {
+        spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, codegen)
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, false)
+        val expected = spark.sql(querySql).collect().map(_.getLong(0)).sorted.toSeq
+        spark.conf.set(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key, true)
+        val df = spark.sql(querySql)
+        val root = df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+        assert(root.exchangeIds.size == 1)
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq === expected)
+        sc.listenerBus.waitUntilEmpty(30000)
+        assert(executed.size == 2 && executed.count(_.pipelined) == 1)
+        executed.filter(_.pipelined).foreach { s =>
+          assert(!tracker.containsShuffle(s.shuffleId))
+        }
+      }
+      spark.conf.unset(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key)
+    }
+  }
+
   private def checkFullInput(
       sqlText: String,
       pipelinedExchanges: Int,
@@ -1275,9 +1319,10 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           val inner = spark.sql("SELECT /*+ SHUFFLE_HASH(b) */ a.id FROM range(0, 8, 1, 2) a " +
             "JOIN range(0, 4, 1, 2) b ON a.id % 5 = b.id")
           val innerPlan = inner.queryExecution.executedPlan
-          assert(collect(innerPlan) { case s: ShuffleExchangeExec => s }.size == 2)
-          assert(!innerPlan.isInstanceOf[PipelinedShuffleResultExec])
-          assert(!innerPlan.treeString.contains("batchPipelinedCandidate=true"))
+          assert(innerPlan.isInstanceOf[PipelinedShuffleResultExec])
+          assert(inner.collect().map(_.getLong(0)).sorted.toSeq == Seq(0L, 1L, 2L, 3L, 5L, 6L, 7L))
+          sc.listenerBus.waitUntilEmpty(30000)
+          assert(observed.size == 2 && observed.count(_.pipelined) == 1)
 
           // The merge join has an empty buffered partition. Its streamed sort must still drain
           // every row. The aggregate's input shuffle and the join sibling are ordinary prefixes.

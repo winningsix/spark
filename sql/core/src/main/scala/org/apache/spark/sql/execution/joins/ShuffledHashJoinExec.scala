@@ -109,20 +109,43 @@ case class ShuffledHashJoinExec private (
       buildDataSize = longMetric("buildDataSize"))
   }
 
+  private def hasPipelinedStreamedShuffle(plan: SparkPlan): Boolean = plan match {
+    case s: org.apache.spark.sql.execution.exchange.ShuffleExchangeExec => s.pipelined
+    case b: BroadcastHashJoinExec =>
+      hasPipelinedStreamedShuffle(if (b.buildSide == BuildLeft) b.right else b.left)
+    case s: ShuffledHashJoinExec =>
+      hasPipelinedStreamedShuffle(if (s.buildSide == BuildLeft) s.right else s.left)
+    case _: SortMergeJoinExec => false
+    case other if other.children.length == 1 => hasPipelinedStreamedShuffle(other.children.head)
+    case _ => false
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
+    val mustDrainEmptyBuild =
+      (joinType.isInstanceOf[InnerLike] || joinType == LeftSemi) &&
+        hasPipelinedStreamedShuffle(streamedPlan)
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
-      joinType match {
-        case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
-          isFullOuterJoin = true)
-        case LeftOuter if buildSide.equals(BuildLeft) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case RightOuter if buildSide.equals(BuildRight) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case _ => join(streamIter, hashed, numOutputRows)
+      if (mustDrainEmptyBuild && (hashed eq EmptyHashedRelation)) {
+        // Interpreted inner and semi hash joins otherwise return Iterator.empty on an empty
+        // build partition without reading streamIter, leaving pipelined writers blocked.
+        while (streamIter.hasNext) {
+          streamIter.next()
+        }
+        Iterator.empty
+      } else {
+        joinType match {
+          case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
+            isFullOuterJoin = true)
+          case LeftOuter if buildSide.equals(BuildLeft) =>
+            buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
+          case RightOuter if buildSide.equals(BuildRight) =>
+            buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
+          case _ => join(streamIter, hashed, numOutputRows)
+        }
       }
     }
   }
