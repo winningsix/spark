@@ -81,7 +81,7 @@ object SelectivePipelinedPlacementPolicy extends PipelinedExchangePlacementPolic
   private def isSmallCoalescibleExchange(
       exchange: ShuffleExchangeLike,
       conf: SQLConf): Boolean = {
-    conf.coalescePartitionsEnabled &&
+    conf.getConf(SQLConf.COALESCE_PARTITIONS_ENABLED) &&
       exchange.outputPartitioning.numPartitions > 1 &&
       exchange.shuffleOrigin != REPARTITION_BY_NUM && {
         val minBytes = BigInt(conf.getConf(SQLConf.PIPELINED_SHUFFLE_MIN_STAGE_SIZE_IN_BYTES))
@@ -111,7 +111,7 @@ object SelectivePipelinedPlacementPolicy extends PipelinedExchangePlacementPolic
   }
 
   private def skewedJoinExchangeIds(plan: SparkPlan, conf: SQLConf): Set[Int] = {
-    if (!conf.skewJoinEnabled) return Set.empty
+    if (!conf.getConf(SQLConf.SKEW_JOIN_ENABLED)) return Set.empty
     val ids = mutable.HashSet.empty[Int]
     plan.foreach {
       case j: ShuffledJoin =>
@@ -176,7 +176,7 @@ object SelectivePipelinedPlacementPolicy extends PipelinedExchangePlacementPolic
         case _ =>
       }
     }
-    if (isAdaptive && conf.coalescePartitionsEnabled) {
+    if (isAdaptive && conf.getConf(SQLConf.COALESCE_PARTITIONS_ENABLED)) {
       plan.foreach {
         case Shuffle(s) if candidateIds.contains(s.id) && isSmallCoalescibleExchange(s, conf) =>
           barriers += s.id

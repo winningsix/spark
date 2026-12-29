@@ -371,27 +371,21 @@ class QueryStageSchedulingPolicySuite extends PlanTest with LocalSparkSession
       withSQLConf(
           SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "true",
           SQLConf.SKEW_JOIN_ENABLED.key -> "true",
-          SQLConf.SKEW_JOIN_SKEWED_PARTITION_THRESHOLD.key -> "1500b",
+          SQLConf.SKEW_JOIN_SKEWED_PARTITION_THRESHOLD.key -> "800b",
           SQLConf.SKEW_JOIN_SKEWED_PARTITION_FACTOR.key -> "2.0",
-          SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "1500b",
-          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
-        val skewedDf = session.sql(
-          """SELECT sum(a.v + b.v) FROM (
-            |  SELECT /*+ MERGE(a, b) */ a.v, b.v
-            |  FROM (SELECT CASE WHEN id < 200 THEN 0L ELSE 1L END AS k, id AS v
-            |        FROM range(0, 220, 1, 4)) a
-            |  JOIN (SELECT id % 2 AS k, id AS v FROM range(0, 16, 1, 2)) b
+          SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "2500b",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "3") {
+        val query =
+          """SELECT sum(va + vb) FROM (
+            |  SELECT /*+ MERGE(a, b) */ a.v AS va, b.v AS vb
+            |  FROM (SELECT CASE WHEN id < 450 THEN 0L ELSE id END AS k, id AS v
+            |        FROM range(0, 500, 1, 4)) a
+            |  JOIN (SELECT id % 10 AS k, id AS v FROM range(0, 20, 1, 2)) b
             |  ON a.k = b.k
-            |)""".stripMargin)
+            |)""".stripMargin
+        val skewedDf = session.sql(query)
         val control = withSQLConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
-          session.sql(
-            """SELECT sum(a.v + b.v) FROM (
-              |  SELECT /*+ MERGE(a, b) */ a.v, b.v
-              |  FROM (SELECT CASE WHEN id < 200 THEN 0L ELSE 1L END AS k, id AS v
-              |        FROM range(0, 220, 1, 4)) a
-              |  JOIN (SELECT id % 2 AS k, id AS v FROM range(0, 16, 1, 2)) b
-              |  ON a.k = b.k
-              |)""".stripMargin).collect().toSeq
+          session.sql(query).collect().toSeq
         }
         assert(skewedDf.collect().toSeq == control)
         val executed = skewedDf.queryExecution.executedPlan
