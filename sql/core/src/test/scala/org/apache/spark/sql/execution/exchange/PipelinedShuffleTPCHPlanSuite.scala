@@ -59,7 +59,9 @@ class PipelinedShuffleTPCHPlanSuite extends BenchmarkQueryTest with TPCHBase {
 
       val rtmPlan = withSQLConf(
           SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
-          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> "true") {
+          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED.key -> "false",
+          SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "true") {
         AQEEnablePipelinedShuffle.apply(bspPlan)
       }
       val directShuffles = rtmPlan.collectWithSubqueries {

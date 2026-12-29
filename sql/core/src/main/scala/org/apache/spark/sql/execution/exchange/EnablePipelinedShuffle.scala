@@ -526,14 +526,18 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     val clusterSlots = SparkContext.getActive.map { sc =>
       sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
     }.getOrElse(0)
+    val groupAdmissionFlag =
+      SparkEnv.get.conf.getBoolean("spark.shuffle.streaming.groupAdmission.enabled", false)
     val groupAdmissionEnabled =
-      SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission ||
-        SparkEnv.get.conf.getBoolean("spark.shuffle.streaming.groupAdmission.enabled", false)
+      SparkEnv.get.pipelinedShuffleManager.requiresWholeGroupSlotAdmission || groupAdmissionFlag
+    val isLocalCtx = SparkContext.getActive.exists(_.isLocal)
     val rawBudget = if (fraction <= 0 ||
         !groupAdmissionEnabled ||
         SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor ||
-        SparkContext.getActive.exists(_.isLocal)) {
+        (isLocalCtx && !(groupAdmissionFlag && conf.adaptiveExecutionEnabled))) {
       0
+    } else if (isLocalCtx) {
+      clusterSlots
     } else {
       math.floor(clusterSlots * fraction).toInt
     }
