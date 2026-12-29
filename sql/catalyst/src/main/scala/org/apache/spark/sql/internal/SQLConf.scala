@@ -1597,7 +1597,8 @@ object SQLConf {
       .createWithDefaultString("10MB")
 
   val PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD =
-    buildConf("spark.sql.shuffle.distributedPipelined.hashJoinPolicy.runtimeFilterCreationSideThreshold")
+    buildConf("spark.sql.shuffle.distributedPipelined.hashJoinPolicy." +
+      "runtimeFilterCreationSideThreshold")
       .internal()
       .doc("Under the pipelined hash join policy, the estimated size of a selective filtered " +
         "scan at or below which it may create a runtime bloom filter for the other join side. " +
@@ -1667,6 +1668,42 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.selectiveCostGate.enabled")
+      .internal()
+      .doc("When true, AQE skips pipelining shuffle exchanges whose consumer stage is a pure " +
+        "file-write sink without intervening joins, aggregations, or selective filters, or " +
+        "immediately enters a full partition sort over unreduced input, and falls back to batch " +
+        "shuffle when partition fan-out exceeds available streaming consumer slot capacity.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.multicastReuse.enabled")
+      .internal()
+      .doc("When true, AQE allows shared shuffle exchanges referenced multiple times to use " +
+        "streaming multicast or sequential replay when all occurrences can pipeline uniformly. " +
+        "When false, shared shuffle exchanges remain materialized so ReusedExchangeExec " +
+        "computes the upstream scan and shuffle once.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PIPELINED_SHUFFLE_MAX_PARTITION_TO_SLOT_RATIO =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio")
+      .internal()
+      .doc("Maximum ratio of shuffle partitions to concurrent consumer task slots allowed for " +
+        "elastic AQE pipelined shuffle when whole-group slot admission is off. Exchanges " +
+        "exceeding this bound fall back cleanly to batch shuffle.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ >= 1, "must be at least 1")
+      .createWithDefault(8)
 
   val PIPELINED_SHUFFLE_NESTED_PROBE_ENABLED =
     buildConf("spark.sql.shuffle.pipelined.nestedProbe.enabled")
@@ -10259,7 +10296,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def runtimeFilterCreationSideThreshold: Long = {
     val threshold = getConf(RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
     if (pipelinedHashJoinPolicyEnabled) {
-      math.max(threshold, getConf(PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD))
+      math.max(
+        threshold,
+        getConf(PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD))
     } else {
       threshold
     }

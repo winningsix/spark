@@ -129,7 +129,8 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
   test("a reused shuffle is rewired to one shared pipelined exchange") {
     withSQLConf(
         "spark.sql.shuffle.distributedPipelined.enabled" -> "true",
-        "spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled" -> "true") {
+        "spark.sql.adaptive.pipelinedShuffle.fullPlan.enabled" -> "true",
+        SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "true") {
       import testImplicits._
       val leaf = spark.range(10).select($"id" as Symbol("k")).queryExecution.executedPlan
       val shuffle = ShuffleExchangeExec(HashPartitioning(leaf.output, 4), leaf)
@@ -143,6 +144,117 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
       assert(rewrittenReuse.child.asInstanceOf[ShuffleExchangeExec].pipelined)
       assert(rewrittenReuse.child eq rewrittenShuffle,
         "the original and reused branches must share one pipelined exchange instance")
+    }
+  }
+
+  test("selective cost gate skips pure file-sinks, unreduced sorts, splits, and fan-out") {
+    import testImplicits._
+    val leaf = spark.range(20).select($"id" as Symbol("k"), ($"id" * 2) as Symbol("v"))
+      .queryExecution.executedPlan
+    val order = Seq(org.apache.spark.sql.catalyst.expressions.SortOrder(
+      leaf.output.head, org.apache.spark.sql.catalyst.expressions.Ascending))
+
+    for (fullPlan <- Seq(true, false)) {
+      withSQLConf(
+          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_FULL_PLAN_AQE_ENABLED.key -> fullPlan.toString,
+          SQLConf.PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED.key -> "true",
+          SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "false") {
+        // 1. Pure WriteFilesExec sink (with Project + IsNotNull) stays non-pipelined
+        val exWrite = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 2), leaf)
+        val nullFilter = FilterExec(
+          org.apache.spark.sql.catalyst.expressions.IsNotNull(exWrite.output.head), exWrite)
+        val projWrite = ProjectExec(nullFilter.output, nullFilter)
+        val writeSink = org.apache.spark.sql.execution.datasources.WriteFilesExec(
+          projWrite,
+          new org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat(),
+          Nil, None, Map.empty, Map.empty)
+        assert(exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(writeSink)) === Seq(false),
+          s"Pure file-write sink must stay regular (fullPlan=$fullPlan)")
+
+        // Negative control 1a: Selective filter between Exchange and WriteFilesExec pipelines
+        val exSelective = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 2), leaf)
+        val selFilter = FilterExec(GreaterThan(exSelective.output.head, Literal(5L)), exSelective)
+        val selWrite = writeSink.copy(child = ProjectExec(selFilter.output, selFilter))
+        if (fullPlan) {
+          assert(exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(selWrite)) === Seq(true),
+            "Selective filter before write sink must remain eligible")
+        }
+
+        // 2. Standalone SortExec over unreduced scan stays non-pipelined, while post-agg SortExec
+        // remains eligible so GROUP BY ... ORDER BY queries stay fully streaming
+        val exSort = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 2), leaf)
+        val standaloneSort = org.apache.spark.sql.execution.SortExec(
+          order, global = false, child = ProjectExec(exSort.output, exSort))
+        assert(exchangesWithPipelined(
+          AQEEnablePipelinedShuffle.apply(standaloneSort)) === Seq(false),
+          s"Standalone SortExec over unreduced input must stay regular (fullPlan=$fullPlan)")
+
+        if (fullPlan) {
+          val aggSortPlan = withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            spark.range(20).select($"id" % 5 as Symbol("k"))
+              .groupBy($"k").count().orderBy($"k").queryExecution.executedPlan
+          }
+          val aggSortExchanges =
+            exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(aggSortPlan))
+          assert(aggSortExchanges.nonEmpty && aggSortExchanges.forall(identity),
+            "Post-aggregation ORDER BY exchange must remain eligible for pipelining")
+        }
+
+        // Negative control 2a: Disabling selectiveCostGate allows standaloneSort & writeSink
+        withSQLConf(SQLConf.PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED.key -> "false") {
+          if (fullPlan) {
+            assert(exchangesWithPipelined(
+              AQEEnablePipelinedShuffle.apply(writeSink)) === Seq(true))
+            assert(exchangesWithPipelined(
+              AQEEnablePipelinedShuffle.apply(standaloneSort)) === Seq(true))
+          }
+        }
+
+        // 3. ReusedExchangeExec is preserved non-pipelined by default
+        val sharedEx = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 2), leaf)
+        val reusedEx = ReusedExchangeExec(sharedEx.output, sharedEx)
+        val unionShared = UnionExec(Seq(sharedEx, reusedEx))
+        val rewrittenShared = AQEEnablePipelinedShuffle.apply(unionShared).asInstanceOf[UnionExec]
+        assert(exchangesWithPipelined(rewrittenShared) === Seq(false))
+        val keptReuse = rewrittenShared.children(1).asInstanceOf[ReusedExchangeExec]
+        assert(!keptReuse.child.asInstanceOf[ShuffleExchangeExec].pipelined)
+        assert(keptReuse.child eq rewrittenShared.children.head)
+
+        // Even with multicastReuse=true, an unshared split keeps both branches regular
+        if (fullPlan) {
+          withSQLConf(SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "true") {
+            val s1 = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 2), leaf)
+            val r1 = ReusedExchangeExec(s1.output, s1)
+            val blockedBranch = org.apache.spark.sql.execution.SortExec(
+              order, global = false, child = r1)
+            val splitUnion = UnionExec(Seq(s1, blockedBranch))
+            val resSplit = AQEEnablePipelinedShuffle.apply(splitUnion).asInstanceOf[UnionExec]
+            assert(exchangesWithPipelined(resSplit) === Seq(false),
+              s"Blocked/free split on shared exchange must keep both regular:\n$resSplit")
+            val rewiredBranch = resSplit.children(1).asInstanceOf[
+              org.apache.spark.sql.execution.SortExec].child.asInstanceOf[ReusedExchangeExec]
+            assert(!rewiredBranch.child.asInstanceOf[ShuffleExchangeExec].pipelined)
+          }
+        }
+
+        // 4. Partition-to-slot fan-out bound (SharedSparkSession is local[2], ratio=4 -> cap=8)
+        if (fullPlan) {
+          withSQLConf(SQLConf.PIPELINED_SHUFFLE_MAX_PARTITION_TO_SLOT_RATIO.key -> "4") {
+            val fitsEx = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 8), leaf)
+            assert(exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(fitsEx)) === Seq(true),
+              "numPartitions == 8 (exact 4x ratio boundary on 2 slots) must pipeline")
+
+            val overEx = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 9), leaf)
+            assert(exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(overEx)) === Seq(false),
+              "numPartitions == 9 (> 4x ratio boundary on 2 slots) must fall back to batch")
+
+            val hugeEx = ShuffleExchangeExec(HashPartitioning(Seq(leaf.output.head), 4096), leaf)
+            assert(exchangesWithPipelined(AQEEnablePipelinedShuffle.apply(hugeEx)) === Seq(false),
+              "numPartitions == 4096 must fall back cleanly to batch shuffle")
+          }
+        }
+      }
     }
   }
 
@@ -297,6 +409,37 @@ class AQEEnablePipelinedShuffleRuleSuite extends QueryTest with SharedSparkSessi
         app, Project(Seq(pk), Filter(selectiveEq, dim)),
         Inner, Some(EqualTo(fk, pk)), JoinHint.NONE)
       assert(hasBloom(InjectRuntimeFilter(selectiveJoin)))
+
+      // Creation scan (500 MiB > 200 MiB threshold) with 0.25 equality selectivity scales to
+      // effectiveSizeInBytes <= 200 MiB and injects a runtime Bloom filter, whereas unselective IN
+      // stays above threshold. Also verify > 16 GiB Inner join estimate strips duplicate key Bloom.
+      withSQLConf(
+          SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD.key -> "200m") {
+        val bigDim = SizedLeaf(Seq(pk, flag), BigInt(500L * 1024 * 1024))
+        val bigSelectiveJoin = Join(
+          app, Project(Seq(pk), Filter(selectiveEq, bigDim)),
+          Inner, Some(EqualTo(fk, pk)), JoinHint.NONE)
+        val injectedBig = InjectRuntimeFilter(bigSelectiveJoin)
+        assert(hasBloom(injectedBig),
+          "500 MiB filtered scan with 0.25 equality selectivity must pass 200 MiB threshold")
+        val bigUnselectiveJoin = Join(
+          app, Project(Seq(pk), Filter(unselectiveIn, bigDim)),
+          Inner, Some(EqualTo(fk, pk)), JoinHint.NONE)
+        assert(!hasBloom(InjectRuntimeFilter(bigUnselectiveJoin)))
+      }
+
+      object JoinEstHelper extends JoinSelectionHelper {
+        def estimateJoinBytes(j: Join): BigInt = pipelinedPolicyByteEstimate(j, SQLConf.get)
+      }
+      val bloomPlaceholder = BloomFilterMightContain(Literal(new Array[Byte](64)), fk)
+      val bigRight =
+        Filter(selectiveEq, SizedLeaf(Seq(pk, flag), BigInt(20L * 1024 * 1024 * 1024)))
+      val plainBigJoin = Join(app, bigRight, Inner, Some(EqualTo(fk, pk)), JoinHint.NONE)
+      val bloomedBigJoin = Join(
+        Filter(bloomPlaceholder, app), bigRight, Inner, Some(EqualTo(fk, pk)), JoinHint.NONE)
+      assert(JoinEstHelper.estimateJoinBytes(bloomedBigJoin) ===
+        JoinEstHelper.estimateJoinBytes(plainBigJoin),
+        "hashJoinSizeEstimate on > 16 GiB Inner join must strip duplicate key Bloom filters")
     }
   }
 

@@ -924,8 +924,10 @@ trait JoinSelectionHelper extends Logging {
                 else (right, left, rKeySet, lKeySet)
               scale(rows(stripKeyBloom(fact, factKeys)), dimFraction(dim, dimKeys)) * width(j)
             case Inner =>
-              val (l, r) = (rows(left), rows(right))
-              val smaller = if (l >= r) right else left
+              val ls = stripKeyBloom(left, lKeySet)
+              val rs = stripKeyBloom(right, rKeySet)
+              val (l, r) = (rows(ls), rows(rs))
+              val smaller = if (l >= r) rs else ls
               scale(l.max(r), fraction(smaller)) * width(j)
             case LeftSemi if useAnchored =>
               scale(rows(stripKeyBloom(left, lKeySet)), dimFraction(right, rKeySet)) * width(j)

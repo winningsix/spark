@@ -433,7 +433,8 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
   }
 
   test("distributed prepared receive multicasts a reused shuffle") {
-    withDistributedPipelinedSession() { spark =>
+    withDistributedPipelinedSession(extraConf = Map(
+        SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "true")) { spark =>
       import spark.implicits._
       spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
       val aggregated = spark.range(0, 1000, 1, 2)
@@ -494,6 +495,7 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
 
   test("prepared exchange reuse across consumer stages drains every credit window") {
     withDistributedPipelinedSession(taskCpus = "0.25", extraConf = Map(
+      SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED.key -> "true",
       "spark.shuffle.streaming.readerMaxMemory" -> "1024",
       "spark.shuffle.streaming.writerReplayMaxMemory" -> "16k")) { spark =>
       import spark.implicits._
@@ -1421,6 +1423,122 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
       spark.stop()
       SparkSession.clearActiveSession()
       SparkSession.clearDefaultSession()
+    }
+  }
+
+  test("concurrent FAIR pools execute pipelined SQL without executor slot deadlock") {
+    withDistributedPipelinedSession(extraConf = Map(
+        "spark.scheduler.mode" -> "FAIR",
+        "spark.sql.shuffle.partitions" -> "2")) { spark =>
+      import spark.implicits._
+      val dir = java.nio.file.Files.createTempDirectory("spark-fair-sql")
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+      implicit val ec: scala.concurrent.ExecutionContext =
+        scala.concurrent.ExecutionContext.fromExecutor(pool)
+      val gate = new java.util.concurrent.CyclicBarrier(4)
+      try {
+        val inPath = dir.resolve("in").toString
+        spark.range(0, 6000, 1, 4)
+          .selectExpr("id % 23 as k", "id as v")
+          .write.parquet(inPath)
+        val futures = (0 until 4).map { idx =>
+          scala.concurrent.Future {
+            val s = spark.newSession()
+            s.sparkContext.setLocalProperty("spark.scheduler.pool", s"fair-sql-$idx")
+            try {
+              gate.await(30, java.util.concurrent.TimeUnit.SECONDS)
+              val rows = s.read.parquet(inPath)
+                .where($"v" >= idx)
+                .repartition(2, $"k")
+                .groupBy($"k")
+                .sum("v")
+                .collect()
+              rows.length
+            } finally {
+              s.sparkContext.setLocalProperty("spark.scheduler.pool", null)
+            }
+          }
+        }
+        val counts = scala.concurrent.Await.result(
+          scala.concurrent.Future.sequence(futures),
+          scala.concurrent.duration.Duration(90, java.util.concurrent.TimeUnit.SECONDS))
+        assert(counts === Seq(23, 23, 23, 23))
+      } finally {
+        pool.shutdownNow()
+        org.apache.spark.util.Utils.deleteRecursively(dir.toFile)
+      }
+    }
+  }
+
+  test("pure Parquet sink and ReusedExchange CTE and high fan-out fall back cleanly") {
+    withDistributedPipelinedSession(extraConf = Map(
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1")) { spark =>
+      import spark.implicits._
+      val dir = java.nio.file.Files.createTempDirectory("spark-cost-gate")
+      try {
+        val inPath = dir.resolve("in").toString
+        val dimPath = dir.resolve("dim").toString
+        spark.range(0, 4000, 1, 4)
+          .selectExpr("id % 19 as k", "id * 2 as v")
+          .write.parquet(inPath)
+        spark.range(0, 19, 1, 2)
+          .selectExpr("id as dk", "id + 5 as w")
+          .write.parquet(dimPath)
+
+        @volatile var lastPlan: org.apache.spark.sql.execution.SparkPlan = null
+        val listener = new QueryExecutionListener {
+          override def onSuccess(
+              funcName: String,
+              qe: QueryExecution,
+              durationNs: Long): Unit = {
+            lastPlan = qe.executedPlan
+          }
+          override def onFailure(
+              funcName: String,
+              qe: QueryExecution,
+              error: Exception): Unit = {}
+        }
+        spark.listenerManager.register(listener)
+        try {
+          val sinkOut = dir.resolve("sink_out").toString
+          spark.read.parquet(inPath)
+            .repartition(2, $"k")
+            .selectExpr("k", "v + 1 as v1")
+            .write.mode("overwrite").parquet(sinkOut)
+          spark.sparkContext.listenerBus.waitUntilEmpty(10000)
+          assert(lastPlan != null)
+          assert(collect(lastPlan) { case s: ShuffleExchangeExec if s.pipelined => s }.isEmpty)
+          assert(spark.read.parquet(sinkOut).count() === 4000L)
+
+          spark.read.parquet(inPath).createOrReplaceTempView("t_in")
+          val cteDf = spark.sql(
+            """WITH g AS (SELECT k, sum(v) AS sv FROM t_in WHERE k IS NOT NULL GROUP BY k)
+              |SELECT a.k, a.sv + b.sv FROM g a JOIN g b ON a.k = b.k""".stripMargin)
+          assert(cteDf.collect().length === 19)
+          assert(collect(cteDf.queryExecution.executedPlan) {
+            case r: ReusedExchangeExec => r
+          }.nonEmpty)
+
+          val wideDf = spark.read.parquet(inPath).repartition(256, $"k")
+          assert(wideDf.count() === 4000L)
+          assert(collect(wideDf.queryExecution.executedPlan) {
+            case s: ShuffleExchangeExec if s.pipelined => s
+          }.isEmpty)
+
+          val eligDf = spark.read.parquet(inPath)
+            .join(spark.read.parquet(dimPath), $"k" === $"dk")
+            .groupBy($"k")
+            .agg(org.apache.spark.sql.functions.sum($"v" + $"w"))
+          assert(eligDf.collect().length === 19)
+          assert(collect(eligDf.queryExecution.executedPlan) {
+            case s: ShuffleExchangeExec if s.pipelined => s
+          }.nonEmpty)
+        } finally {
+          spark.listenerManager.unregister(listener)
+        }
+      } finally {
+        org.apache.spark.util.Utils.deleteRecursively(dir.toFile)
+      }
     }
   }
 }

@@ -46,8 +46,22 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       materializedSizeInBytes: Option[BigInt] = None) {
 
     // The creation side's row count, when known. A count of 0 is taken as unknown.
-    def rowCount: Option[BigInt] =
-      materializedRowCount.orElse(plan.stats.rowCount).filter(_ > 0)
+    def rowCount: Option[BigInt] = {
+      val base = materializedRowCount.orElse(plan.stats.rowCount).filter(_ > 0)
+      if (conf.pipelinedHashJoinPolicyEnabled &&
+          materializedRowCount.isEmpty &&
+          !useMaterializedThreshold &&
+          !plan.exists(_.isInstanceOf[Join])) {
+        val sel = planFilterSelectivity(plan)
+        if (sel <= 0.25 && plan.collectLeaves().headOption.flatMap(_.stats.rowCount) == base) {
+          base.map(rc => (BigDecimal(rc) * BigDecimal(sel)).toBigInt.max(1))
+        } else {
+          base
+        }
+      } else {
+        base
+      }
+    }
 
     // The creation side's size, and the threshold the input of one bloom filter must not exceed.
     def sizeInBytes: BigInt = materializedSizeInBytes.getOrElse(plan.stats.sizeInBytes)
@@ -56,7 +70,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
           materializedSizeInBytes.isEmpty &&
           !useMaterializedThreshold &&
           !plan.exists(_.isInstanceOf[Join]) &&
-          planFilterSelectivity(plan) <= 0.10) {
+          planFilterSelectivity(plan) <= 0.25) {
         pipelinedPolicyByteEstimate(plan, conf)
       } else {
         sizeInBytes
@@ -83,7 +97,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         filterApplicationSidePlan,
         filterCreationSide
       )).filterNot(_ eq filterApplicationSidePlan)
-    } else if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
+    } else if (filterCreationSide.effectiveSizeInBytes > filterCreationSide.sizeThreshold) {
       perPartitionTransform(filterApplicationSideKey, filterApplicationSidePlan, filterCreationSide)
         .flatMap(injectPerPartitionBloomFilter(
           filterApplicationSideKey, filterApplicationSidePlan, filterCreationSide, _))
@@ -229,7 +243,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val filterCreationSideKey = filterCreationSide.key
     val filterCreationSidePlan = filterCreationSide.plan
     // Skip if the filter creation side is too big
-    if (filterCreationSide.sizeInBytes > filterCreationSide.sizeThreshold) {
+    if (filterCreationSide.effectiveSizeInBytes > filterCreationSide.sizeThreshold) {
       return filterApplicationSidePlan
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
@@ -580,7 +594,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         applicationDistinctCount = None,
         onMaterializedLeaf = { sawMaterializedLeaf = true })
       selectiveCreationSide
-        .filter(_.sizeInBytes <= conf.runtimeFilterCreationSideThreshold)
+        .filter(_.effectiveSizeInBytes <= conf.runtimeFilterCreationSideThreshold)
         .orElse {
           if (sawMaterializedLeaf) {
             extractSelectiveFilterOverScan(
