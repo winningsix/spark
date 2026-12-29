@@ -56,6 +56,7 @@ import org.apache.spark.internal.config.{
   STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE,
   STREAMING_SHUFFLE_WRITER_CONNECTION_TIMEOUT_MS,
   STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS,
+  STREAMING_SHUFFLE_WRITER_MAX_MEMORY,
   STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY,
   STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
@@ -1065,7 +1066,9 @@ class StreamingShuffleWriterSuite
             val view = sent.duplicate()
             while (view.isReadable) {
               if (StreamingShuffleMessageType.decode(view.getInt(view.readerIndex())) ==
-                  StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW) received(id).incrementAndGet()
+                  StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW) {
+                received(id).incrementAndGet()
+              }
               view.skipBytes(StreamingShuffleUtils.frameLength(view))
             }
           }
@@ -1628,6 +1631,68 @@ class StreamingShuffleWriterSuite
     }
   }
 
+  test("shared task replay budget keeps 32 MiB in memory across 1024 partitions without spill") {
+    val replayCapBytes = 64L << 20
+    val frameSize = 128 << 10
+    val numPartitions = 1024
+    val activePartitions = 256 // 256 * 128 KiB = 32 MiB payload (< 64 MiB task replay cap)
+    val conf = newConf()
+      .set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, replayCapBytes)
+      .set(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, frameSize)
+      .set(STREAMING_SHUFFLE_WRITER_MAX_MEMORY, 512 << 20)
+      .set(STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+    withSpark(new SparkContext("local[2]", "shared-task-replay-budget-1024", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val server = new StreamingShuffleExecutorServer()
+      val writer = newWriter(
+        sc, context, sharedServer = Some(server), numPartitions = numPartitions)
+      val template = Array.tabulate[Byte](frameSize)(i => (i & 0x7f).toByte)
+      try {
+        (0 until activePartitions).foreach { p =>
+          val buf = Unpooled.directBuffer(frameSize, frameSize)
+          buf.writeBytes(template)
+          val msg = new DataMessage(0, 0, p, frameSize, buf, 0L)
+          buf.release()
+          writer.shards(p).send(msg)
+        }
+
+        writer.replaySpilledBytesCount shouldBe 0L
+        writer.taskReplayMemoryUsed.get() should be >= (activePartitions.toLong * frameSize)
+        writer.taskReplayMemoryUsed.get() should be <= replayCapBytes
+
+        // Late readers connect and receive all 256 frames from in-memory replay history.
+        val receivedFrames = new AtomicInteger(0)
+        (0 until activePartitions).foreach { p =>
+          val client = bindMockClient(writer, p) { sent =>
+            val decoded = StreamingShuffleMessage.decode(sent.duplicate())
+            decoded shouldBe a[DataMessage]
+            val dm = decoded.asInstanceOf[DataMessage]
+            dm.dataSize shouldBe frameSize
+            dm.getRecordData().getByte(0) shouldBe 0.toByte
+            dm.getRecordData().getByte(127) shouldBe 127.toByte
+            dm.release()
+            receivedFrames.incrementAndGet()
+          }
+          writer.transportServerHandler.handleMessage(
+            client, new CreditControlMessage(0, 0, p, -(1 << 20)))
+        }
+        eventually(Timeout(15.seconds)) {
+          receivedFrames.get() shouldBe activePartitions
+        }
+      } finally {
+        // Relaxed writers keep replay history alive after normal task completion until either all
+        // expected routes ACK or the writer is cancelled/cleaned up.
+        context.markTaskFailed(new RuntimeException("test cleanup"))
+        context.markTaskCompleted(None)
+        server.close()
+      }
+      eventually(Timeout(10.seconds)) {
+        writer.taskReplayMemoryUsed.get() shouldBe 0L
+      }
+    }
+  }
+
   test("writer exits termination-ack wait when task is interrupted") {
     withSpark(new SparkContext("local", "StreamingShuffleWriterSuite", newConf())) { sc =>
       val context = createTaskContext(sc.conf, 0)
@@ -1658,6 +1723,108 @@ class StreamingShuffleWriterSuite
       } finally {
         context.markTaskCompleted(None)
       }
+    }
+  }
+
+  test("shared task replay budget spills excess above cap and reclaims bytes on trim and close") {
+    val frameSize = 64 << 10
+    val replayCapBytes = 256L << 10 // ~4 frames across the entire 32-partition writer task
+    val numPartitions = 32
+    val conf = newConf()
+      .set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, replayCapBytes)
+      .set(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, frameSize)
+      .set(STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, true)
+      .set(STREAMING_SHUFFLE_WRITER_LINGER_AFTER_TERMINATION_MS, 0L)
+    withSpark(new SparkContext("local[2]", "shared-task-replay-evict-and-trim", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context, numPartitions = numPartitions)
+      val template = Array.tabulate[Byte](frameSize)(i => ((i * 3) & 0x7f).toByte)
+      try {
+        // Emit 3 frames on different shards: fits inside 256 KiB task budget with 0 spill.
+        (0 until 3).foreach { p =>
+          val buf = Unpooled.directBuffer(frameSize, frameSize)
+          buf.writeBytes(template)
+          val msg = new DataMessage(0, 0, p, frameSize, buf, 0L)
+          buf.release()
+          writer.shards(p).send(msg)
+        }
+        writer.replaySpilledBytesCount shouldBe 0L
+        writer.taskReplayMemoryUsed.get() should be > (3L * frameSize)
+        writer.taskReplayMemoryUsed.get() should be <= replayCapBytes
+
+        // Emit 5 more frames across shards 3..7: exceeds 256 KiB cap and spills excess to disk.
+        (3 until 8).foreach { p =>
+          val buf = Unpooled.directBuffer(frameSize, frameSize)
+          buf.writeBytes(template)
+          val msg = new DataMessage(0, 0, p, frameSize, buf, 0L)
+          buf.release()
+          writer.shards(p).send(msg)
+        }
+        writer.replaySpilledBytesCount should be > (4L * frameSize)
+        writer.taskReplayMemoryUsed.get() should be <= replayCapBytes
+
+        // Verify all 8 shards (both in-memory and spilled) replay intact to late readers.
+        val replayed = new AtomicInteger(0)
+        (0 until numPartitions).foreach { p =>
+          val client = bindMockClient(writer, p) { sent =>
+            val view = sent.duplicate()
+            while (view.isReadable) {
+              val frameLen = StreamingShuffleUtils.frameLength(view)
+              val decoded = StreamingShuffleMessage.decode(view.readSlice(frameLen))
+              decoded match {
+                case dm: DataMessage =>
+                  dm.dataSize shouldBe frameSize
+                  dm.getRecordData().getByte(10) shouldBe template(10)
+                  replayed.incrementAndGet()
+                case _ =>
+              }
+              decoded.release()
+            }
+          }
+          writer.transportServerHandler.handleMessage(
+            client, new CreditControlMessage(0, 0, p, 1))
+        }
+        eventually(Timeout(10.seconds)) {
+          replayed.get() shouldBe 8
+        }
+        // Once all 32 expected readers are connected, closing shards 0..7 flushes and trims all
+        // replayed 64 KiB data frames, leaving only the 24-byte unacked terminal control frames,
+        // and freeing that reclaimed budget for other shards before task completion resets to 0.
+        (0 until 8).foreach(p => writer.shards(p).close())
+        eventually(Timeout(10.seconds)) {
+          writer.taskReplayMemoryUsed.get() should be < 1024L
+        }
+      } finally {
+        context.markTaskCompleted(None)
+      }
+      writer.taskReplayMemoryUsed.get() shouldBe 0L
+    }
+  }
+
+  test("disabled writer replay memory limit (0) keeps frames in memory without spilling") {
+    val frameSize = 64 << 10
+    val conf = newConf()
+      .set(SHUFFLE_COMPRESS, false)
+      .set(STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY, 0L)
+      .set(STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, frameSize)
+    withSpark(new SparkContext("local", "disabled-replay-cap", conf)) { sc =>
+      val context = createTaskContext(sc.conf, 0)
+      val writer = newWriter(sc, context, numPartitions = 16)
+      try {
+        (0 until 4).foreach { p =>
+          val buf = Unpooled.directBuffer(frameSize, frameSize)
+          buf.writeZero(frameSize)
+          val msg = new DataMessage(0, 0, p, frameSize, buf, 0L)
+          buf.release()
+          writer.shards(p).send(msg)
+        }
+        writer.replaySpilledBytesCount shouldBe 0L
+        writer.taskReplayMemoryUsed.get() should be > (4L * frameSize)
+      } finally {
+        context.markTaskCompleted(None)
+      }
+      writer.taskReplayMemoryUsed.get() shouldBe 0L
     }
   }
 }

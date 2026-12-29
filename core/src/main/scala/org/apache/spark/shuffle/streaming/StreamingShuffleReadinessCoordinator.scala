@@ -214,7 +214,7 @@ private[spark] class StreamingShuffleReadinessCoordinator extends Logging {
     val targets: Seq[RpcEndpointRef] = synchronized {
       if (closed) Seq.empty else endpoints.values.toSeq
     }
-    logInfo(s"LocationPush send shuffle=$shuffleId " +
+    logDebug(s"LocationPush send shuffle=$shuffleId " +
       s"writers=${response.shuffleTaskLocations.size}/${response.numShuffleWriterTasks} " +
       s"targets=${targets.size}")
     if (targets.nonEmpty) {

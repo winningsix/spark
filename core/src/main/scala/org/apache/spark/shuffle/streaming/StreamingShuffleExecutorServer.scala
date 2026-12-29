@@ -219,7 +219,7 @@ private[streaming] class StreamingShuffleExecutorServer extends Logging {
 
   def close(): Unit = {
     val (_, submitted, completed, peakQueued) = outboundDispatcherStats
-    logInfo(
+    logDebug(
       s"Closing executor streaming-shuffle outbound dispatcher: threads=$outboundThreads " +
         s"submitted=$submitted completed=$completed peakQueued=$peakQueued")
     outboundPool.shutdownNow()

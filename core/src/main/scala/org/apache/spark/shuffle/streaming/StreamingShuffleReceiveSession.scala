@@ -24,7 +24,7 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{ShuffleLocationResponse, StreamingShuffleTaskLocation}
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.network.client.TransportClient
 import org.apache.spark.util.{ErrorNotifier, Utils}
 
@@ -148,7 +148,8 @@ private[streaming] final class StreamingShuffleReceiveSession(
     case _ =>
       finishDiscovery()
       if (!isClosed) {
-        logError(s"Receive discovery failed for shuffle $shuffleId", error)
+        logError(log"Receive discovery failed for shuffle ${MDC(LogKeys.SHUFFLE_ID, shuffleId)}",
+          error)
         errorNotifier.markError(error)
         onDrainReady()
       }

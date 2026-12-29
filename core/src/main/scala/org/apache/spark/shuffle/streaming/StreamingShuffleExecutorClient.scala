@@ -547,7 +547,7 @@ private[streaming] class StreamingShuffleExecutorClient extends Logging {
 
   def close(): Unit = {
     if (!closed.compareAndSet(false, true)) return
-    logInfo(
+    logDebug(
       s"Closing executor streaming-shuffle client: " +
         s"cumulativeCreditReleases=${cumulativeCreditReleases.get()} " +
         s"cumulativeCreditWrites=${cumulativeCreditWrites.get()} " +

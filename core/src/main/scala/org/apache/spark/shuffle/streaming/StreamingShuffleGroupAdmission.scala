@@ -207,7 +207,7 @@ private[spark] class StreamingShuffleGroupAdmission(
             preparedCounts.getOrElse((reader.stageId, reader.stageAttemptId), 0) == reader.numTasks
           }) {
           g.receivePrepared = true
-          logInfo(s"Ready-start shuffle group job=${g.descriptor.jobId} " +
+          logDebug(s"Ready-start shuffle group job=${g.descriptor.jobId} " +
             s"preparedReaderStages=${readers.size}")
         }
       }
@@ -224,7 +224,8 @@ private[spark] class StreamingShuffleGroupAdmission(
     }
 
   private def refreshLive(g: Group): Unit = {
-    val key = (g.slots.size, g.finished.size, g.managers.valuesIterator.map(_.numCompletedTasks).sum)
+    val key = (
+      g.slots.size, g.finished.size, g.managers.valuesIterator.map(_.numCompletedTasks).sum)
     if (key != g.liveKey) {
       g.liveCache = g.slots.filter { s =>
         !g.finished(s.stageId) && (!g.stage(s.stageId).reader ||
@@ -391,7 +392,7 @@ private[spark] class StreamingShuffleGroupAdmission(
           useTotalCapacity = requireComplete)
         if (requireComplete && g.admitted && !ordered.headOption.exists(m =>
             g.managers.contains(m.stageId)) && g.readyAt.exists(t => now - t < agingMs)) {
-          logInfo(s"Admitted sibling shuffle group job=${g.descriptor.jobId} " +
+          logDebug(s"Admitted sibling shuffle group job=${g.descriptor.jobId} " +
             s"before reservation delay with ${g.slots.size} available placements")
         }
         if (requireComplete && !g.admitted) {
@@ -553,7 +554,8 @@ private[spark] class StreamingShuffleGroupAdmission(
       } else {
         try {
           val outShuffle = g.managers.get(stageId).flatMap(_.taskSet.shuffleId)
-          val downstream = outShuffle.map(id => consumersByShuffle.getOrElse(id, Nil)).getOrElse(Nil)
+          val downstream =
+            outShuffle.map(id => consumersByShuffle.getOrElse(id, Nil)).getOrElse(Nil)
           if (downstream.isEmpty) 0 else 1 + downstream.iterator.map(depth).max
         } finally {
           visiting -= stageId
@@ -597,7 +599,8 @@ private[spark] class StreamingShuffleGroupAdmission(
     groups.toSeq.filter { g =>
       !g.failed && (g.slots.exists(_.executorId == executorId) ||
         // Completed producers can still own shuffle state needed by live readers or replay.
-        g.managers.values.exists(_.taskAttempts.iterator.flatten.exists(_.executorId == executorId)))
+        g.managers.values.exists(
+          _.taskAttempts.iterator.flatten.exists(_.executorId == executorId)))
     }.foreach(g => fail(g, s"Pipelined group lost participating executor $executorId"))
   }
 

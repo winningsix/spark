@@ -133,15 +133,6 @@ class StreamingShuffleWriter[K, V](
   }
   private val partitioner = streamingShuffleHandle.dependency.partitioner
   private val numPartitions = partitioner.numPartitions
-  // Replay history is stored independently by reducer shard, but the configuration is a budget
-  // for the whole writer task.  Applying it to every shard multiplies the effective limit by the
-  // partition count (for p52, 16 MiB silently becomes 832 MiB per map task).  Divide it here; an
-  // individual frame may exceed its shard's share briefly and is then spilled in full.
-  private val REPLAY_MAX_MEMORY_PER_SHARD = if (REPLAY_MAX_MEMORY <= 0) {
-    0L
-  } else {
-    math.max(1L, (REPLAY_MAX_MEMORY + numPartitions - 1L) / numPartitions)
-  }
   private val expectedReaderRoutes = streamingShuffleHandle.dependency match {
     case dependency: PipelinedShuffleDependency[_, _, _] =>
       val routes = dependency.expectedReaderRoutes
@@ -293,6 +284,12 @@ class StreamingShuffleWriter[K, V](
   private val wireBytesSent = new AtomicLong(0L)
   private val dataMessagesSent = new AtomicLong(0L)
   private val replaySpilledBytes = new AtomicLong(0L)
+  // Replay history is stored per reducer shard, while STREAMING_SHUFFLE_WRITER_REPLAY_MAX_MEMORY
+  // bounds the writer task as a whole. Track in-memory replay bytes in one shared atomic counter
+  // so high-partition shuffles (512-1024+) can use the task's available replay budget instead of
+  // spilling every frame against a tiny static REPLAY_MAX_MEMORY / numPartitions slice.
+  private[streaming] val taskReplayMemoryUsed = new AtomicLong(0L)
+  private[streaming] def replaySpilledBytesCount: Long = replaySpilledBytes.get()
   // Counts messages whose TransportClient write callback has not completed. In the relaxed
   // pipelined lifecycle this is the second half of the delivery barrier, after every shard's
   // reader-registration/send chain has completed. It preserves all network writes without
@@ -510,11 +507,13 @@ class StreamingShuffleWriter[K, V](
             .orTimeout(CONNECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .exceptionally {
               case _: TimeoutException =>
-                throw StreamingShuffleManager.streamingShuffleWriterConnectionTimeout(
+                val timeoutError = StreamingShuffleManager.streamingShuffleWriterConnectionTimeout(
                   streamingShuffleHandle.shuffleId,
                   shuffleWriterId,
                   id,
                   CONNECTION_TIMEOUT_MS)
+                errorNotifier.markError(timeoutError)
+                throw timeoutError
               case error =>
                 throw error
             }
@@ -916,8 +915,10 @@ class StreamingShuffleWriter[K, V](
                     s"writer $shuffleWriterId to ${target.getSocketAddress}", cause)
               } else {
                 logError(
-                  s"Streaming shuffle writer $shuffleWriterId failed to send an outbound body " +
-                    s"to ${target.getSocketAddress}: ${cause}", cause)
+                  log"Streaming shuffle writer ${MDC(LogKeys.SHUFFLE_WRITER_ID, shuffleWriterId)}" +
+                    log" failed to send an outbound body to " +
+                    log"${MDC(LogKeys.HOST_PORT, target.getSocketAddress)}: " +
+                    log"${MDC(LogKeys.MESSAGE, cause)}", cause)
                 errorNotifier.markError(cause)
               }
             }
@@ -1354,8 +1355,10 @@ class StreamingShuffleWriter[K, V](
         message.isInstanceOf[DataMessage],
         buf.retainedDuplicate(),
         releaseReplayResources)
+      val replayEntryBytes = replayEntry.length.toLong
       replayHistory += replayEntry
-      inMemoryReplayBytes += replayEntry.length
+      inMemoryReplayBytes += replayEntryBytes
+      taskReplayMemoryUsed.addAndGet(replayEntryBytes)
 
       if (message.isInstanceOf[DataMessage]) {
         pendingBatch += PendingSend(
@@ -1840,12 +1843,13 @@ class StreamingShuffleWriter[K, V](
     }
 
     private def spillReplayHistoryIfNeeded(): Unit = {
-      if (REPLAY_MAX_MEMORY_PER_SHARD <= 0 ||
-          inMemoryReplayBytes <= REPLAY_MAX_MEMORY_PER_SHARD) {
+      if (REPLAY_MAX_MEMORY <= 0 || taskReplayMemoryUsed.get() <= REPLAY_MAX_MEMORY) {
         return
       }
       val entries = replayHistory.iterator
-      while (inMemoryReplayBytes > REPLAY_MAX_MEMORY_PER_SHARD && entries.hasNext) {
+      while (inMemoryReplayBytes > 0L &&
+          taskReplayMemoryUsed.get() > REPLAY_MAX_MEMORY &&
+          entries.hasNext) {
         val entry = entries.next()
         if (entry.buffer != null) spillReplayEntry(entry)
       }
@@ -1868,9 +1872,7 @@ class StreamingShuffleWriter[K, V](
       }
       entry.fileOffset = replayFilePosition - length
       entry.fileLength = length
-      entry.buffer.release()
-      entry.buffer = null
-      inMemoryReplayBytes -= length
+      releaseReplayEntryBuffer(entry)
       replaySpilledBytes.addAndGet(length.toLong)
       // The encoded envelope copied above is now the durable replay representation.  Release the
       // original raw/compressed payload as well; otherwise a compressed DataMessage keeps its
@@ -1950,12 +1952,18 @@ class StreamingShuffleWriter[K, V](
       }
     }
 
-    private def releaseReplayEntryNow(entry: ReplayEntry): Unit = {
+    private def releaseReplayEntryBuffer(entry: ReplayEntry): Unit = {
       if (entry.buffer != null) {
-        inMemoryReplayBytes -= entry.buffer.readableBytes()
+        val bytes = entry.buffer.readableBytes().toLong
         entry.buffer.release()
         entry.buffer = null
+        inMemoryReplayBytes -= bytes
+        taskReplayMemoryUsed.addAndGet(-bytes)
       }
+    }
+
+    private def releaseReplayEntryNow(entry: ReplayEntry): Unit = {
+      releaseReplayEntryBuffer(entry)
       releaseReplayEntryResources(entry)
     }
 
@@ -2021,7 +2029,10 @@ class StreamingShuffleWriter[K, V](
       replayFilePath = null
       replayFileDir = null
       replayFilePosition = 0L
-      inMemoryReplayBytes = 0L
+      if (inMemoryReplayBytes != 0L) {
+        taskReplayMemoryUsed.addAndGet(-inMemoryReplayBytes)
+        inMemoryReplayBytes = 0L
+      }
     }
 
     def deferReplayBuffer(wireBuffer: ByteBuf, rawBuffer: ByteBuf): Unit = synchronized {
@@ -2489,6 +2500,9 @@ class StreamingShuffleWriter[K, V](
                 allRegisteredClientsAcked.get(10L, TimeUnit.MILLISECONDS)
               } catch {
                 case _: java.util.concurrent.TimeoutException =>
+                case e: java.util.concurrent.ExecutionException =>
+                  throwErrorIfExists()
+                  throw Option(e.getCause).getOrElse(e)
               }
             }
           }

@@ -1586,11 +1586,184 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
       }
     }
   }
+
+  test("short-circuited multi-partition LIMIT 0 and empty-build join allocate zero reader memory") {
+    SparkSession.getActiveSession.orElse(SparkSession.getDefaultSession).foreach(_.stop())
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    PipelinedShuffleSqlSuite.resetReaderStats()
+    val spark = SparkSession.builder()
+      .master("local[16]")
+      .appName("lazy-streaming-reader-sql-short-circuit")
+      .config("spark.shuffle.manager.incremental",
+        classOf[TrackingStreamingShuffleManager].getName)
+      .config("spark.shuffle.streaming.executorReceiveService.enabled", "false")
+      .config("spark.shuffle.streaming.sharedWriterServer.enabled", "true")
+      .config("spark.shuffle.streaming.sharedConnections.enabled", "true")
+      .config("spark.shuffle.streaming.writer.waitForTerminationAcks", "false")
+      .config("spark.shuffle.streaming.reader.waitForTerminationAcks", "false")
+      .config("spark.shuffle.streaming.writerReplayMaxMemory", "64m")
+      .config("spark.shuffle.streaming.readerMaxMemory", (64 << 20).toString)
+      .config("spark.memory.offHeap.enabled", "true")
+      .config("spark.memory.offHeap.size", "1g")
+      .config("spark.task.cpus", "0.25")
+      .config("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .config("spark.sql.adaptive.enabled", "false")
+      .config("spark.sql.codegen.wholeStage", "false")
+      .config("spark.sql.shuffle.partitions", "8")
+      .config("spark.ui.enabled", "false")
+      .getOrCreate()
+    try {
+      import spark.implicits._
+      val neverTrue = udf((v: Long) => v < 0L).asNondeterministic()
+
+      // Case 1: Empty-build BroadcastHashJoin over an 8-partition pipelined ShuffleExchangeExec.
+      // Non-codegen HashJoin.innerJoin short-circuits on EmptyHashedRelation without pulling
+      // streamIter.hasNext(), so all 8 StreamingShuffleReaders must stay completely idle.
+      PipelinedShuffleSqlSuite.resetReaderStats()
+      val probe = spark.range(0, 4000, 1, 4)
+        .select($"id", ($"id" % 256).as("k"))
+        .repartition(8, $"k")
+      val emptyBuild = spark.range(0, 32, 1, 2).filter(neverTrue($"id"))
+        .select($"id".as("k")).hint("BROADCAST")
+      val emptyJoined = probe.join(emptyBuild, "k")
+      assert(emptyJoined.collect().isEmpty)
+      assert(collect(emptyJoined.queryExecution.executedPlan) {
+        case s: ShuffleExchangeExec if s.pipelined => s
+      }.size === 1)
+      assert(PipelinedShuffleSqlSuite.readersCreated.get() === 8)
+      assert(PipelinedShuffleSqlSuite.readersStarted.get() === 0)
+      assert(PipelinedShuffleSqlSuite.peakReaderMemoryBytes.get() === 0L)
+      assert(PipelinedShuffleSqlSuite.totalReaderConnections.get() === 0)
+
+      // Case 2: Physical LocalLimitExec(0) above an 8-partition pipelined ShuffleExchangeExec.
+      PipelinedShuffleSqlSuite.resetReaderStats()
+      val exchangedPlan = probe.queryExecution.executedPlan
+      val limitZeroRows = org.apache.spark.sql.execution.LocalLimitExec(0, exchangedPlan)
+        .executeCollect()
+      assert(limitZeroRows.isEmpty)
+      assert(PipelinedShuffleSqlSuite.readersCreated.get() === 8)
+      assert(PipelinedShuffleSqlSuite.readersStarted.get() === 0)
+      assert(PipelinedShuffleSqlSuite.peakReaderMemoryBytes.get() === 0L)
+      assert(PipelinedShuffleSqlSuite.totalReaderConnections.get() === 0)
+
+      // Case 3: ShuffledHashJoin aborted during build(buildIter) before probe streamIter.hasNext()
+      // is ever pulled. Build uses a regular (non-pipelined) exchange with 256 distinct keys so
+      // every hash bucket 0..7 is non-empty and fails inside build(buildIter) before probing.
+      PipelinedShuffleSqlSuite.resetReaderStats()
+      spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      try {
+        val baseBuild = spark.range(0, 256, 1, 2)
+          .select($"id".as("k"), $"id".as("b"))
+          .hint("SHUFFLE_HASH")
+        val plannedShj = probe.join(baseBuild, "k").queryExecution.executedPlan
+        val shjAbortPlan = plannedShj.transformUp {
+          case shj: org.apache.spark.sql.execution.joins.ShuffledHashJoinExec =>
+            val probeShuffle = collect(shj.left) {
+              case s: ShuffleExchangeExec if s.pipelined => s
+            }.head
+            PipelinedShuffleSqlSuite.trackedShuffleId = Some(probeShuffle.shuffleId)
+            val divZero = org.apache.spark.sql.catalyst.expressions.IntegralDivide(
+              shj.right.output.last,
+              org.apache.spark.sql.catalyst.expressions.Literal(0L),
+              org.apache.spark.sql.catalyst.expressions.EvalMode.ANSI)
+            val cond = org.apache.spark.sql.catalyst.expressions.GreaterThan(
+              divZero,
+              org.apache.spark.sql.catalyst.expressions.Literal(-1L))
+            shj.copy(right = org.apache.spark.sql.execution.FilterExec(cond, shj.right))
+        }
+        intercept[Exception] {
+          shjAbortPlan.executeCollect()
+        }
+        assert(PipelinedShuffleSqlSuite.readersCreated.get() === 8)
+        assert(PipelinedShuffleSqlSuite.readersStarted.get() === 0)
+        assert(PipelinedShuffleSqlSuite.peakReaderMemoryBytes.get() === 0L)
+        assert(PipelinedShuffleSqlSuite.totalReaderConnections.get() === 0)
+      } finally {
+        spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "10m")
+      }
+
+      // Case 4: Normal non-empty execution starts all 9 readers (8 probe + 1 SinglePartition
+      // global count), acquires memory, and reads 100%.
+      PipelinedShuffleSqlSuite.resetReaderStats()
+      val nonEmptyBuild = spark.range(0, 256, 1, 2).select($"id".as("k")).hint("BROADCAST")
+      val fullJoined = probe.join(nonEmptyBuild, "k")
+      assert(fullJoined.count() === 4000L)
+      assert(PipelinedShuffleSqlSuite.readersCreated.get() === 9)
+      assert(PipelinedShuffleSqlSuite.readersStarted.get() === 9)
+      assert(PipelinedShuffleSqlSuite.peakReaderMemoryBytes.get() === (64L << 20))
+      assert(PipelinedShuffleSqlSuite.totalReaderConnections.get() > 0)
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+}
+
+private[exchange] class TrackingStreamingShuffleManager
+  extends org.apache.spark.shuffle.streaming.StreamingShuffleManager {
+
+  override def getReader[K, C](
+      handle: org.apache.spark.shuffle.ShuffleHandle,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int,
+      context: org.apache.spark.TaskContext,
+      metrics: org.apache.spark.shuffle.ShuffleReadMetricsReporter)
+      : org.apache.spark.shuffle.ShuffleReader[K, C] = {
+    val reader = super.getReader[K, C](
+      handle, startMapIndex, endMapIndex, startPartition, endPartition, context, metrics)
+    if (PipelinedShuffleSqlSuite.trackedShuffleId.forall(_ == handle.shuffleId)) {
+      PipelinedShuffleSqlSuite.readersCreated.incrementAndGet()
+      // Registered after StreamingShuffleReader's own listener, so LIFO completion order runs this
+      // observer BEFORE cleanupResources() frees memoryConsumer or closes clientMap!
+      context.addTaskCompletionListener[Unit] { _ =>
+        val streamingReader =
+          reader.asInstanceOf[org.apache.spark.shuffle.streaming.StreamingShuffleReader[K, C]]
+        val memField = streamingReader.getClass.getDeclaredFields
+          .find(f => f.getName == "memoryConsumer" || f.getName.endsWith("$$memoryConsumer")).get
+        memField.setAccessible(true)
+        val used = memField.get(streamingReader)
+          .asInstanceOf[org.apache.spark.memory.MemoryConsumer].getUsed()
+        PipelinedShuffleSqlSuite.peakReaderMemoryBytes.accumulateAndGet(used, Math.max)
+        val startedField = streamingReader.getClass.getDeclaredFields
+          .find(f => f.getName == "discoveryStarted" ||
+            f.getName.endsWith("$$discoveryStarted")).get
+        startedField.setAccessible(true)
+        val started = startedField.get(streamingReader)
+          .asInstanceOf[java.util.concurrent.atomic.AtomicBoolean].get()
+        if (started) {
+          PipelinedShuffleSqlSuite.readersStarted.incrementAndGet()
+        }
+        val conns = streamingReader.getClass.getMethods
+          .find(_.getName.endsWith("clientMap")).get
+          .invoke(streamingReader)
+          .asInstanceOf[java.util.concurrent.ConcurrentHashMap[_, _]].size()
+        PipelinedShuffleSqlSuite.totalReaderConnections.addAndGet(conns)
+      }
+    }
+    reader
+  }
 }
 
 private object PipelinedShuffleSqlSuite {
   @volatile var started = new CountDownLatch(1)
   @volatile var release = new CountDownLatch(1)
+  @volatile var trackedShuffleId: Option[Int] = None
+  val readersCreated = new java.util.concurrent.atomic.AtomicInteger(0)
+  val readersStarted = new java.util.concurrent.atomic.AtomicInteger(0)
+  val peakReaderMemoryBytes = new java.util.concurrent.atomic.AtomicLong(0L)
+  val totalReaderConnections = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  def resetReaderStats(): Unit = {
+    trackedShuffleId = None
+    readersCreated.set(0)
+    readersStarted.set(0)
+    peakReaderMemoryBytes.set(0L)
+    totalReaderConnections.set(0)
+  }
 
   def waitForRelease(id: Long): Long = {
     started.countDown()
