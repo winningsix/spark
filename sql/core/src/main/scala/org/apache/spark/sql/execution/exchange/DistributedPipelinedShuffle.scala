@@ -41,6 +41,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveS
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
 import org.apache.spark.sql.execution.joins.{
   BaseJoinExec,
   BroadcastHashJoinExec,
@@ -59,7 +60,7 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
 
   private def hasUnpipelinedShuffle(plan: SparkPlan): Boolean = {
     existsWithSubqueries(plan) {
-      case s: ShuffleExchangeExec => !s.pipelined
+      case Shuffle(s) => !isPipelined(s)
       case _ => false
     }
   }
@@ -72,8 +73,6 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
         "command execution is not supported"
       case p if p.subqueries.nonEmpty =>
         "plan contains subqueries"
-      case _: ReusedExchangeExec =>
-        "plan contains a reused exchange"
     }
   }
 
@@ -108,14 +107,16 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
     }
     val consumer = consumerInput(candidatePlan)
     val groupResult = if (exists(candidatePlan)(_.isInstanceOf[BaseJoinExec])) {
-      probeGroup(consumer, collect(candidatePlan) { case s: ShuffleExchangeExec => s.id })
+      probeGroup(consumer, collect(candidatePlan) { case Shuffle(s) => s.id })
     } else {
       singleSourceGroup(consumer)
     }
     val group = groupResult match {
       case Right(exchanges) => exchanges
       case Left(reason) =>
-        logSkip(reason)
+        logSkip(if (exists(plan)(_.isInstanceOf[ReusedExchangeExec])) {
+          "plan contains a reused exchange"
+        } else reason)
         return plan
     }
 
@@ -160,6 +161,18 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       logSkip(r)
       return plan
     }
+    // Unlike AQE, this rule cannot materialize a blocking boundary within the group.
+    val ids = group.iterator.map(_.id).toSet
+    val policy = PipelinedExchangePlacementPolicy.effectivePolicy(plan.session.sessionState, conf)
+    if (policy.selectSubgroupBarrierIds(ids, plan, isAdaptive = false, conf).exists(ids) ||
+        !group.forall(s => policy.canPipelineExchange(s, plan, isAdaptive = false, conf))) {
+      logSkip("exchange placement policy requires a blocking shuffle")
+      return plan
+    }
+    if (plan.exists(PipelinedShuffleEligibility.unsupportedShuffle)) {
+      logSkip("plan contains a reused exchange or unsupported shuffle implementation")
+      return plan
+    }
     plan.foreach {
       case f: FileSourceScanExec if f.bucketedScan && f.outputOrdering.nonEmpty =>
         // An insert can refresh the index with a second sorted file in the same bucket.
@@ -168,7 +181,7 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       case _ =>
     }
     group.foreach(s => s.setTagValue(candidate, s.id))
-    PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
+    PipelinedShuffleResultExec(plan, ids)
   }
 }
 
@@ -194,7 +207,7 @@ private[sql] object DistributedPipelinedShuffle {
   // Get the producer task count without executing joins (which could start broadcast jobs).
   // Ordinary exchanges cut the stage. A shuffled join zips two equally partitioned RDDs.
   private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
-    case s: ShuffleExchangeExec => Some(s.outputPartitioning.numPartitions)
+    case Shuffle(s) => Some(s.outputPartitioning.numPartitions)
     case r: RangeExec => Some(r.outputPartitioning.numPartitions)
     // Sizing must not cache a listing or set driver metrics on the scan that may run ordinarily.
     case f: FileSourceScanExec => f.copy().staticNumPartitions
@@ -210,18 +223,18 @@ private[sql] object DistributedPipelinedShuffle {
     case _ => None
   }
 
-  private def exchange(plan: SparkPlan): Option[ShuffleExchangeExec] = boundary(plan) match {
-    case s: ShuffleExchangeExec => Some(s)
+  private def exchange(plan: SparkPlan): Option[ShuffleExchangeLike] = boundary(plan) match {
+    case Shuffle(s) => Some(s)
     case _ => None
   }
 
-  private def sortedInput(plan: SparkPlan): Option[ShuffleExchangeExec] = plan match {
+  private def sortedInput(plan: SparkPlan): Option[ShuffleExchangeLike] = plan match {
     case s: SortExec if !s.global => exchange(s.child)
     case _: WholeStageCodegenExec | _: InputAdapter => sortedInput(plan.children.head)
     case _ => None
   }
 
-  private def probe(input: SparkPlan): Option[ShuffleExchangeExec] = boundary(input) match {
+  private def probe(input: SparkPlan): Option[ShuffleExchangeLike] = boundary(input) match {
     case j: BroadcastHashJoinExec if j.joinType == Inner ||
         (j.joinType == LeftOuter && j.buildSide == BuildRight) ||
         (j.joinType == RightOuter && j.buildSide == BuildLeft) =>
@@ -233,9 +246,9 @@ private[sql] object DistributedPipelinedShuffle {
       // An outer join drains the preserved probe even when the build partition is empty.
       // An inner hash join may skip the probe and leave its pipelined writer blocked.
       (j.joinType, j.buildSide) match {
-        case (LeftOuter, BuildRight) if boundary(j.right).isInstanceOf[ShuffleExchangeExec] =>
+        case (LeftOuter, BuildRight) if Shuffle.unapply(boundary(j.right)).isDefined =>
           exchange(j.left)
-        case (RightOuter, BuildLeft) if boundary(j.left).isInstanceOf[ShuffleExchangeExec] =>
+        case (RightOuter, BuildLeft) if Shuffle.unapply(boundary(j.left)).isDefined =>
           exchange(j.right)
         case _ => None
       }
@@ -248,9 +261,9 @@ private[sql] object DistributedPipelinedShuffle {
 
   private def probeGroup(
       consumer: SparkPlan,
-      exchangeIds: Seq[Int]): Either[String, List[ShuffleExchangeExec]] = {
+      exchangeIds: Seq[Int]): Either[String, List[ShuffleExchangeLike]] = {
     probe(consumer) match {
-      case Some(s) if s.pipelined =>
+      case Some(s) if isPipelined(s) =>
         Left("plan already contains a pipelined shuffle")
       case Some(s) if !s.outputPartitioning.isInstanceOf[HashPartitioning] =>
         val partName = s.outputPartitioning.getClass.getSimpleName.stripSuffix("$")
@@ -268,14 +281,14 @@ private[sql] object DistributedPipelinedShuffle {
   @tailrec
   private def singleSourceGroup(
       plan: SparkPlan,
-      downstream: List[ShuffleExchangeExec] = Nil): Either[String, List[ShuffleExchangeExec]] = {
+      downstream: List[ShuffleExchangeLike] = Nil): Either[String, List[ShuffleExchangeLike]] = {
     boundary(plan) match {
-      case s: ShuffleExchangeExec if !s.pipelined &&
+      case Shuffle(s) if !isPipelined(s) &&
           s.outputPartitioning.isInstanceOf[HashPartitioning] =>
         singleSourceGroup(s.child, s :: downstream)
-      case s: ShuffleExchangeExec if s.pipelined =>
+      case Shuffle(s) if isPipelined(s) =>
         Left("plan already contains a pipelined shuffle")
-      case s: ShuffleExchangeExec =>
+      case Shuffle(s) =>
         val partName = s.outputPartitioning.getClass.getSimpleName.stripSuffix("$")
         Left(s"unsupported shuffle partitioning $partName")
       case _: RangeExec | _: FileSourceScanExec if downstream.nonEmpty =>
@@ -309,7 +322,7 @@ private[sql] object DistributedPipelinedShuffle {
     // Only the full-input plan needs the empty-build shortcut for a pipelined probe.
     selected.foreach {
       case j: BroadcastHashJoinExec if j.joinType == Inner =>
-        probe(j).filter(_.pipelined).foreach { s =>
+        probe(j).filter(isPipelined).foreach { s =>
           j.setTagValue(pipelinedProbe, s.outputPartitioning.numPartitions)
         }
       case _ =>

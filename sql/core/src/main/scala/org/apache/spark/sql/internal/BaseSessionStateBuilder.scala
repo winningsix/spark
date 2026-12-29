@@ -419,7 +419,11 @@ abstract class BaseSessionStateBuilder(
       extensions.buildQueryStagePrepRules(session),
       extensions.buildRuntimeOptimizerRules(session),
       extensions.buildQueryStageOptimizerRules(session),
-      extensions.buildQueryPostPlannerStrategyRules(session))
+      extensions.buildQueryPostPlannerStrategyRules(session),
+      extensions.buildResultStageOptimizerRules(session),
+      extensions.buildPhysicalPreparationRules(session),
+      extensions.buildPipelinedExchangePlacementPolicy(session),
+      extensions.buildQueryStageSchedulingPolicies(session))
   }
 
   protected def planNormalizationRules: Seq[Rule[LogicalPlan]] = {

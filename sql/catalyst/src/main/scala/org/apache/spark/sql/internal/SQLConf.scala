@@ -1801,6 +1801,51 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val ADAPTIVE_BUILD_FIRST_STAGE_SCHEDULING_ENABLED =
+    buildConf("spark.sql.adaptive.stageScheduling.buildFirst.enabled")
+      .internal()
+      .doc("When true, adaptive query execution defers shuffled join probe exchanges behind " +
+        "their build-side exchanges through QueryStageSchedulingPolicy so empty-build pruning, " +
+        "dynamic broadcast conversion, and runtime skew inspection occur before probe launch.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.selectiveCostGate.enabled")
+      .internal()
+      .doc("When true, selective cost gating keeps small shuffle stages blocking for " +
+        "CoalesceShufflePartitions, keeps skewed join inputs blocking for OptimizeSkewedJoin, " +
+        "cuts build inputs when build-first scheduling is enabled, and skips pipelining pure " +
+        "write sinks, standalone blocking sorts, and high-fan-out partition counts.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val PIPELINED_SHUFFLE_MIN_STAGE_SIZE_IN_BYTES =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.minStageSizeInBytes")
+      .internal()
+      .doc("Minimum estimated input size in bytes for a multi-partition shuffle stage to use " +
+        "pipelined execution when selective cost gating and partition coalescing are enabled. " +
+        "Smaller stages remain blocking so CoalesceShufflePartitions can coalesce them.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefaultString("64MB")
+
+  val PIPELINED_SHUFFLE_MAX_PARTITION_TO_SLOT_RATIO =
+    buildConf("spark.sql.adaptive.pipelinedShuffle.maxPartitionToSlotRatio")
+      .internal()
+      .doc("Maximum ratio of shuffle partitions to concurrent task slots allowed when " +
+        "selective pipelined shuffle cost gating is enabled.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .intConf
+      .checkValue(_ >= 1, "must be at least 1")
+      .createWithDefault(4)
+
   val ADAPTIVE_EXECUTION_ENABLED_IN_STATELESS_STREAMING =
     buildConf("spark.sql.adaptive.streaming.stateless.enabled")
       .internal()
