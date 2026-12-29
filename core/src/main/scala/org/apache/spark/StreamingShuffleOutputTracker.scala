@@ -350,7 +350,9 @@ private[spark] class StreamingShuffleOutputTrackerMaster(conf: SparkConf)
         }
       }
     } catch {
-      case NonFatal(e) => logWarning(s"Writer-location push for shuffle $shuffleId failed", e)
+      case NonFatal(e) =>
+        logWarning(
+          log"Writer-location push for shuffle ${MDC(LogKeys.SHUFFLE_ID, shuffleId)} failed", e)
     }
   }
 

@@ -390,7 +390,7 @@ private[streaming] class StreamingShufflePreparedReceiveDiscovery(
           pendingImmediateRefresh.remove(session.shuffleId)
           deliver(session.shuffleId, () => {
             val r = snapshotProvider(session.shuffleId)
-            logInfo(s"LocationPush refresh shuffle=${session.shuffleId} " +
+            logDebug(s"LocationPush refresh shuffle=${session.shuffleId} " +
               s"writers=${r.map(_.shuffleTaskLocations.size).getOrElse(-1)}")
             r
           })
@@ -408,7 +408,7 @@ private[streaming] class StreamingShufflePreparedReceiveDiscovery(
       executor.execute(() => {
         pushedDeliveries.incrementAndGet()
         val n = Option(sessions.get(shuffleId)).map(_.size()).getOrElse(0)
-        logInfo(s"LocationPush recv shuffle=$shuffleId " +
+        logDebug(s"LocationPush recv shuffle=$shuffleId " +
           s"writers=${snapshot.shuffleTaskLocations.size}/${snapshot.numShuffleWriterTasks} " +
           s"sessions=$n")
         deliver(shuffleId, () => Some(snapshot))
@@ -465,12 +465,12 @@ private[streaming] class StreamingShufflePreparedReceiveDiscovery(
   def close(): Unit = {
     if (closed.compareAndSet(false, true)) {
       executor.shutdownNow()
-      logInfo(
+      logDebug(
         s"Closing prepared shuffle discovery: activeSessions=${activeSessions.get()} " +
           s"peakActiveSessions=${peakActiveSessions.get()} " +
           s"snapshotRequests=${snapshotRequests.get()} " +
           s"snapshotDeliveries=${snapshotDeliveries.get()} " +
-            s"pushedDeliveries=${pushedDeliveries.get()}")
+          s"pushedDeliveries=${pushedDeliveries.get()}")
       sessions.clear()
       activeSessions.set(0)
     }
@@ -492,7 +492,8 @@ private[streaming] class StreamingShufflePreparedReceiveSession(
   private val drainReadyBytes =
     if (conf.contains(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES.key)) {
       conf.get(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES)
-    } else if (conf.getBoolean("spark.shuffle.streaming.groupAdmission.readyStart.enabled", false)) {
+    } else if (conf.getBoolean(
+        "spark.shuffle.streaming.groupAdmission.readyStart.enabled", false)) {
       1048576L
     } else {
       conf.get(STREAMING_SHUFFLE_PREPARED_INBOX_READY_BYTES)

@@ -28,7 +28,11 @@ import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
-import org.apache.spark.internal.config.SHUFFLE_MANAGER_INCREMENTAL
+import org.apache.spark.internal.config.{SHUFFLE_MANAGER_INCREMENTAL,
+  STREAMING_SHUFFLE_READER_MAX_MEMORY,
+  STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED,
+  STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED,
+  STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager, UnifiedMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.TransportClient
@@ -561,14 +565,22 @@ class StreamingShuffleReaderSuite
   test("iterator terminates when discovery reports a zero-writer shuffle") {
     val queue = new LinkedBlockingQueue[StreamingShuffleMessage]()
     var checked = 0
-    val it = factory.create[Int, Int](
+    var firstPullCalls = 0
+    val it = factory.createWithStartup[Int, Int](
       queue,
       handleTerminationMessage = _ => false,
       handleDataMessage = _ => Iterator.empty,
       checkTaskFailure = () => checked += 1,
-      inputExhausted = () => true)
+      inputExhausted = () => true,
+      repairIdleCreditWindows = () => (),
+      recordQueueWaitNanos = _ => (),
+      onFirstPull = () => firstPullCalls += 1)
 
+    firstPullCalls shouldBe 0
     it.hasNext shouldBe false
+    firstPullCalls shouldBe 1
+    it.hasNext shouldBe false
+    firstPullCalls shouldBe 1
     checked shouldBe 1
     queue shouldBe empty
   }
@@ -664,5 +676,166 @@ class StreamingShuffleReaderSuite
       condition = "INTERNAL_ERROR",
       parameters = Map("message" -> ("Streaming shuffle 0 must be read one reduce partition at a " +
         "time, but got reduce partitions [0, 2)")))
+  }
+
+  test("reader defers discovery, memory reservation, and connections until first hasNext") {
+    val conf = newConf()
+      .set(STREAMING_SHUFFLE_READER_MAX_MEMORY, 128 << 20)
+      .set(STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED, true)
+      .set(STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED, true)
+      .set(STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS, false)
+    withSpark(new SparkContext("local[2]", "lazy-reader-startup", conf)) { sc =>
+      val numReduces = 64
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      tracker.registerShuffle(shuffleId = 41, numMaps = 1, numReduces = numReduces, jobId = 0)
+      val rdd = sc.parallelize(Seq.empty[(Int, Int)], numSlices = 1)
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(numReduces))
+      val handle = new StreamingShuffleHandle(41, dep)
+      val manager = SparkEnv.get.pipelinedShuffleManager.asInstanceOf[StreamingShuffleManager]
+      val writerCtx = createTaskContext(sc.conf, 0)
+      val writer = manager.getWriter[Int, Int](handle, 0L, writerCtx, null)
+        .asInstanceOf[StreamingShuffleWriter[Int, Int]]
+
+      val readerContexts = Array.tabulate(numReduces)(i => createTaskContext(sc.conf, i))
+      try {
+        writer.write(Iterator((0, 100), (1, 200)))
+
+        // Construct all 64 readers and call read() (as ShuffledRowRDD.compute does) without
+        // pulling hasNext() (as happens under LIMIT 0 or empty-build short-circuit).
+        val readersAndIterators = Array.tabulate(numReduces) { i =>
+          val r = manager.getReader[Int, Int](handle, 0, 1, i, i + 1, readerContexts(i), null)
+            .asInstanceOf[StreamingShuffleReader[Int, Int]]
+          val it = r.read()
+          (r, it)
+        }
+
+        // Zero discovery threads, zero execution memory, and zero client connections while unread!
+        readersAndIterators.foreach { case (r, _) =>
+          r.isDiscoveryStarted shouldBe false
+          r.isTaskDiscoveryExecutorInitialized shouldBe false
+          r.isClientCreationExecutorInitialized shouldBe false
+          r.memoryUsedBytes shouldBe 0L
+          r.clientMap.size() shouldBe 0
+        }
+
+        // Pulling partition 0 and partition 1 lazily starts only those two readers and reads data.
+        val rows0 = readersAndIterators(0)._2.map(p => (p._1, p._2)).toSeq
+        val rows1 = readersAndIterators(1)._2.map(p => (p._1, p._2)).toSeq
+        rows0 shouldBe Seq((0, 100))
+        rows1 shouldBe Seq((1, 200))
+        readersAndIterators(0)._1.isDiscoveryStarted shouldBe true
+        readersAndIterators(0)._1.memoryUsedBytes shouldBe (128L << 20)
+        readersAndIterators(0)._1.clientMap.size() shouldBe 1
+
+        // All remaining 62 short-circuited partitions stay at 0 memory and 0 connections, and
+        // clean up idempotently on task completion.
+        (2 until numReduces).foreach { i =>
+          val r = readersAndIterators(i)._1
+          r.isDiscoveryStarted shouldBe false
+          r.isTaskDiscoveryExecutorInitialized shouldBe false
+          r.memoryUsedBytes shouldBe 0L
+          r.clientMap.size() shouldBe 0
+          readerContexts(i).markTaskCompleted(None)
+          r.cleanupResources()
+          r.isTaskDiscoveryExecutorInitialized shouldBe false
+          r.memoryUsedBytes shouldBe 0L
+        }
+      } finally {
+        readerContexts.foreach(_.markTaskCompleted(None))
+        writerCtx.markTaskCompleted(None)
+      }
+    }
+  }
+
+  Seq("healthy", "interrupted", "failed", "completed", "sessionClosed", "stopped").foreach {
+    state =>
+    test(s"ensureStarted respects reader lifecycle state ($state)") {
+      val conf = newConf().set(STREAMING_SHUFFLE_READER_MAX_MEMORY, 64 << 20)
+      withSpark(new SparkContext("local", s"pre-read-$state", conf)) { sc =>
+        val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+          .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+        tracker.registerShuffle(shuffleId = 42, numMaps = 1, numReduces = 1, jobId = 0)
+        val rdd = sc.parallelize(Seq.empty[(Int, Int)], numSlices = 1)
+        val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+        val handle = new StreamingShuffleHandle(42, dep)
+        val writerCtx = createTaskContext(sc.conf, 0)
+        val writer = new StreamingShuffleWriter[Int, Int](handle, 0L, writerCtx)
+        val baseReaderCtx = createTaskContext(sc.conf, 0)
+        var markCompletedEarly = false
+        val readerCtx: TaskContext = if (state == "completed") {
+          new TaskContextImpl(
+            stageId = 0,
+            stageAttemptNumber = 0,
+            partitionId = 0,
+            taskAttemptId = 99L,
+            attemptNumber = 0,
+            numPartitions = 1,
+            taskMemoryManager = baseReaderCtx.taskMemoryManager,
+            localProperties = {
+              val p = new Properties()
+              p.setProperty(QUERY_ID_PROPERTY_KEY, "test-query-id")
+              p
+            },
+            metricsSystem = mock[MetricsSystem],
+            cpuAmount = 1) {
+            override def isCompleted(): Boolean = markCompletedEarly || super.isCompleted()
+          }
+        } else {
+          baseReaderCtx
+        }
+
+        try {
+          val reader = new StreamingShuffleReader[Int, Int](handle, readerCtx, 0)
+          val it = reader.read()
+          state match {
+            case "healthy" =>
+            case "interrupted" =>
+              baseReaderCtx.markInterrupted("cancelled before first pull")
+            case "failed" =>
+              baseReaderCtx.markTaskFailed(new SparkException("failed before first pull"))
+            case "completed" =>
+              markCompletedEarly = true
+            case "sessionClosed" =>
+              val sessionField = classOf[StreamingShuffleReader[_, _]].getDeclaredFields
+                .find(f => f.getName == "receiveSession" || f.getName.endsWith("$$receiveSession"))
+                .get
+              sessionField.setAccessible(true)
+              sessionField.get(reader).asInstanceOf[StreamingShuffleReceiveSession].close()
+            case "stopped" =>
+              val stopField = classOf[StreamingShuffleReader[_, _]].getDeclaredFields.find { f =>
+                f.getName == "taskDiscoveryShouldStop" ||
+                  f.getName.endsWith("$$taskDiscoveryShouldStop")
+              }.get
+              stopField.setAccessible(true)
+              stopField.setBoolean(reader, true)
+          }
+
+          reader.ensureStarted()
+          if (state == "healthy") {
+            reader.isDiscoveryStarted shouldBe true
+            reader.memoryUsedBytes shouldBe (64L << 20)
+          } else {
+            if (state == "interrupted" || state == "failed") {
+              intercept[Exception] { it.hasNext }
+            }
+            reader.isDiscoveryStarted shouldBe false
+            reader.isTaskDiscoveryExecutorInitialized shouldBe false
+            reader.isClientCreationExecutorInitialized shouldBe false
+            reader.memoryUsedBytes shouldBe 0L
+            reader.clientMap.size() shouldBe 0
+            writer.shards(0).hasClient shouldBe false
+          }
+        } finally {
+          baseReaderCtx.markTaskCompleted(None)
+          readerCtx match {
+            case impl: TaskContextImpl if impl ne baseReaderCtx => impl.markTaskCompleted(None)
+            case _ =>
+          }
+          writerCtx.markTaskFailed(new RuntimeException("cleanup"))
+          writerCtx.markTaskCompleted(None)
+        }
+      }
+    }
   }
 }

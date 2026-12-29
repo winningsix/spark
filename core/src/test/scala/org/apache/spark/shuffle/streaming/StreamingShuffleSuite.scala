@@ -160,7 +160,8 @@ class StreamingShuffleSuite
       sc: SparkContext,
       mappers: Int,
       reducers: Int,
-      readerTaskPartitionOffset: Int = 0) {
+      readerTaskPartitionOffset: Int = 0,
+      eagerStartReaders: Boolean = true) {
     assert(SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager])
     assert(SparkEnv.get.streamingShuffleOutputTracker.isDefined)
     SparkEnv.get.streamingShuffleOutputTracker.get
@@ -198,7 +199,7 @@ class StreamingShuffleSuite
     }
     val readers: Array[StreamingShuffleReader[T, T]] = Array.tabulate(reducers) { i =>
       val taskContext = createTaskContext(sc.conf, i + readerTaskPartitionOffset)
-      new StreamingShuffleReader[T, T](handle, taskContext, reducePartitionId = i) {
+      val reader = new StreamingShuffleReader[T, T](handle, taskContext, reducePartitionId = i) {
         override def read(): Iterator[Product2[T, T]] = {
 
           val it = super.read()
@@ -236,6 +237,10 @@ class StreamingShuffleSuite
           }
         }
       }
+      if (eagerStartReaders) {
+        reader.ensureStarted()
+      }
+      reader
     }
 
     def write(writerId: Int, data: Iterator[(T, T)]): Future[Any] = {
@@ -560,6 +565,7 @@ class StreamingShuffleSuite
         checkTestError(
           intercept[SparkException] {
             val it = Iterator((1, 1), (2, 2))
+            reader.ensureStarted()
             reader.read()
             writer.write(it)
 
@@ -889,6 +895,7 @@ class StreamingShuffleSuite
         new StreamingShuffleHandle(shuffleId, shuffleDep),
         context
       )
+      reader.ensureStarted()
       eventually(Timeout(10.seconds)) {
         future.isCompleted shouldBe true
       }
@@ -1071,7 +1078,7 @@ class StreamingShuffleSuite
       new MockStreamingShuffleReader[Int, Int](
         new StreamingShuffleHandle(shuffleId, shuffleDep),
         context
-      )
+      ).ensureStarted()
 
       checkTestError(intercept[SparkException] {
         ThreadUtils.awaitResult(future, 10.seconds)
@@ -1173,6 +1180,7 @@ class StreamingShuffleSuite
         clientHandler = Some(clientHandler),
         errorNotifier = sharedErrorNotifier
       )
+      reader.ensureStarted()
 
       eventually(Timeout(1.minute)) {
         reader.clientMap.size should be(1)
@@ -1234,6 +1242,7 @@ class StreamingShuffleSuite
         clientHandler = Some(clientHandler),
         errorNotifier = sharedErrorNotifier
       )
+      reader.ensureStarted()
 
       eventually(Timeout(1.minute)) {
         reader.clientMap.size should be(1)
@@ -1773,7 +1782,7 @@ class StreamingShuffleSuite
       new MockStreamingShuffleReader[Int, Int](
         new StreamingShuffleHandle(shuffleId, shuffleDep),
         writerContext
-      )
+      ).ensureStarted()
 
       // write() should surface the error via throwErrorIfExists() in the ack-wait loop.
       val writeError = intercept[Exception] {
@@ -1801,6 +1810,31 @@ class StreamingShuffleSuite
       val lastSeq = g.writers(0).shards(0).lastSentSequenceNum.get()
       assert(lastSeq >= 1, s"Expected at least one message sent, got seqNum $lastSeq")
       assert(await(g.read(0)._2) == (0 until 10).map(i => (i, i)).toSet)
+    }
+  }
+
+  test("lazy reader group opens connections only for partitions whose iterators are pulled") {
+    withSpark(new SparkContext("local", "StreamingShuffleSuite",
+        sparkConf.set("spark.shuffle.streaming.writer.waitForTerminationAcks", "false"))) { sc =>
+      val g = new ShuffleGroup[Int](sc, mappers = 1, reducers = 2, eagerStartReaders = false)
+      val writeDone = g.write(0, Iterator((0, 10), (1, 20)))
+      await(writeDone)
+
+      val unusedIterator = g.readers(1).read()
+      unusedIterator should not be null
+      g.readers(0).isDiscoveryStarted shouldBe false
+      g.readers(1).isDiscoveryStarted shouldBe false
+      g.readers(0).memoryUsedBytes shouldBe 0L
+      g.readers(1).memoryUsedBytes shouldBe 0L
+      g.readers(0).clientMap.size() shouldBe 0
+      g.readers(1).clientMap.size() shouldBe 0
+
+      await(g.read(0)._2) shouldBe Set((0, 10))
+      g.readers(0).isDiscoveryStarted shouldBe true
+      g.readers(1).isDiscoveryStarted shouldBe false
+      g.readers(1).memoryUsedBytes shouldBe 0L
+      g.readers(1).clientMap.size() shouldBe 0
+      g.readers(1).context.markTaskCompleted(None)
     }
   }
 }

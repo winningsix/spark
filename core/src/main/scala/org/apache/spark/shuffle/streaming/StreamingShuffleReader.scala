@@ -19,6 +19,7 @@ package org.apache.spark.shuffle.streaming
 
 import java.nio.ByteBuffer
 import java.util.concurrent.{BlockingQueue, CompletableFuture, ConcurrentLinkedQueue, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import io.netty.buffer.{ByteBuf, ByteBufInputStream}
 
@@ -48,15 +49,40 @@ class StreamingShuffleReaderIteratorFactory {
       repairIdleCreditWindows: () => Unit = () => (),
       recordQueueWaitNanos: Long => Unit = _ => ()
     ): Iterator[Product2[K, C]] = {
+    createWithStartup(
+      messageQueue,
+      handleTerminationMessage,
+      handleDataMessage,
+      checkTaskFailure,
+      inputExhausted,
+      repairIdleCreditWindows,
+      recordQueueWaitNanos,
+      onFirstPull = () => ())
+  }
+
+  private[streaming] def createWithStartup[K, C](
+      messageQueue: BlockingQueue[StreamingShuffleMessage],
+      handleTerminationMessage: TerminationControlMessage => Boolean,
+      handleDataMessage: DataMessage => Iterator[(K, C)],
+      checkTaskFailure: () => Unit,
+      inputExhausted: () => Boolean,
+      repairIdleCreditWindows: () => Unit,
+      recordQueueWaitNanos: Long => Unit,
+      onFirstPull: () => Unit): Iterator[Product2[K, C]] = {
     new NextIterator[Product2[K, C]] {
       // Iterator that iterates through multiple rows in data message buffer. When the iterator
       // does not have any more rows, we should fetch another message from message queue.
       private var rowIterator: Iterator[(K, C)] = Iterator.empty
+      private var firstPullStarted = false
       private var idleSinceNanos = 0L
       private var lastRepairNanos = 0L
       private val repairIntervalNanos = TimeUnit.MILLISECONDS.toNanos(500L)
 
       def getNext(): Product2[K, C] = {
+        if (!firstPullStarted) {
+          firstPullStarted = true
+          onFirstPull()
+        }
         while (!rowIterator.hasNext) {
           checkTaskFailure()
           // A shuffle with zero map partitions never publishes a data or termination frame.
@@ -202,10 +228,21 @@ class StreamingShuffleReader[K, C](
     1, // a client should only need to use 1 thread
     role)
 
-  private[spark] lazy val taskDiscoveryExecutor =
-    ThreadUtils.newDaemonSingleThreadExecutor(
+  private val discoveryLifecycleLock = new Object
+  private val discoveryStarted = new AtomicBoolean(false)
+  @volatile private var taskDiscoveryExecutorInitialized = false
+  @volatile private var clientCreationExecutorInitialized = false
+
+  private[spark] lazy val taskDiscoveryExecutor = discoveryLifecycleLock.synchronized {
+    taskDiscoveryExecutorInitialized = true
+    val executor = ThreadUtils.newDaemonSingleThreadExecutor(
       s"streaming-shuffle-task-discovery-thread-" +
         s"${streamingShuffleHandle.shuffleId}-$reducePartitionId")
+    if (taskDiscoveryShouldStop || receiveSession.isClosed) {
+      executor.shutdownNow()
+    }
+    executor
+  }
 
   private val preparedSession = receiveInbox.flatMap(_.preparedSession)
   private def activeErrorNotifier = receiveSession.errorNotifier
@@ -240,9 +277,16 @@ class StreamingShuffleReader[K, C](
   private def allTermAcksSentNotice = receiveSession.allTermAcksSentNotice
 
   // thread pool used to perform client creation in parallel
-  private[spark] lazy val clientCreationExecutor = ThreadUtils.newDaemonFixedThreadPool(
-    1,
-    s"streaming-shuffle-async-client-creation-$reducePartitionId")
+  private[spark] lazy val clientCreationExecutor = discoveryLifecycleLock.synchronized {
+    clientCreationExecutorInitialized = true
+    val executor = ThreadUtils.newDaemonFixedThreadPool(
+      1,
+      s"streaming-shuffle-async-client-creation-$reducePartitionId")
+    if (taskDiscoveryShouldStop || receiveSession.isClosed) {
+      executor.shutdownNow()
+    }
+    executor
+  }
 
   private val receiveSession = preparedSession.map(_.receiveSession).getOrElse {
     new StreamingShuffleReceiveSession(
@@ -302,7 +346,10 @@ class StreamingShuffleReader[K, C](
       Utils.tryLogNonFatalError { receiveSession.close() }
       Utils.tryLogNonFatalError { stopTaskDiscovery() }
       Utils.tryLogNonFatalError {
-        shutdownExecutorService(clientCreationExecutor, "Client Creation Executor")
+        val clientExec = discoveryLifecycleLock.synchronized {
+          if (clientCreationExecutorInitialized) Some(clientCreationExecutor) else None
+        }
+        clientExec.foreach(shutdownExecutorService(_, "Client Creation Executor"))
       }
       Utils.tryLogNonFatalError { clientFactories.forEach(_.close()) }
     }
@@ -322,7 +369,10 @@ class StreamingShuffleReader[K, C](
       log"Streaming reader queue spilled ${MDC(LogKeys.NUM_BYTES, inboxStats.spilledBytes)} " +
         log"bytes in ${MDC(LogKeys.COUNT, inboxStats.spilledMessages)} messages")
     Utils.tryLogNonFatalError {
-      memoryConsumer.freeMemory(memoryConsumer.getUsed())
+      val used = memoryConsumer.getUsed()
+      if (used > 0L) {
+        memoryConsumer.freeMemory(used)
+      }
     }
     logDebug(log"Resource cleanup took ${MDC(LogKeys.DURATION,
       System.currentTimeMillis() - cleanupStartTime)} ms")
@@ -341,42 +391,104 @@ class StreamingShuffleReader[K, C](
     }
   }
 
-  if (preparedSession.isEmpty) {
-    taskDiscoveryExecutor.execute(() => {
-      def shouldStop: Boolean = taskDiscoveryShouldStop || receiveSession.isClosed ||
-        context.isFailed() || context.isInterrupted()
-      try {
-        while (!receiveSession.isDiscoveryFinished && !shouldStop) {
-          tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
-            .foreach { snapshot =>
-              receiveSession.onWriterSnapshot(snapshot, numWriters => {
-                perWriterByteLimit = math.max(MAX_MEMORY / math.max(1, numWriters), 1L)
-                memoryConsumer.acquireMemory(MAX_MEMORY)
-              }) { locations =>
-                locations.map { case (writerId, location) =>
-                  writerId -> CompletableFuture.runAsync(() => {
-                    createClient(writerId.toInt, location.host, location.port)
-                    ()
-                  }, clientCreationExecutor)
-                }
-              }
+  private[streaming] def memoryUsedBytes: Long = memoryConsumer.getUsed()
+
+  private[streaming] def isDiscoveryStarted: Boolean = discoveryStarted.get()
+
+  private[streaming] def isTaskDiscoveryExecutorInitialized: Boolean =
+    taskDiscoveryExecutorInitialized
+
+  private[streaming] def isClientCreationExecutorInitialized: Boolean =
+    clientCreationExecutorInitialized
+
+  private def shouldStopDiscovery: Boolean =
+    taskDiscoveryShouldStop || receiveSession.isClosed ||
+      context.isCompleted() || context.isFailed() || context.isInterrupted()
+
+  private def pollWriterLocationsOnce(): Unit = {
+    tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
+      .foreach { snapshot =>
+        if (!shouldStopDiscovery) {
+          receiveSession.onWriterSnapshot(snapshot, numWriters => {
+            perWriterByteLimit = math.max(MAX_MEMORY / math.max(1, numWriters), 1L)
+            if (numWriters > 0) {
+              memoryConsumer.acquireMemory(MAX_MEMORY)
             }
-          if (!receiveSession.isDiscoveryFinished && !shouldStop) {
+          }) { locations =>
+            locations.map { case (writerId, location) =>
+              writerId -> CompletableFuture.runAsync(() => {
+                createClient(writerId.toInt, location.host, location.port)
+                ()
+              }, clientCreationExecutor)
+            }
+          }
+        }
+      }
+  }
+
+  /**
+   * Lazily starts writer-location discovery, execution memory reservation, and client connections
+   * on the first pull from `read()`. Short-circuited or cancelled tasks that never pull a row
+   * therefore allocate zero discovery threads, zero execution memory, and zero network routes.
+   */
+  private[streaming] def ensureStarted(): Unit = {
+    if (preparedSession.isDefined || discoveryStarted.get()) {
+      return
+    }
+    val startedNow = discoveryLifecycleLock.synchronized {
+      if (!discoveryStarted.get() && !shouldStopDiscovery) {
+        discoveryStarted.set(true)
+        true
+      } else {
+        false
+      }
+    }
+    if (startedNow) {
+      try {
+        pollWriterLocationsOnce()
+      } catch {
+        case error: Throwable =>
+          receiveSession.failDiscovery(error)
+          return
+      }
+      if (receiveSession.isDiscoveryFinished && totalNumShuffleWriters.get() == 0) {
+        return
+      }
+      discoveryLifecycleLock.synchronized {
+        if (!shouldStopDiscovery) {
+          startTaskDiscovery()
+        }
+      }
+    }
+  }
+
+  private def startTaskDiscovery(): Unit = {
+    taskDiscoveryExecutor.execute(() => {
+      try {
+        while (!receiveSession.isDiscoveryFinished && !shouldStopDiscovery) {
+          pollWriterLocationsOnce()
+          if (!receiveSession.isDiscoveryFinished && !shouldStopDiscovery) {
             tracker.awaitLocationUpdate(streamingShuffleHandle.shuffleId, 10L)
           }
         }
-        if (!shouldStop) receiveSession.awaitConnections()
+        if (!shouldStopDiscovery) receiveSession.awaitConnections()
       } catch {
         case error: Throwable => receiveSession.failDiscovery(error)
       } finally {
-        clientCreationExecutor.shutdown()
+        val clientExec = discoveryLifecycleLock.synchronized {
+          if (clientCreationExecutorInitialized) Some(clientCreationExecutor) else None
+        }
+        clientExec.foreach(_.shutdown())
       }
     })
   }
 
   private def stopTaskDiscovery(): Unit = {
-    taskDiscoveryShouldStop = true
-    shutdownExecutorService(taskDiscoveryExecutor, "Task Discovery Executor")
+    val executor = discoveryLifecycleLock.synchronized {
+      taskDiscoveryShouldStop = true
+      if (taskDiscoveryExecutorInitialized) Some(taskDiscoveryExecutor) else None
+    }
+    executor.foreach(shutdownExecutorService(_, "Task Discovery Executor"))
   }
 
   /**
@@ -570,7 +682,7 @@ class StreamingShuffleReader[K, C](
       }
     }
 
-    val iterator = new StreamingShuffleReaderIteratorFactory().create(
+    val iterator = new StreamingShuffleReaderIteratorFactory().createWithStartup(
       messageQueue,
       handleTerminationMessage,
       handleDataMessage,
@@ -581,8 +693,8 @@ class StreamingShuffleReader[K, C](
           session.repairIdleCreditWindows()
           val now = System.nanoTime()
           if (now - lastIdleDiagnosticsNanos >= TimeUnit.SECONDS.toNanos(30L)) {
-            logWarning(s"Streaming shuffle reader remains idle: " +
-              session.idleDiagnostics(terminationControlMessageSet.toSet))
+            val diag = session.idleDiagnostics(terminationControlMessageSet.toSet)
+            logWarning(log"Streaming shuffle reader remains idle: ${MDC(LogKeys.MESSAGE, diag)}")
             lastIdleDiagnosticsNanos = now
           }
         case None =>
@@ -592,7 +704,8 @@ class StreamingShuffleReader[K, C](
             }
           }
       },
-      recordQueueWaitNanos
+      recordQueueWaitNanos,
+      onFirstPull = () => ensureStarted()
     )
     CompletionIterator[Product2[K, C], Iterator[Product2[K, C]]](
       iterator, context.taskMetrics().mergeShuffleReadMetrics())

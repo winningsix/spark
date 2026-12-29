@@ -17,21 +17,106 @@
 
 package org.apache.spark.shuffle.streaming
 
-import java.io.{File, RandomAccessFile}
+import java.io.{File, IOException, RandomAccessFile}
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.{AbstractQueue, ArrayList, Collection, Iterator => JIterator}
-import java.util.concurrent.{BlockingQueue, LinkedBlockingQueue, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.{BlockingQueue, ConcurrentLinkedQueue, CountDownLatch, Executor,
+  LinkedBlockingQueue, Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
+import scala.util.control.{ControlThrowable, NonFatal}
 
-import io.netty.buffer.Unpooled
+import io.netty.buffer.{ByteBuf, PooledByteBufAllocator, Unpooled}
 
 import org.apache.spark.memory.MemoryManager
 import org.apache.spark.network.shuffle.streaming.DataMessage
 import org.apache.spark.network.shuffle.streaming.StreamingShuffleMessage
+import org.apache.spark.util.ThreadUtils
+
+private[streaming] object StreamingShuffleMessageQueue {
+  val DEFAULT_SPILL_SLAB_BYTES: Int = 256 * 1024
+  val DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES: Long = 64L << 20
+  val MAX_REUSABLE_READ_BYTES: Int = 2 << 20
+  private val MAX_CACHED_SLABS: Int =
+    (DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES / DEFAULT_SPILL_SLAB_BYTES).toInt
+
+  private val spillIoThreads: Int =
+    math.max(2, math.min(8, Runtime.getRuntime.availableProcessors()))
+
+  // Executor-shared bounded daemon pool so spill writes never run on Netty NioEventLoop threads.
+  private[streaming] val spillWriteExecutor: Executor =
+    ThreadUtils.newDaemonFixedThreadPool(spillIoThreads, "streaming-shuffle-queue-spill-io")
+
+  // Executor-wide cap on unpersisted in-flight spill bytes waiting in the async spill I/O pool.
+  private[streaming] val defaultInFlightSpillSemaphore: Semaphore =
+    new Semaphore(DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES.toInt)
+
+  private val slabPool = new ConcurrentLinkedQueue[ByteBuffer]()
+  private val cachedSlabCount = new AtomicInteger(0)
+
+  private[streaming] sealed trait WriteBufferLease extends AutoCloseable {
+    def buffer: ByteBuffer
+    override def close(): Unit
+  }
+
+  private final class SlabWriteBufferLease(val buffer: ByteBuffer) extends WriteBufferLease {
+    private val closed = new AtomicBoolean(false)
+    override def close(): Unit = {
+      if (closed.compareAndSet(false, true)) {
+        buffer.clear()
+        if (cachedSlabCount.incrementAndGet() <= MAX_CACHED_SLABS) {
+          slabPool.offer(buffer)
+        } else {
+          cachedSlabCount.decrementAndGet()
+        }
+      }
+    }
+  }
+
+  private final class PooledNettyWriteBufferLease(
+      backing: ByteBuf,
+      val buffer: ByteBuffer) extends WriteBufferLease {
+    private val closed = new AtomicBoolean(false)
+    override def close(): Unit = {
+      if (closed.compareAndSet(false, true)) {
+        backing.release()
+      }
+    }
+  }
+
+  private[streaming] def borrowWriteBuffer(size: Int): WriteBufferLease = {
+    if (size <= DEFAULT_SPILL_SLAB_BYTES) {
+      val cached = slabPool.poll()
+      val buf = if (cached != null) {
+        cachedSlabCount.decrementAndGet()
+        cached
+      } else {
+        ByteBuffer.allocateDirect(DEFAULT_SPILL_SLAB_BYTES)
+      }
+      buf.clear().limit(size)
+      new SlabWriteBufferLease(buf)
+    } else {
+      val backing = PooledByteBufAllocator.DEFAULT.directBuffer(size, size)
+      val nio = backing.nioBuffer(0, size)
+      nio.position(0).limit(size)
+      new PooledNettyWriteBufferLease(backing, nio)
+    }
+  }
+
+  private[streaming] trait SpillChannelHooks {
+    def write(channel: FileChannel, src: ByteBuffer, position: Long): Int =
+      channel.write(src, position)
+    def read(channel: FileChannel, dst: ByteBuffer, position: Long): Int =
+      channel.read(dst, position)
+  }
+
+  private[streaming] object DefaultSpillChannelHooks extends SpillChannelHooks
+
+  private final class QueueClosedDuringSpillException extends ControlThrowable
+}
 
 /**
  * A reader queue that preserves message order while amortizing queue operations over one
@@ -42,13 +127,40 @@ import org.apache.spark.network.shuffle.streaming.StreamingShuffleMessage
  * Only one consumer (the shuffle reader task) is expected, but producers may be concurrent because
  * each writer connection can have its own Netty event loop.
  */
-private[streaming] final class StreamingShuffleMessageQueue
-    (maxInMemoryBytes: Long = 0L,
-     spillDirectory: Option[File] = None,
-     memoryManager: Option[MemoryManager] = None)
+private[streaming] final class StreamingShuffleMessageQueue(
+    maxInMemoryBytes: Long = 0L,
+    spillDirectory: Option[File] = None,
+    memoryManager: Option[MemoryManager] = None)
     extends AbstractQueue[StreamingShuffleMessage] with BlockingQueue[StreamingShuffleMessage] {
 
   require(maxInMemoryBytes >= 0, "maxInMemoryBytes must be non-negative")
+
+  private var spillExecutor: Executor = StreamingShuffleMessageQueue.spillWriteExecutor
+  private var inFlightSpillSemaphore: Semaphore =
+    StreamingShuffleMessageQueue.defaultInFlightSpillSemaphore
+  private var maxInFlightSpillPermits: Int =
+    StreamingShuffleMessageQueue.DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES.toInt
+  private var channelHooks: StreamingShuffleMessageQueue.SpillChannelHooks =
+    StreamingShuffleMessageQueue.DefaultSpillChannelHooks
+
+  private[streaming] def withTestSpillConfig(
+      maxInFlightBytes: Long = StreamingShuffleMessageQueue.DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES,
+      executor: Executor = StreamingShuffleMessageQueue.spillWriteExecutor,
+      hooks: StreamingShuffleMessageQueue.SpillChannelHooks =
+        StreamingShuffleMessageQueue.DefaultSpillChannelHooks): this.type = {
+    require(maxInFlightBytes > 0 && maxInFlightBytes <= Int.MaxValue,
+      s"maxInFlightBytes must be in (0, Int.MaxValue], got $maxInFlightBytes")
+    this.maxInFlightSpillPermits = maxInFlightBytes.toInt
+    this.inFlightSpillSemaphore =
+      if (maxInFlightBytes == StreamingShuffleMessageQueue.DEFAULT_MAX_IN_FLIGHT_SPILL_BYTES) {
+        StreamingShuffleMessageQueue.defaultInFlightSpillSemaphore
+      } else {
+        new Semaphore(maxInFlightBytes.toInt)
+      }
+    this.spillExecutor = executor
+    this.channelHooks = hooks
+    this
+  }
 
   private sealed trait QueueEntry {
     def materialize(): StreamingShuffleMessage
@@ -74,21 +186,57 @@ private[streaming] final class StreamingShuffleMessageQueue
       val checksum: Long,
       val seqNum: Long,
       val offset: Long,
-      private var consumerReleaseCallback: Runnable) extends QueueEntry {
+      private var consumerReleaseCallback: Runnable,
+      alreadyWritten: Boolean) extends QueueEntry {
     private var value: DataMessage = _
+    private val cancelled = new AtomicBoolean(false)
+    @volatile private var writeCompleted: Boolean = alreadyWritten
+    private val writeLatch: CountDownLatch = if (alreadyWritten) null else new CountDownLatch(1)
+    @volatile private var writeFailure: Throwable = _
+
+    def isCancelled: Boolean = cancelled.get()
+
+    def failWrite(error: Throwable): Unit = {
+      if (writeFailure == null) {
+        writeFailure = error
+      }
+    }
+
+    def markWriteFinished(): Unit = {
+      writeCompleted = true
+      if (writeLatch != null) {
+        writeLatch.countDown()
+      }
+    }
+
+    private def awaitWriteComplete(): Unit = {
+      if (!writeCompleted && writeLatch != null) {
+        writeLatch.await()
+      }
+      val error = writeFailure
+      if (error != null) {
+        throw new IOException("Failed to spill streaming shuffle message to disk", error)
+      }
+    }
 
     override def materialize(): StreamingShuffleMessage = synchronized {
       if (value == null) {
-        val bytes = new Array[Byte](dataSize)
-        readFully(bytes, offset)
-        val buffer = Unpooled.wrappedBuffer(bytes)
+        awaitWriteComplete()
+        val (buffer, releaseReadScratch) = acquireReadBuffer(dataSize, offset)
         try {
           value = new DataMessage(
             shuffleId, shuffleWriterId, shuffleReaderId, dataSize, uncompressedSize,
             buffer, checksum)
           value.setSeqNum(seqNum)
+          if (releaseReadScratch != null) {
+            value.setResourceReleaseCallback(releaseReadScratch)
+          }
           value.setReleaseCallback(consumerReleaseCallback)
           consumerReleaseCallback = null
+        } catch {
+          case t: Throwable =>
+            if (releaseReadScratch != null) releaseReadScratch.run()
+            throw t
         } finally {
           // DataMessage retains the buffer once for its own lifetime.
           buffer.release()
@@ -98,6 +246,7 @@ private[streaming] final class StreamingShuffleMessageQueue
     }
 
     override def release(): Unit = synchronized {
+      cancelled.set(true)
       if (value != null) {
         value.release()
         value = null
@@ -117,18 +266,30 @@ private[streaming] final class StreamingShuffleMessageQueue
   private var currentBatch: Array[QueueEntry] = null
   private var currentIndex = 0
   private val stateLock = new Object
-  // Serialize publication with close, including payload reservation and spill-file creation.
+  // Serialize publication with close, including payload reservation.
   // A network callback already in progress must not publish a new owner after cancellation.
   private val publicationLock = new Object
-  private var closed = false
+  @volatile private var closed = false
+  private var closeCompleted = false
   private val messageCount = new AtomicInteger(0)
   private val queuedMemoryBytes = new AtomicLong(0L)
-  private val spillLock = new Object
-  private var spillFile: File = _
-  private var spillRaf: RandomAccessFile = _
-  private var spillChannel: FileChannel = _
+
+  // Shared read-lock guards active positional pwrite/pread operations against channel close;
+  // write-lock is acquired only once during close() so pwrite and pread never block each other.
+  private val ioLock = new ReentrantReadWriteLock()
+  private val spillInitLock = new Object
+  @volatile private var ioClosed = false
+  @volatile private var spillFile: File = _
+  @volatile private var spillRaf: RandomAccessFile = _
+  @volatile private var spillChannel: FileChannel = _
+  private val nextSpillOffset = new AtomicLong(0L)
   private val spilledBytes = new AtomicLong(0L)
   private val spilledMessages = new AtomicLong(0L)
+
+  // Per-queue reusable direct scratch buffer for the common sequential single-consumer read path.
+  // Falls back to PooledByteBufAllocator direct buffers if multiple messages are live at once.
+  private var reusableReadBuffer: ByteBuffer = _
+  private val reusableReadBufferInUse = new AtomicBoolean(false)
 
   private def canSpill: Boolean = maxInMemoryBytes > 0 && spillDirectory.exists(_.isDirectory)
 
@@ -149,40 +310,142 @@ private[streaming] final class StreamingShuffleMessageQueue
     }
   }
 
-  private def ensureSpillChannel(): FileChannel = spillLock.synchronized {
-    if (spillChannel == null) {
-      spillFile = File.createTempFile("streaming-shuffle-reader-", ".spill", spillDirectory.get)
-      spillRaf = new RandomAccessFile(spillFile, "rw")
-      spillChannel = spillRaf.getChannel
-    }
-    spillChannel
-  }
-
-  private def writeFully(bytes: Array[Byte]): Long = {
-    val channel = ensureSpillChannel()
-    spillLock.synchronized {
-      val offset = channel.size()
-      val buffer = ByteBuffer.wrap(bytes)
-      var position = offset
-      while (buffer.hasRemaining) {
-        position += channel.write(buffer, position)
+  // Must be called under ioLock.readLock() while !ioClosed.
+  private def ensureSpillChannel(): FileChannel = {
+    var ch = spillChannel
+    if (ch == null) {
+      spillInitLock.synchronized {
+        ch = spillChannel
+        if (ch == null) {
+          val file = File.createTempFile(
+            "streaming-shuffle-reader-", ".spill", spillDirectory.get)
+          val raf = new RandomAccessFile(file, "rw")
+          ch = raf.getChannel
+          spillFile = file
+          spillRaf = raf
+          spillChannel = ch
+        }
       }
-      spilledBytes.addAndGet(bytes.length.toLong)
-      spilledMessages.incrementAndGet()
-      offset
+    }
+    ch
+  }
+
+  private def acquireInFlightSpillPermits(size: Int, semaphore: Semaphore): Int = {
+    val permits = math.min(size.toLong, maxInFlightSpillPermits.toLong).toInt
+    if (!semaphore.tryAcquire(permits)) {
+      while (!semaphore.tryAcquire(permits, 5, TimeUnit.MILLISECONDS)) {
+        if (closed) {
+          throw new StreamingShuffleMessageQueue.QueueClosedDuringSpillException
+        }
+      }
+    }
+    if (closed) {
+      semaphore.release(permits)
+      throw new StreamingShuffleMessageQueue.QueueClosedDuringSpillException
+    }
+    permits
+  }
+
+  private def runAsyncSpillWrite(
+      entry: SpilledDataEntry,
+      lease: StreamingShuffleMessageQueue.WriteBufferLease,
+      permits: Int,
+      semaphore: Semaphore): Unit = {
+    try {
+      if (!entry.isCancelled && !closed) {
+        ioLock.readLock().lock()
+        try {
+          if (!ioClosed && !entry.isCancelled) {
+            val channel = ensureSpillChannel()
+            val buf = lease.buffer
+            var position = entry.offset
+            while (buf.hasRemaining) {
+              val written = channelHooks.write(channel, buf, position)
+              if (written <= 0) {
+                throw new IOException("Streaming shuffle spill file made no write progress")
+              }
+              position += written
+            }
+          }
+        } finally {
+          ioLock.readLock().unlock()
+        }
+      }
+    } catch {
+      case t: Throwable =>
+        entry.failWrite(t)
+    } finally {
+      try {
+        lease.close()
+      } finally {
+        semaphore.release(permits)
+        entry.markWriteFinished()
+      }
     }
   }
 
-  private def readFully(bytes: Array[Byte], offset: Long): Unit = spillLock.synchronized {
-    if (spillChannel == null) {
-      throw new IllegalStateException("Streaming shuffle spill file is closed")
+  private def readFully(dst: ByteBuffer, offset: Long): Unit = {
+    ioLock.readLock().lock()
+    try {
+      val channel = spillChannel
+      if (ioClosed || channel == null) {
+        throw new IllegalStateException("Streaming shuffle spill file is closed")
+      }
+      var position = offset
+      while (dst.hasRemaining) {
+        val read = channelHooks.read(channel, dst, position)
+        if (read < 0) {
+          throw new IllegalStateException("Unexpected EOF in streaming shuffle spill")
+        }
+        if (read == 0) {
+          throw new IOException("Streaming shuffle spill file made no read progress")
+        }
+        position += read
+      }
+    } finally {
+      ioLock.readLock().unlock()
     }
-    val buffer = ByteBuffer.wrap(bytes)
-    var position = offset
-    while (buffer.hasRemaining) {
-      val read = spillChannel.read(buffer, position)
-      if (read < 0) throw new IllegalStateException("Unexpected EOF in streaming shuffle spill")
-      position += read
+  }
+
+  private def acquireReadBuffer(dataSize: Int, offset: Long): (ByteBuf, Runnable) = {
+    if (dataSize == 0) {
+      return (Unpooled.EMPTY_BUFFER, null)
+    }
+    if (dataSize <= StreamingShuffleMessageQueue.MAX_REUSABLE_READ_BYTES &&
+        reusableReadBufferInUse.compareAndSet(false, true)) {
+      try {
+        if (reusableReadBuffer == null || reusableReadBuffer.capacity() < dataSize) {
+          reusableReadBuffer = ByteBuffer.allocateDirect(
+            math.max(dataSize, StreamingShuffleMessageQueue.DEFAULT_SPILL_SLAB_BYTES))
+        }
+        val slice = reusableReadBuffer.duplicate()
+        slice.position(0).limit(dataSize)
+        readFully(slice, offset)
+        slice.position(0).limit(dataSize)
+        val wrapped = Unpooled.wrappedBuffer(slice)
+        val returned = new AtomicBoolean(false)
+        val releaseScratch: Runnable = () => {
+          if (returned.compareAndSet(false, true)) {
+            reusableReadBufferInUse.set(false)
+          }
+        }
+        (wrapped, releaseScratch)
+      } catch {
+        case t: Throwable =>
+          reusableReadBufferInUse.set(false)
+          throw t
+      }
+    } else {
+      val pooled = PooledByteBufAllocator.DEFAULT.directBuffer(dataSize, dataSize)
+      try {
+        readFully(pooled.nioBuffer(0, dataSize), offset)
+        pooled.writerIndex(dataSize)
+        (pooled, null)
+      } catch {
+        case t: Throwable =>
+          pooled.release()
+          throw t
+      }
     }
   }
 
@@ -211,16 +474,11 @@ private[streaming] final class StreamingShuffleMessageQueue
     true
   }
 
-  private def toEntry(message: StreamingShuffleMessage): QueueEntry = message match {
-    case data: DataMessage if !reserveMessage(data) =>
-      val bytes = new Array[Byte](data.dataSize)
-      data.data.getBytes(data.data.readerIndex(), bytes)
-      val offset = writeFully(bytes)
+  private def spillDataMessageAsync(data: DataMessage): SpilledDataEntry = {
+    val size = data.dataSize
+    if (size == 0) {
       var consumerReleaseCallback = data.takeReleaseCallback()
       try {
-        // Free the copied Netty payload now, but keep receive credit outstanding until the
-        // downstream task consumes or cancels this entry. Returning credit here turns the
-        // bounded queue into an unbounded disk-backed receive window.
         data.releaseOwnedResources()
       } catch {
         case t: Throwable =>
@@ -228,66 +486,73 @@ private[streaming] final class StreamingShuffleMessageQueue
           consumerReleaseCallback = null
           throw t
       }
-      new SpilledDataEntry(
-        data.shuffleId, data.shuffleWriterId, data.shuffleReaderId, data.dataSize,
-        data.uncompressedSize, data.checksum, data.getSeqNum, offset, consumerReleaseCallback)
+      spilledMessages.incrementAndGet()
+      return new SpilledDataEntry(
+        data.shuffleId, data.shuffleWriterId, data.shuffleReaderId, size,
+        data.uncompressedSize, data.checksum, data.getSeqNum, 0L,
+        consumerReleaseCallback, alreadyWritten = true)
+    }
+
+    val semaphore = inFlightSpillSemaphore
+    val permits = acquireInFlightSpillPermits(size, semaphore)
+    var lease: StreamingShuffleMessageQueue.WriteBufferLease = null
+    try {
+      lease = StreamingShuffleMessageQueue.borrowWriteBuffer(size)
+      data.data.getBytes(data.data.readerIndex(), lease.buffer)
+      lease.buffer.flip()
+    } catch {
+      case t: Throwable =>
+        if (lease != null) {
+          try lease.close() finally semaphore.release(permits)
+        } else {
+          semaphore.release(permits)
+        }
+        throw t
+    }
+
+    var consumerReleaseCallback = data.takeReleaseCallback()
+    try {
+      // Free the incoming Netty payload immediately after off-heap copy, while keeping receive
+      // credit outstanding until the downstream task consumes or cancels this spilled entry.
+      data.releaseOwnedResources()
+    } catch {
+      case t: Throwable =>
+        try lease.close() finally semaphore.release(permits)
+        if (consumerReleaseCallback != null) consumerReleaseCallback.run()
+        consumerReleaseCallback = null
+        throw t
+    }
+
+    val offset = nextSpillOffset.getAndAdd(size.toLong)
+    spilledBytes.addAndGet(size.toLong)
+    spilledMessages.incrementAndGet()
+    val entry = new SpilledDataEntry(
+      data.shuffleId, data.shuffleWriterId, data.shuffleReaderId, size,
+      data.uncompressedSize, data.checksum, data.getSeqNum, offset,
+      consumerReleaseCallback, alreadyWritten = false)
+    try {
+      spillExecutor.execute(() => runAsyncSpillWrite(entry, lease, permits, semaphore))
+    } catch {
+      case t: Throwable =>
+        try lease.close() finally semaphore.release(permits)
+        entry.failWrite(t)
+        entry.markWriteFinished()
+        entry.release()
+        throw t
+    }
+    entry
+  }
+
+  private def toEntry(message: StreamingShuffleMessage): QueueEntry = message match {
+    case data: DataMessage if !reserveMessage(data) =>
+      spillDataMessageAsync(data)
     case data: DataMessage =>
       new InMemoryEntry(data)
     case other =>
       new InMemoryEntry(other)
   }
 
-  private def consumeEntry(entry: QueueEntry): StreamingShuffleMessage = {
-    val memoryBytes = entry.inMemoryBytes
-    if (memoryBytes > 0) queuedMemoryBytes.addAndGet(-memoryBytes)
-    messageCount.decrementAndGet()
-    entry.materialize()
-  }
-
-  /** Enqueues all messages atomically with respect to the reader's batch boundary. */
-  def putBatch(messages: Array[StreamingShuffleMessage]): Unit = publicationLock.synchronized {
-    if (closed) {
-      releaseAll(messages.iterator.map(message => () => message.release()))
-      return
-    }
-    if (messages.nonEmpty) {
-      val entries = new Array[QueueEntry](messages.length)
-      var converted = 0
-      var counted = false
-      try {
-        while (converted < messages.length) {
-          entries(converted) = toEntry(messages(converted))
-          converted += 1
-        }
-        messageCount.addAndGet(entries.length)
-        counted = true
-        batches.put(entries)
-      } catch {
-        case t: Throwable =>
-          val convertedReleases = entries.iterator.take(converted).map { entry =>
-            () => {
-              queuedMemoryBytes.addAndGet(-entry.inMemoryBytes)
-              entry.release()
-            }
-          }
-          val remainingReleases = messages.iterator.drop(converted)
-            .map(message => () => message.release())
-          try releaseAll(convertedReleases ++ remainingReleases) catch {
-            case NonFatal(error) => if (error ne t) t.addSuppressed(error)
-          }
-          if (counted) messageCount.addAndGet(-messages.length)
-          throw t
-      }
-    }
-  }
-
-  private def consumeBatch(batch: Array[QueueEntry]): StreamingShuffleMessage = {
-    currentBatch = batch
-    currentIndex = 0
-    consumeCurrent()
-  }
-
-  private def consumeCurrent(): StreamingShuffleMessage = {
+  private def dequeueCurrentEntryLocked(): QueueEntry = {
     if (currentBatch == null || currentIndex >= currentBatch.length) {
       currentBatch = null
       currentIndex = 0
@@ -295,7 +560,69 @@ private[streaming] final class StreamingShuffleMessageQueue
     } else {
       val entry = currentBatch(currentIndex)
       currentIndex += 1
-      consumeEntry(entry)
+      val memoryBytes = entry.inMemoryBytes
+      if (memoryBytes > 0) queuedMemoryBytes.addAndGet(-memoryBytes)
+      messageCount.decrementAndGet()
+      entry
+    }
+  }
+
+  private def installAndDequeueBatchLocked(batch: Array[QueueEntry]): QueueEntry = {
+    currentBatch = batch
+    currentIndex = 0
+    dequeueCurrentEntryLocked()
+  }
+
+  /** Enqueues all messages atomically with respect to the reader's batch boundary. */
+  def putBatch(messages: Array[StreamingShuffleMessage]): Unit = {
+    if (closed) {
+      releaseAll(messages.iterator.map(message => () => message.release()))
+      return
+    }
+    if (messages.isEmpty) return
+
+    val entries = new Array[QueueEntry](messages.length)
+    var converted = 0
+    def rollbackReleases: Iterator[() => Unit] = {
+      val convertedReleases = entries.iterator.take(converted).map { entry =>
+        () => {
+          queuedMemoryBytes.addAndGet(-entry.inMemoryBytes)
+          entry.release()
+        }
+      }
+      val remainingReleases = messages.iterator.drop(converted)
+        .map(message => () => message.release())
+      convertedReleases ++ remainingReleases
+    }
+
+    try {
+      while (converted < messages.length) {
+        if (closed) {
+          throw new StreamingShuffleMessageQueue.QueueClosedDuringSpillException
+        }
+        entries(converted) = toEntry(messages(converted))
+        converted += 1
+      }
+      var rejectedBecauseClosed = false
+      publicationLock.synchronized {
+        if (closed) {
+          rejectedBecauseClosed = true
+        } else {
+          messageCount.addAndGet(entries.length)
+          batches.put(entries)
+        }
+      }
+      if (rejectedBecauseClosed) {
+        releaseAll(rollbackReleases)
+      }
+    } catch {
+      case _: StreamingShuffleMessageQueue.QueueClosedDuringSpillException =>
+        releaseAll(rollbackReleases)
+      case t: Throwable =>
+        try releaseAll(rollbackReleases) catch {
+          case NonFatal(error) => if (error ne t) t.addSuppressed(error)
+        }
+        throw t
     }
   }
 
@@ -311,36 +638,43 @@ private[streaming] final class StreamingShuffleMessageQueue
       timeout: Long,
       unit: TimeUnit): Boolean = offer(message)
 
-  override def take(): StreamingShuffleMessage = stateLock.synchronized {
-    val fromCurrent = consumeCurrent()
-    if (fromCurrent != null) fromCurrent
-    else consumeBatch(batches.take())
-  }
-
-  override def poll(): StreamingShuffleMessage = stateLock.synchronized {
-    val fromCurrent = consumeCurrent()
-    if (fromCurrent != null) fromCurrent
-    else {
-      val batch = batches.poll()
-      if (batch == null) null else consumeBatch(batch)
+  override def take(): StreamingShuffleMessage = {
+    val entry = stateLock.synchronized {
+      val fromCurrent = dequeueCurrentEntryLocked()
+      if (fromCurrent != null) fromCurrent
+      else installAndDequeueBatchLocked(batches.take())
     }
+    entry.materialize()
   }
 
-  override def poll(timeout: Long, unit: TimeUnit): StreamingShuffleMessage =
-    stateLock.synchronized {
-      val fromCurrent = consumeCurrent()
+  override def poll(): StreamingShuffleMessage = {
+    val entry = stateLock.synchronized {
+      val fromCurrent = dequeueCurrentEntryLocked()
+      if (fromCurrent != null) fromCurrent
+      else {
+        val batch = batches.poll()
+        if (batch == null) null else installAndDequeueBatchLocked(batch)
+      }
+    }
+    if (entry == null) null else entry.materialize()
+  }
+
+  override def poll(timeout: Long, unit: TimeUnit): StreamingShuffleMessage = {
+    val entry = stateLock.synchronized {
+      val fromCurrent = dequeueCurrentEntryLocked()
       if (fromCurrent != null) fromCurrent
       else {
         val batch = batches.poll(timeout, unit)
-        if (batch == null) null else consumeBatch(batch)
+        if (batch == null) null else installAndDequeueBatchLocked(batch)
       }
     }
+    if (entry == null) null else entry.materialize()
+  }
 
   override def peek(): StreamingShuffleMessage = stateLock.synchronized {
     if (currentBatch != null && currentIndex < currentBatch.length) {
       currentBatch(currentIndex).materialize()
-    }
-    else {
+    } else {
       val batch = batches.peek()
       if (batch == null) null else batch(0).materialize()
     }
@@ -361,35 +695,47 @@ private[streaming] final class StreamingShuffleMessageQueue
     require(collection ne this, "Cannot drain a queue into itself")
     if (maxElements <= 0) return 0
 
+    val dequeued = new ArrayList[QueueEntry]()
     stateLock.synchronized {
       var drained = 0
-      while (drained < maxElements) {
-        val fromCurrent = consumeCurrent()
+      var exhausted = false
+      while (drained < maxElements && !exhausted) {
+        val fromCurrent = dequeueCurrentEntryLocked()
         if (fromCurrent != null) {
-          collection.add(fromCurrent)
+          dequeued.add(fromCurrent)
           drained += 1
         } else {
           val batch = batches.poll()
           if (batch == null) {
-            return drained
-          }
-          val remaining = maxElements - drained
-          val take = math.min(remaining, batch.length)
-          var i = 0
-          while (i < take) {
-            collection.add(consumeEntry(batch(i)))
-            drained += 1
-            i += 1
-          }
-          if (take < batch.length) {
-            // Keep the not-yet-drained tail as the consumer's current batch without copying it.
-            currentBatch = batch
-            currentIndex = take
+            exhausted = true
+          } else {
+            val remaining = maxElements - drained
+            val take = math.min(remaining, batch.length)
+            var i = 0
+            while (i < take) {
+              val entry = batch(i)
+              val memoryBytes = entry.inMemoryBytes
+              if (memoryBytes > 0) queuedMemoryBytes.addAndGet(-memoryBytes)
+              messageCount.decrementAndGet()
+              dequeued.add(entry)
+              drained += 1
+              i += 1
+            }
+            if (take < batch.length) {
+              // Keep the not-yet-drained tail as the consumer's current batch without copying it.
+              currentBatch = batch
+              currentIndex = take
+            }
           }
         }
       }
-      drained
     }
+    var idx = 0
+    while (idx < dequeued.size()) {
+      collection.add(dequeued.get(idx).materialize())
+      idx += 1
+    }
+    dequeued.size()
   }
 
   override def iterator(): JIterator[StreamingShuffleMessage] = {
@@ -456,18 +802,33 @@ private[streaming] final class StreamingShuffleMessageQueue
     if (failure != null) throw failure
   }
 
-  private[streaming] def close(): Unit = publicationLock.synchronized {
-    if (closed) return
+  private[streaming] def close(): Unit = {
     closed = true
-    try discardAll() finally {
-      spillLock.synchronized {
-        if (spillChannel != null) {
-          try spillChannel.close() finally {
-            spillRaf.close()
-            if (spillFile != null && !spillFile.delete()) spillFile.deleteOnExit()
-            spillChannel = null
-            spillRaf = null
-            spillFile = null
+    publicationLock.synchronized {
+      if (closeCompleted) return
+      closeCompleted = true
+      try {
+        discardAll()
+      } finally {
+        ioLock.writeLock().lock()
+        try {
+          ioClosed = true
+          if (spillChannel != null) {
+            try spillChannel.close() finally {
+              try spillRaf.close() finally {
+                if (spillFile != null && !spillFile.delete()) spillFile.deleteOnExit()
+                spillChannel = null
+                spillRaf = null
+                spillFile = null
+              }
+            }
+          }
+        } finally {
+          ioLock.writeLock().unlock()
+        }
+        stateLock.synchronized {
+          if (!reusableReadBufferInUse.get()) {
+            reusableReadBuffer = null
           }
         }
       }
