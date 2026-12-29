@@ -4930,4 +4930,214 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
+  test("executor-wide streaming consumer accounting prevents FAIR pool over-commit") {
+    val scheduler = setupScheduler("spark.scheduler.mode" -> "FAIR")
+    def unreservedTasks(
+        stageId: Int,
+        count: Int,
+        reads: Seq[Int],
+        writes: Option[Int],
+        poolName: String): TaskSet = {
+      val props = new Properties()
+      props.setProperty("spark.scheduler.pool", poolName)
+      new TaskSet(
+        Array.tabulate[Task[_]](count)(i => new FakeTask(stageId, i)),
+        stageId, 0, 0, props, 0, writes,
+        isPipelined = true,
+        isPipelinedShuffleReader = reads.nonEmpty,
+        pipelinedReaderShuffleIds = reads,
+        isPipelinedShuffleProducer = writes.nonEmpty)
+    }
+
+    val pA = unreservedTasks(0, 4, Seq.empty, Some(7), "fair-a")
+    val rA = unreservedTasks(1, 3, Seq(7), None, "fair-a")
+    val pB = unreservedTasks(2, 4, Seq.empty, Some(8), "fair-b")
+    val rB = unreservedTasks(3, 3, Seq(8), None, "fair-b")
+    Seq(pA, rA, pB, rB).foreach(scheduler.submitTasks)
+
+    val wave1 = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 4))).flatten
+    assert(wave1.size === 4)
+    assert(scheduler.activeStreamingConsumerCpusOnExecutor("executor0") === BigDecimal(3),
+      "Executor-wide resident consumers must leave 1 slot for active producers")
+    val wave1Stages = wave1.map(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).toSet
+    assert(wave1Stages === Set(0, 1),
+      s"Second FAIR pool must queue when combined demand exceeds 4 slots, got $wave1Stages")
+
+    val pAManager = scheduler.taskSetManagerForAttempt(0, 0).get
+    val rAManager = scheduler.taskSetManagerForAttempt(1, 0).get
+    val serVal = SparkEnv.get.serializer.newInstance().serialize(1)
+    def finishTask(tsm: TaskSetManager, tid: Long): Unit = {
+      tsm.handleSuccessfulTask(
+        tid, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+    }
+    val firstProdTask = wave1.find(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId) eq pAManager).get
+    finishTask(pAManager, firstProdTask.taskId)
+
+    val refill = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 1))).flatten
+    assert(refill.size === 1)
+    assert(scheduler.taskIdToTaskSetManager.get(refill.head.taskId) eq pAManager,
+      "Freed producer core must go to Pool A's producer rather than deadlocking on Pool B")
+
+    pAManager.runningTasksSet.toSeq.foreach(tid => finishTask(pAManager, tid))
+    while (pAManager.numCompletedTasks < pAManager.numTasks) {
+      val next = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 1))).flatten
+      next.foreach(t => finishTask(pAManager, t.taskId))
+    }
+    rAManager.runningTasksSet.toSeq.foreach(tid => finishTask(rAManager, tid))
+    assert(scheduler.activeStreamingConsumerCpusOnExecutor("executor0") === BigDecimal(0))
+
+    val waveB = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 4))).flatten
+    assert(waveB.size === 4)
+    val waveBStages = waveB.map(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).toSet
+    assert(waveBStages === Set(2, 3))
+  }
+
+  test("concurrent FAIR pools fitting within executor capacity run together") {
+    val scheduler = setupScheduler("spark.scheduler.mode" -> "FAIR")
+    def unreservedTasks(
+        stageId: Int,
+        count: Int,
+        reads: Seq[Int],
+        writes: Option[Int],
+        poolName: String): TaskSet = {
+      val props = new Properties()
+      props.setProperty("spark.scheduler.pool", poolName)
+      new TaskSet(
+        Array.tabulate[Task[_]](count)(i => new FakeTask(stageId, i)),
+        stageId, 0, 0, props, 0, writes,
+        isPipelined = true,
+        isPipelinedShuffleReader = reads.nonEmpty,
+        pipelinedReaderShuffleIds = reads,
+        isPipelinedShuffleProducer = writes.nonEmpty)
+    }
+
+    val pC = unreservedTasks(10, 2, Seq.empty, Some(17), "fair-c")
+    val rC = unreservedTasks(11, 2, Seq(17), None, "fair-c")
+    val pD = unreservedTasks(12, 2, Seq.empty, Some(18), "fair-d")
+    val rD = unreservedTasks(13, 2, Seq(18), None, "fair-d")
+    Seq(pC, rC, pD, rD).foreach(scheduler.submitTasks)
+
+    val launched = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 8))).flatten
+    val stageCounts = launched.groupBy(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).view.mapValues(_.size).toMap
+    assert(stageCounts.getOrElse(11, 0) === 2)
+    assert(stageCounts.getOrElse(13, 0) === 2)
+    assert(scheduler.activeStreamingConsumerCpusOnExecutor("executor0") === BigDecimal(4))
+  }
+
+  test("reserved group admission accounts for other pools' running tasks and defers timeout") {
+    withReservedPipeline(Seq(
+        "spark.scheduler.mode" -> "FAIR",
+        "spark.shuffle.streaming.groupAdmission.capacitySharing.enabled" -> "true",
+        config.STREAMING_SHUFFLE_GROUP_ADMISSION_TIMEOUT.key -> "10s")) { (scheduler, requests) =>
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 4)))
+      val bspProps = new Properties()
+      bspProps.setProperty("spark.scheduler.pool", "bsp")
+      val bspSet = new TaskSet(
+        Array.tabulate[Task[_]](2)(i => new FakeTask(99, i)), 99, 0, 0, bspProps, 0, None)
+      scheduler.submitTasks(bspSet)
+      val bspLaunched = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("executor0", "host0", 4))).flatten
+      assert(bspLaunched.size === 2)
+
+      val g0 = Seq(
+        reservedPipelineTasks(0, 2, Seq.empty, Some(7), "pool-0"),
+        reservedPipelineTasks(1, 1, Seq(7), None, "pool-0"))
+      val g1 = Seq(
+        reservedPipelineTasks(2, 2, Seq.empty, Some(8), "pool-1"),
+        reservedPipelineTasks(3, 1, Seq(8), None, "pool-1"))
+      registerReservedPipeline(scheduler, g0, jobId = 0)
+      registerReservedPipeline(scheduler, g1, jobId = 1)
+      (g0 ++ g1).foreach(scheduler.submitTasks)
+
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 2)))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 2,
+        "Group 1 must not over-commit cores occupied by another pool's running BSP tasks")
+      val prep0 = requests.poll(10, TimeUnit.SECONDS)
+      assert(prep0 != null && prep0._1.forall(_.shuffleId == 7))
+      prep0._2.reply(true)
+      eventually(timeout(10.seconds)) {
+        val g0Launch = scheduler.resourceOffers(
+          IndexedSeq(WorkerOffer("executor0", "host0", 2))).flatten
+        assert(g0Launch.size === 2)
+      }
+
+      scheduler.pipelinedAdmission.expire(60000L)
+      assert(!failedTaskSet, "Queued FAIR group waiting behind an active group must not time out")
+
+      val bspManager = scheduler.taskSetManagerForAttempt(99, 0).get
+      val serVal = SparkEnv.get.serializer.newInstance().serialize(1)
+      bspLaunched.foreach { t =>
+        bspManager.handleSuccessfulTask(
+          t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+      }
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 2)))
+      assert(scheduler.pipelinedAdmission.reservedSlots === 4)
+      val prep1 = requests.poll(10, TimeUnit.SECONDS)
+      assert(prep1 != null && prep1._1.forall(_.shuffleId == 8))
+      prep1._2.reply(false)
+    }
+  }
+
+  test("resident shuffle waves gate build blockers, scale producer limits, and clean executors") {
+    val scheduler = setupScheduler()
+    val pending = scala.collection.mutable.HashSet(10, 11)
+    scheduler.installResidentShuffleWaves(
+      sid => pending.contains(sid),
+      sid => if (sid == 11) Array(10) else Array.emptyIntArray)
+
+    def residentTasks(
+        stageId: Int,
+        count: Int,
+        reads: Seq[Int],
+        writes: Option[Int]): TaskSet = {
+      val props = new Properties()
+      props.setProperty("spark.sql.execution.root.id", "1")
+      new TaskSet(
+        Array.tabulate[Task[_]](count)(i => new FakeTask(stageId, i)),
+        stageId, 0, 0, props, 0, writes,
+        isPipelined = true,
+        isPipelinedShuffleReader = reads.nonEmpty,
+        pipelinedReaderShuffleIds = reads,
+        isPipelinedShuffleProducer = writes.nonEmpty)
+    }
+
+    val buildProd = residentTasks(0, 30, Seq.empty, Some(10))
+    val probeProd = residentTasks(1, 30, Seq.empty, Some(11))
+    val joinReader = residentTasks(2, 4, Seq(10, 11), None)
+    Seq(buildProd, probeProd, joinReader).foreach(scheduler.submitTasks)
+
+    // On a 32-core executor: probeProd (shuffle 11) is blocked on buildProd (shuffle 10),
+    // waitingReader reserves 25% (8 cores) on single-wave resident, and single active pure
+    // producer scales proportionally to 32 * 3 / 4 = 24 slots!
+    val firstOffer = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 32))).flatten
+    val firstStages = firstOffer.groupBy(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).view.mapValues(_.size).toMap
+    assert(firstStages.getOrElse(1, 0) === 0,
+      "Probe producer must stay deferred while build shuffle 10 has pending resident output")
+    assert(firstStages.getOrElse(2, 0) === 4)
+    assert(firstStages.getOrElse(0, 0) === 24,
+      s"32-core executor must scale single pure producer window to 24, got $firstStages")
+    assert(scheduler.knownExecutorTotalCpusSize === 1)
+
+    // Once build shuffle 10 finishes output, probeProd unblocks immediately.
+    pending.remove(10)
+    val secondOffer = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 4))).flatten
+    val secondStages = secondOffer.map(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).toSet
+    assert(secondStages === Set(1))
+
+    // Executor loss must retire executorTotalCpus entry so map remains bounded.
+    scheduler.executorLost("executor0", ExecutorProcessLost("test loss"))
+    assert(scheduler.knownExecutorTotalCpusSize === 0)
+  }
+
 }

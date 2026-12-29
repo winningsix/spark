@@ -45,7 +45,15 @@ private[spark] case class PipelinedGroupAdmission(
 private[spark] class StreamingShuffleGroupAdmission(
     conf: SparkConf,
     taskCpus: TaskSetManager => BigDecimal,
-    runningOn: (TaskSetManager, String) => Int) extends Logging {
+    runningOn: (TaskSetManager, String) => Int,
+    runningOutsideAdmittedOn: (Set[Int], String) => BigDecimal) extends Logging {
+
+  def this(
+      conf: SparkConf,
+      taskCpus: TaskSetManager => BigDecimal,
+      runningOn: (TaskSetManager, String) => Int) = {
+    this(conf, taskCpus, runningOn, (_, _) => BigDecimal(0))
+  }
   val enabled: Boolean = conf.get(STREAMING_SHUFFLE_GROUP_ADMISSION_ENABLED)
   private val minimumProducers = conf.get(STREAMING_SHUFFLE_GROUP_PRODUCER_WINDOW)
   private val maxGroups = conf.get(STREAMING_SHUFFLE_GROUP_MAX_CONCURRENT)
@@ -265,8 +273,12 @@ private[spark] class StreamingShuffleGroupAdmission(
     }.sum
   }
 
-  private def allReservedCpus(executorId: String): BigDecimal =
+  private[spark] def allReservedCpus(executorId: String): BigDecimal =
     groups.iterator.filterNot(_.failed).map(reservedCpus(_, executorId)).sum
+
+  private def admittedStageIds: Set[Int] =
+    groups.iterator.filter(g => g.admitted && !g.failed && !g.allStagesFinished)
+      .flatMap(_.descriptor.stages.iterator.map(_.stageId)).toSet
 
   /** Charge reservations as well as running tasks, without double-counting launched tasks. */
   def syncPoolAccounting(): Unit = groups.foreach { g =>
@@ -340,15 +352,22 @@ private[spark] class StreamingShuffleGroupAdmission(
     groups.toSeq.filter(g => !g.failed && g.managers.values.exists { m =>
       !m.isActiveForScheduling && m.numCompletedTasks != m.numTasks
     }).foreach(g => fail(g, "A reserved pipelined task set was aborted"))
-    groups.filter(g => g.allTaskSetsSubmitted && !g.failed && g.readyAt.isEmpty)
-      .foreach(_.readyAt = Some(now))
+    val hasActiveGroup = groups.exists { g =>
+      !g.failed && !g.allStagesFinished && (g.admitted || g.slots.nonEmpty)
+    }
+    groups.filter { g =>
+      g.allTaskSetsSubmitted && !g.failed && g.readyAt.isEmpty &&
+        (!hasActiveGroup || g.admitted || g.slots.nonEmpty)
+    }.foreach(_.readyAt = Some(now))
     expire(now)
+    val admittedStages = admittedStageIds
     lazy val reservationHeadroom = offers.indices.iterator
       .filter(i => receiveExecutors(offers(i).executorId))
       .map { i =>
         val execId = offers(i).executorId
         val cap = executorCapacity.getOrElse(execId, availableCpus(i))
-        (cap - allReservedCpus(execId)).max(BigDecimal(0))
+        val outside = runningOutsideAdmittedOn(admittedStages, execId)
+        (cap - allReservedCpus(execId) - outside).max(BigDecimal(0))
       }.sum
     val candidates = ordered.flatMap(m => byStage.get(m.stageId)).distinct
       .filter(g => g.allTaskSetsSubmitted && !g.failed && !g.admitted && !g.allStagesFinished)
@@ -372,24 +391,27 @@ private[spark] class StreamingShuffleGroupAdmission(
       candidates.filter(_.slots.isEmpty).take(math.min(1, math.max(0, groupLimit - active)))
     }
     targets.foreach { g =>
-      val requireComplete = capacityAdmission && active > 0 && g.slots.isEmpty
-      // For sibling groups under capacitySharing, check per-executor total capacity minus
-      // existing reserved slots (ignoring finite elastic extra producers that will soon free
-      // their cores) so sibling groups overlap immediately while staying 100% deadlock-free.
+      val requireComplete = active > 0 && g.slots.isEmpty
+      // For additional groups while another group is active, check per-executor capacity minus
+      // existing reserved slots and any non-admitted running tasks across other FAIR pools so
+      // concurrent pools never over-commit executor cores or hoard partial idle reservations.
       val enough = !requireComplete || {
+        val currentAdmitted = admittedStageIds
         val free = offers.indices.iterator.filter(i => receiveExecutors(offers(i).executorId))
           .map { i =>
             val execId = offers(i).executorId
             val cap = executorCapacity.getOrElse(execId, availableCpus(i))
-            (cap - allReservedCpus(execId)).max(BigDecimal(0))
+            val outside = runningOutsideAdmittedOn(currentAdmitted, execId)
+            (cap - allReservedCpus(execId) - outside).max(BigDecimal(0))
           }.sum
         free >= minimumReservationCpus(g)
       }
       if (enough) {
+        if (g.readyAt.isEmpty) g.readyAt = Some(now)
         reserve(
           g, offers, availableCpus,
           relaxBalance = g.readyAt.exists(t => now - t >= agingMs),
-          useTotalCapacity = requireComplete)
+          useTotalCapacity = capacityAdmission && requireComplete)
         if (requireComplete && g.admitted && !ordered.headOption.exists(m =>
             g.managers.contains(m.stageId)) && g.readyAt.exists(t => now - t < agingMs)) {
           logDebug(s"Admitted sibling shuffle group job=${g.descriptor.jobId} " +
@@ -421,10 +443,15 @@ private[spark] class StreamingShuffleGroupAdmission(
     }
     // Running tallies so each demanded slot costs O(offers), not O(offers * all slots).
     val placed = mutable.HashSet.empty[(Int, Int)] ++= group.slots.map(s => (s.stageId, s.index))
+    val currentAdmitted = if (useTotalCapacity) admittedStageIds else Set.empty[Int]
     val usedByExecutor = mutable.HashMap.empty[String, BigDecimal]
     def usedOn(executorId: String): BigDecimal =
       usedByExecutor.getOrElseUpdate(executorId,
-        if (useTotalCapacity) allReservedCpus(executorId) else allIdleCpus(executorId))
+        if (useTotalCapacity) {
+          allReservedCpus(executorId) + runningOutsideAdmittedOn(currentAdmitted, executorId)
+        } else {
+          allIdleCpus(executorId)
+        })
     val slotsOnExecutor = mutable.HashMap.empty[String, Int] ++=
       group.slots.groupBy(_.executorId).view.mapValues(_.size)
     val producerOk = mutable.HashMap.empty[(Int, String), Boolean]
