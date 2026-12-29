@@ -232,7 +232,12 @@ case class ConvertSortMergeJoinToShuffledHashJoin(ensureRequirements: EnsureRequ
    * case mapping can grow the UTF-8 byte length - arithmetic on strings) is treated as potentially
    * widening.
    */
-  private def isSizeBoundedExpr(expr: Expression): Boolean = {
+  private def isSizeBoundedExpr(expr: Expression): Boolean =
+    ConvertSortMergeJoinToShuffledHashJoin.isSizeBoundedExpr(expr)
+}
+
+private[adaptive] object ConvertSortMergeJoinToShuffledHashJoin {
+  def isSizeBoundedExpr(expr: Expression): Boolean = {
     if (UnsafeRow.isFixedLength(expr.dataType)) {
       return true
     }

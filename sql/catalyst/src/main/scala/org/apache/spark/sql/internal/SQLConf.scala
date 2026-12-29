@@ -2198,6 +2198,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val ADAPTIVE_SINGLE_PARTITION_GLOBAL_SORT_THRESHOLD =
+    buildConf("spark.sql.adaptive.singlePartitionGlobalSortThreshold")
+      .internal()
+      .doc("Configures the maximum combined runtime size in bytes of materialized child " +
+        "shuffle stages at or below which adaptive execution replaces a terminal global sort's " +
+        "RangePartitioning shuffle with SinglePartition, avoiding the separate " +
+        "RangePartitioner sketch-sampling job. Setting this value to 0 or negative disables " +
+        "the optimization.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefaultString("16MB")
+
   val ADAPTIVE_CUSTOM_COST_EVALUATOR_CLASS =
     buildConf("spark.sql.adaptive.customCostEvaluatorClass")
       .doc("The custom cost evaluator class to be used for adaptive execution. If not being set," +
@@ -6478,6 +6491,17 @@ object SQLConf {
       .checkValue(_ >= -1,
         "The threshold of window group limit must be -1, 0 or positive integer.")
       .createWithDefault(1000)
+
+  val WINDOW_GROUP_LIMIT_HASH_PARTIAL_ENABLED =
+    buildConf("spark.sql.window.groupLimit.hashPartial.enabled")
+      .internal()
+      .doc("When true, partial WindowGroupLimitExec over unsorted, unclustered input with " +
+        "bounded k (<= 1024) uses a single-pass, epoch-bounded hash top-k buffer instead of " +
+        "requiring a pre-shuffle local sort.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val COLLAPSE_WINDOW_WITH_EMPTY_ORDER_SPEC_IN_CHILD =
     buildConf("spark.sql.optimizer.collapseWindowWithEmptyOrderSpecInChild")

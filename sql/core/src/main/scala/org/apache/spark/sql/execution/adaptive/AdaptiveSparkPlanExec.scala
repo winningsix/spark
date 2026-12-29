@@ -198,6 +198,7 @@ case class AdaptiveSparkPlanExec(
       // local sort left dangling right below the extra shuffle that skew join optimization may
       // insert between two joins.
       RemoveRedundantSorts,
+      OptimizeSmallGlobalSort,
       // Must run after `ReplaceHashWithSortAgg` and `RemoveRedundantSorts`, which decide which
       // operators rely on a scan's ordering, and before `AQEEnablePipelinedShuffle`, which then
       // sees that a packed shuffle's input width is unknown and keeps the plan regular.
