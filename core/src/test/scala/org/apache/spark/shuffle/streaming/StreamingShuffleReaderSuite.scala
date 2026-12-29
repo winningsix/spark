@@ -18,7 +18,14 @@
 package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, TimeoutException, TimeUnit}
+import java.util.concurrent.{
+  CompletableFuture,
+  CountDownLatch,
+  LinkedBlockingQueue,
+  Semaphore,
+  TimeoutException,
+  TimeUnit
+}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -37,7 +44,10 @@ import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
-import org.apache.spark.internal.config.SHUFFLE_MANAGER_INCREMENTAL
+import org.apache.spark.internal.config.{
+  SHUFFLE_MANAGER_INCREMENTAL,
+  STREAMING_SHUFFLE_READER_MAX_MEMORY
+}
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.TransportClient
@@ -110,6 +120,8 @@ class StreamingShuffleReaderSuite
     val context = createTaskContext(sc.conf, 0)
     try {
       new StreamingShuffleManager().getReader[Int, Int](handle, 0, 1, 0, 1, context, null)
+        .asInstanceOf[StreamingShuffleReader[Int, Int]]
+        .ensureStarted()
       f
     } finally {
       context.markTaskCompleted(None)
@@ -300,6 +312,7 @@ class StreamingShuffleReaderSuite
       withLogAppender(appender, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
         val reader = new StreamingShuffleReader[Int, Int](
           new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0)
+        reader.ensureStarted()
         try {
           // Discovery reserves the reader's memory once it learns the number of writers, right
           // before it starts waiting for the missing one.
@@ -335,8 +348,8 @@ class StreamingShuffleReaderSuite
       }
     }
     // The reader takes only its conf, security manager and tracker from SparkEnv, so a mock with
-    // those three stands in for an executor's SparkEnv. The shuffle dependency is a mock because
-    // the reader does not use it until it reads.
+    // those three stands in for an executor's SparkEnv. Only the dependency's map count is
+    // needed to size the client pool while the reader waits for the tracker.
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
     when(env.securityManager).thenReturn(new SecurityManager(conf))
@@ -347,7 +360,9 @@ class StreamingShuffleReaderSuite
     withLogAppender(appender, loggerNames = Seq(classOf[StreamingShuffleReader[_, _]].getName)) {
       SparkEnv.set(env)
       val reader = try {
-        new StreamingShuffleReader[Int, Int](handle, context, reducePartitionId = 0)
+        val r = new StreamingShuffleReader[Int, Int](handle, context, reducePartitionId = 0)
+        r.ensureStarted()
+        r
       } finally {
         SparkEnv.set(null)
       }
@@ -392,6 +407,7 @@ class StreamingShuffleReaderSuite
             throw new IllegalStateException("The client creation was not interrupted.")
           }
         }
+        reader.ensureStarted()
         try {
           assert(connecting.await(10, TimeUnit.SECONDS))
         } finally {
@@ -417,6 +433,7 @@ class StreamingShuffleReaderSuite
       try {
         val reader = new StreamingShuffleReader[Int, Int](
           new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0)
+        reader.ensureStarted()
         eventually(timeout(10.seconds), interval(10.milliseconds)) {
           assert(reader.taskDiscoveryExecutor.getCompletedTaskCount == 1)
         }
@@ -444,6 +461,144 @@ class StreamingShuffleReaderSuite
         ThreadUtils.awaitResult(records, 10.seconds) shouldBe empty
       } finally {
         context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("reader surfaces error and task failure recorded while waiting on term-ack semaphore") {
+    val boom = new SparkException("term-ack failure")
+    val triggers: Seq[
+        (String, (StreamingShuffleReader[Int, Int], TaskContextImpl) => Unit)] = Seq(
+      ("errorNotifier", (reader, _) => reader.errorNotifier.markError(boom)),
+      ("taskFailure", (_, ctx) => ctx.markTaskFailed(boom)))
+
+    for ((label, trigger) <- triggers) {
+      withClue(s"trigger=$label: ") {
+        withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+          val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+            .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+          tracker.registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+          tracker.registerShuffleWriterTask(
+            shuffleId = 0,
+            mapId = 0L,
+            location = StreamingShuffleTaskLocation("exec-1", "localhost", 1))
+          val dep =
+            new ShuffleDependency[Int, Int, Int](sc.emptyRDD[(Int, Int)], new HashPartitioner(1))
+          val context = createTaskContext(sc.conf, 0)
+          try {
+            // Stub createClient with an inert TransportClient mock so task discovery records one
+            // connected writer without opening a socket, leaving allTermAcksSentNotice at zero
+            // permits when the final TerminationControlMessage is dequeued.
+            val reader = new StreamingShuffleReader[Int, Int](
+                new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
+              // A safety poll must not be able to satisfy the five-second wakeup bound.
+              override private[streaming] def ackWaitIntervalMs: Long = 60000L
+
+              override protected def createClient(
+                  mapId: Int,
+                  remoteHost: String,
+                  remotePort: Int): TransportClient = mock[TransportClient]
+            }
+            reader.ensureStarted()
+            eventually(timeout(10.seconds), interval(10.milliseconds)) {
+              assert(reader.taskDiscoveryExecutor.getCompletedTaskCount == 1)
+            }
+
+            reader.messageQueue.put(new TerminationControlMessage(0, 0))
+            val readError = new CompletableFuture[Throwable]()
+            val readerThread = new Thread(() => {
+              try {
+                reader.read().hasNext
+                readError.complete(null)
+              } catch {
+                case t: Throwable => readError.complete(t)
+              }
+            })
+            readerThread.setDaemon(true)
+            readerThread.start()
+
+            eventually(timeout(10.seconds), interval(10.milliseconds)) {
+              assert(readerThread.getState == Thread.State.TIMED_WAITING)
+              assert(readerThread.getStackTrace.exists(frame =>
+                frame.getClassName == classOf[Semaphore].getName &&
+                  frame.getMethodName == "tryAcquire"))
+            }
+            assert(!readError.isDone)
+
+            // Both listeners release allTermAcksSentNotice; checkTaskFailure() after tryAcquire
+            // must throw boom instead of letting handleTerminationMessage return true.
+            trigger(reader, context)
+            try {
+              readError.get(5, TimeUnit.SECONDS) should be theSameInstanceAs boom
+            } catch {
+              case _: TimeoutException => fail("Reader did not wake on the term-ack semaphore")
+            } finally {
+              readerThread.interrupt()
+              readerThread.join(5000L)
+            }
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
+      }
+    }
+  }
+
+  test("reader defers discovery, 128 MiB MemoryConsumer, and connections until first hasNext") {
+    val conf = newConf().set(STREAMING_SHUFFLE_READER_MAX_MEMORY, 128 << 20)
+    withSpark(new SparkContext("local[2]", "lazy-reader-startup", conf)) { sc =>
+      val numReduces = 64
+      val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      tracker.registerShuffle(shuffleId = 41, numMaps = 1, numReduces = numReduces, jobId = 0)
+      val rdd = sc.parallelize(Seq.empty[(Int, Int)], numSlices = 1)
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(numReduces))
+      val handle = new StreamingShuffleHandle(41, dep)
+      val manager = SparkEnv.get.pipelinedShuffleManager.asInstanceOf[StreamingShuffleManager]
+      val readerContexts = Array.tabulate(numReduces)(i => createTaskContext(sc.conf, i))
+      try {
+        val readersAndIterators = Array.tabulate(numReduces) { i =>
+          val r = manager.getReader[Int, Int](handle, 0, 1, i, i + 1, readerContexts(i), null)
+            .asInstanceOf[StreamingShuffleReader[Int, Int]]
+          (r, r.read())
+        }
+
+        // Unread readers allocate 0 discovery threads, 0 Netty client factories, 0 B memory,
+        // and 0 connections.
+        readersAndIterators.foreach { case (r, _) =>
+          r.isDiscoveryStarted shouldBe false
+          r.taskDiscoveryExecutor shouldBe null
+          r.clientCreationExecutor shouldBe null
+          r.clientFactory shouldBe null
+          r.memoryUsedBytes shouldBe 0L
+          r.clientMap.size() shouldBe 0
+        }
+
+        // Pre-read cancellation on partitions 1..63 keeps resource usage at zero.
+        (1 until numReduces).foreach { i =>
+          readerContexts(i).markTaskCompleted(None)
+          val (r, it) = readersAndIterators(i)
+          r.ensureStarted()
+          r.isDiscoveryStarted shouldBe false
+          r.memoryUsedBytes shouldBe 0L
+          r.taskDiscoveryExecutor shouldBe null
+          r.clientFactory shouldBe null
+          assert(it != null)
+        }
+
+        // Pulling hasNext on partition 0 lazily starts discovery and acquires the 128 MiB budget.
+        val (r0, it0) = readersAndIterators(0)
+        val pullFuture = Future(it0.hasNext)(ExecutionContext.global)
+        eventually(timeout(10.seconds), interval(10.milliseconds)) {
+          r0.isDiscoveryStarted shouldBe true
+          r0.memoryUsedBytes shouldBe (128L << 20)
+        }
+        readerContexts(0).markInterrupted("cancelled")
+        intercept[Exception](ThreadUtils.awaitResult(pullFuture, 10.seconds))
+      } finally {
+        readerContexts.foreach { ctx =>
+          if (!ctx.isCompleted()) ctx.markTaskCompleted(None)
+        }
       }
     }
   }
