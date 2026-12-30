@@ -293,15 +293,39 @@ SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
 SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
 SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
--- ASSERT ERROR: other names, another order or number of attributes, or no cast of an attribute.
-SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+-- Explicit CAST between OBJECT types with the same attribute names in another order.
 SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>);
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>);
+-- ASSERT ERROR: other names or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(object('a', true) AS OBJECT<a DATE>);
--- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
+-- ASSERT ERROR: TRY_CAST between OBJECT types.
 SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+-- Explicit CAST between OBJECT and STRUCT: by position to a STRUCT, and by name to an OBJECT.
 SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(object('a', '1', 'b', 2) AS STRUCT<b: INT, x: STRING>) AS s;
 SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<b STRING, A INT>);
+SELECT CAST(CAST(NULL AS STRUCT<a: INT, b: INT>) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('s', named_struct('x', '3', 'y', CAST(NULL AS STRING)), 'o', object('z', 4))
+  AS OBJECT<o STRUCT<a: STRING>, s OBJECT<y INT, x INT>>);
+SELECT typeof(CAST(array(named_struct('a', 1)) AS ARRAY<OBJECT<a STRING>>)),
+  typeof(CAST(map('k', object('a', 1)) AS MAP<STRING, STRUCT<x: STRING>>));
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of a field.
+SELECT CAST(named_struct('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', true) AS OBJECT<a DATE>);
+SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
+-- ASSERT ERROR: TRY_CAST and implicit casts between OBJECT and STRUCT.
+SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
+SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT coalesce(named_struct('a', 1), object('a', 1));
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
@@ -526,8 +550,8 @@ CREATE TEMPORARY FUNCTION object_return_widen()
 SELECT object_return_widen();
 DROP TEMPORARY FUNCTION object_return_widen;
 
--- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
--- return assignments are rejected.
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, and STRUCT/OBJECT return
+-- assignments are rejected.
 CREATE TEMPORARY FUNCTION object_return_reordered()
   RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
 CREATE TEMPORARY FUNCTION object_return_renamed()
@@ -536,12 +560,17 @@ CREATE TEMPORARY FUNCTION object_return_degree()
   RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
 CREATE TEMPORARY FUNCTION object_return_incompatible()
   RETURNS OBJECT<a INT> RETURN object('a', array(1));
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+-- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
+SELECT object_return_nullable();
+DROP TEMPORARY FUNCTION object_return_nullable;
 
 -- Function arguments and parameter defaults are assigned by the same rule.
 CREATE TEMPORARY FUNCTION object_param(

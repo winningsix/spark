@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
@@ -39,7 +40,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{AUTO_GENERATED_ALIAS, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
@@ -3849,7 +3850,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // inner when the filter rejects nulls. A semi or anti join outputs no lookup column.
         case LeftOuter | LeftSemi | LeftAnti => (Nil, Nil)
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       val pushed = leftFilterConditions ++ rightFilterConditionsToPush ++ newJoinConditions
       if (pushed.isEmpty) {
@@ -3876,7 +3877,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // fail, as ExprUtils.canEvaluateUnconditionally decides, and otherwise on the joined rows.
         case LeftOuter | LeftAnti => Nil
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       if (leftJoinConditionsToPush.isEmpty && rightJoinConditions.isEmpty) {
         j
@@ -4150,7 +4151,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
     // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
         if !projectList.exists(hasUnevaluableExpr) &&
-          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
+          !projectList.exists(LoadFileContent.readsFile) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -4168,7 +4169,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
+        if !hasUnevaluableExpr(condition) && !LoadFileContent.readsFile(condition) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)

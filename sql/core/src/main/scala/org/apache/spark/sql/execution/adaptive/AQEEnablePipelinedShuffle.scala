@@ -21,8 +21,12 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
+<<<<<<< HEAD
 import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
+=======
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, ORDERED_LIMIT, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+>>>>>>> upstream/master
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -107,7 +111,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 
   private def isCandidate(s: ShuffleExchangeLike, shared: Set[SparkPlan]): Boolean =
-    !isPipelined(s) && !s.isCreatedForSubplanReuse &&
+    !isPipelined(s) && !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**
