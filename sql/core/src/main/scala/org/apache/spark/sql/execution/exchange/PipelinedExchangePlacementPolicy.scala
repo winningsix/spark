@@ -237,12 +237,22 @@ private[sql] object PipelinedExchangePlacementPolicy {
 
   val barrier = TreeNodeTag[Unit]("pipelinedShuffleBarrier")
 
+  def hasOutputs(q: ShuffleQueryStageExec): Boolean =
+    if (q.isMaterialized) {
+      q.mapStats.forall { stats =>
+        SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+          .getNumAvailableOutputs(stats.shuffleId) == q.shuffle.numMappers
+      }
+    } else {
+      hasOutputs(q.shuffle)
+    }
+
   def hasOutputs(s: ShuffleExchangeLike): Boolean = s match {
     case e: ShuffleExchangeExec => e.initializedShuffleId.exists { id =>
       SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
         .getNumAvailableOutputs(id) == e.numMappers
     }
-    // A custom exchange exposes no non-initializing way to verify retained map outputs.
+    // An unmaterialized custom exchange exposes no non-initializing way to verify map outputs.
     case _ => false
   }
 
