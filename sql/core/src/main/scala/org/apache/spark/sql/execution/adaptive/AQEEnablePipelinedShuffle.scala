@@ -21,12 +21,8 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-<<<<<<< HEAD
 import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
-=======
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, ORDERED_LIMIT, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
->>>>>>> upstream/master
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -151,7 +147,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
           out += l.id
           out += r.id
         // A deferred partner of an accepted barrier may be replanned as a fresh exchange.
-        // Include it in placement so localSuffix can restore the cut, never flip it alone.
+        // Include it in placement so localSuffix can pipeline an eligible probe or restore the cut.
         case (Some(l), None) if materializedBarrier(j.right) => out += l.id
         case (None, Some(r)) if materializedBarrier(j.left) => out += r.id
         case _ => // asymmetric (a broadcast side, a materialized stage, no clean input): skip

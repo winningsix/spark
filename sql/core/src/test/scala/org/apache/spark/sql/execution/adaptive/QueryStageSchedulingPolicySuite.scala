@@ -396,4 +396,46 @@ class QueryStageSchedulingPolicySuite extends PlanTest with LocalSparkSession
       }
     }
   }
+
+  test("standalone 2-way SHUFFLE_HASH join cuts build in wave 1 and pipelines probe in wave 2") {
+    val waves = new ConcurrentLinkedQueue[StageWaveContext]()
+    withSession { ext =>
+      SelectivePipelinedExecutionExtension(ext)
+      ext.injectQueryStageSchedulingPolicy(_ => w => {
+        waves.add(w)
+        Nil
+      })
+    } { session =>
+      withSQLConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "true") {
+        // Test both full build partitions and a sparse build with an empty partition so Wave 2
+        // exercises pipelined probe execution and empty-build probe draining.
+        for ((buildRows, expected) <- Seq(4 -> (0L until 4L), 1 -> Seq(0L))) {
+          waves.clear()
+          val df = session.sql(
+            s"""SELECT /*+ SHUFFLE_HASH(b) */ a.id
+               |FROM range(0, 20, 1, 2) a
+               |JOIN range(0, $buildRows, 1, 2) b ON a.id = b.id""".stripMargin)
+          assert(df.collect().map(_.getLong(0)).sorted.toSeq == expected)
+
+          // Wave 1 saw both join inputs tagged as barriers and deferred probe behind build;
+          // Wave 2 pipelined probe inline so no second non-result wave was needed.
+          assert(waves.size == 1)
+          val first = waves.remove()
+          assert(first.readyExchanges.size == 2)
+          assert(first.readyExchanges.forall(_.exchange.containsTag(
+            PipelinedExchangePlacementPolicy.barrier)))
+
+          val executed = df.queryExecution.executedPlan
+          val shj = collect(executed) { case j: ShuffledHashJoinExec => j }.head
+          val probeExchanges = collect(shj.left) { case s: ShuffleExchangeExec => s }
+          val buildStages = collect(shj.right) { case q: ShuffleQueryStageExec => q }
+          assert(probeExchanges.size == 1 && probeExchanges.head.pipelined)
+          assert(buildStages.size == 1 && buildStages.head.isMaterialized)
+          assert(buildStages.head.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier))
+          assert(collect(executed) { case s: ShuffleExchangeExec => s.pipelined } ==
+            Seq(true, false))
+        }
+      }
+    }
+  }
 }

@@ -21,13 +21,14 @@ import scala.collection.mutable
 
 import org.apache.spark.{MapOutputTrackerMaster, SparkEnv}
 import org.apache.spark.annotation.Unstable
+import org.apache.spark.sql.catalyst.plans.{FullOuter, RightOuter}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.{InputAdapter, SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{BuildFirstStageSchedulingPolicy, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.Shuffle
-import org.apache.spark.sql.execution.joins.{ShuffledJoin, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
 
 /**
@@ -162,9 +163,7 @@ object SelectivePipelinedPlacementPolicy extends PipelinedExchangePlacementPolic
       isAdaptive: Boolean,
       conf: SQLConf): Set[Int] = {
     val barriers = mutable.HashSet.empty[Int]
-    val buildFirstActive = conf.getConf(SQLConf.ADAPTIVE_BUILD_FIRST_STAGE_SCHEDULING_ENABLED) ||
-      plan.session.sessionState.adaptiveRulesHolder.queryStageSchedulingPolicies.contains(
-        BuildFirstStageSchedulingPolicy)
+    val buildFirstActive = PipelinedExchangePlacementPolicy.isBuildFirstActive(plan, conf)
     if (isAdaptive && buildFirstActive) {
       plan.foreach {
         case j: ShuffledJoin =>
@@ -201,13 +200,35 @@ object SelectivePipelinedPlacementPolicy extends PipelinedExchangePlacementPolic
     if (standaloneSortExchangeIds(plan).contains(exchange.id)) return false
 
     val sc = plan.session.sparkContext
-    val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+    val slots = sc.maxNumConcurrentTasksForPipelinedGroup(
+      sc.resourceProfileManager.defaultResourceProfile)
     val maxRatio = conf.getConf(SQLConf.PIPELINED_SHUFFLE_MAX_PARTITION_TO_SLOT_RATIO).toLong
     slots <= 0 || exchange.outputPartitioning.numPartitions.toLong <= slots.toLong * maxRatio
   }
 }
 
 private[sql] object PipelinedExchangePlacementPolicy {
+  private case class LocalPlacement(
+      suffix: Set[Int],
+      barriers: Set[Int],
+      deferredProbes: Set[Int] = Set.empty,
+      asymmetricProbes: Set[Int] = Set.empty)
+
+  private[exchange] def isBuildFirstActive(plan: SparkPlan, conf: SQLConf): Boolean =
+    conf.getConf(SQLConf.ADAPTIVE_BUILD_FIRST_STAGE_SCHEDULING_ENABLED) ||
+      plan.session.sessionState.adaptiveRulesHolder.queryStageSchedulingPolicies.contains(
+        BuildFirstStageSchedulingPolicy)
+
+  private def canPipelineAsymmetricProbe(
+      j: ShuffledJoin,
+      probeOnLeft: Boolean,
+      conf: SQLConf): Boolean = j match {
+    case _: ShuffledHashJoinExec => true
+    case smj: SortMergeJoinExec if !conf.getConf(SQLConf.SKEW_JOIN_ENABLED) =>
+      if (probeOnLeft) smj.joinType != RightOuter
+      else smj.joinType == RightOuter || smj.joinType == FullOuter
+    case _ => false
+  }
   def effectivePolicy(
       sessionState: SessionState,
       conf: SQLConf): PipelinedExchangePlacementPolicy = {
@@ -258,16 +279,34 @@ private[sql] object PipelinedExchangePlacementPolicy {
 
   def applyLocal(plan: SparkPlan, ids: Set[Int], isAdaptive: Boolean): SparkPlan = {
     val policy = effectivePolicy(plan.session.sessionState, plan.conf)
-    val (suffix, barriers) = if (policy eq NoopPipelinedExchangePlacementPolicy) {
-      (ids, Set.empty[Int])
+    val placement = if (policy eq NoopPipelinedExchangePlacementPolicy) {
+      LocalPlacement(ids, Set.empty)
     } else {
       localSuffix(plan, ids, isAdaptive, policy)
     }
-    if (suffix.isEmpty || plan.exists(PipelinedShuffleEligibility.unsupportedShuffle) ||
-        !PipelinedShuffleEligibility.fitsLocalCapacity(plan, suffix)) {
+    if (plan.exists(PipelinedShuffleEligibility.unsupportedShuffle)) return plan
+    val (suffix, barriers) = if (placement.suffix.nonEmpty) {
+      if (PipelinedShuffleEligibility.fitsLocalCapacity(plan, placement.suffix)) {
+        (placement.suffix, placement.barriers)
+      } else {
+        val narrowed = placement.suffix -- placement.asymmetricProbes
+        if (narrowed.nonEmpty && PipelinedShuffleEligibility.fitsLocalCapacity(plan, narrowed)) {
+          (narrowed, placement.barriers ++ placement.asymmetricProbes)
+        } else {
+          return plan
+        }
+      }
+    } else if (placement.deferredProbes.nonEmpty && placement.barriers.nonEmpty &&
+        PipelinedShuffleEligibility.fitsLocalCapacity(plan, placement.deferredProbes)) {
+      (Set.empty[Int], placement.barriers)
+    } else {
       return plan
     }
-    val marked = PipelinedShuffleEligibility.markExchanges(plan)(s => suffix(s.id))
+    val marked = if (suffix.nonEmpty) {
+      PipelinedShuffleEligibility.markExchanges(plan)(s => suffix(s.id))
+    } else {
+      plan
+    }
     if (barriers.isEmpty) return marked
 
     // Only publish barriers on the accepted plan. Tag-only copies are structurally equal to
@@ -285,18 +324,38 @@ private[sql] object PipelinedExchangePlacementPolicy {
       plan: SparkPlan,
       ids: Set[Int],
       isAdaptive: Boolean,
-      policy: PipelinedExchangePlacementPolicy): (Set[Int], Set[Int]) = {
+      policy: PipelinedExchangePlacementPolicy): LocalPlacement = {
+    val buildFirstActive = isAdaptive && isBuildFirstActive(plan, plan.conf)
     val cuts = policy.selectSubgroupBarrierIds(ids, plan, isAdaptive, plan.conf)
     def allowed(s: ShuffleExchangeLike): Boolean =
       !cuts(s.id) && policy.canPipelineExchange(s, plan, isAdaptive, plan.conf)
     val suffix = Set.newBuilder[Int]
     val barriers = Set.newBuilder[Int]
+    val deferredProbes = Set.newBuilder[Int]
+    val asymmetricProbes = Set.newBuilder[Int]
+    def containsId(subplan: SparkPlan, targetId: Int): Boolean = subplan.exists {
+      case Shuffle(s) => s.id == targetId
+      case _ => false
+    }
     def visit(p: SparkPlan): Boolean = p match {
       case j: ShuffledJoin if isAdaptive =>
-        // AQE only admits the two immediate join inputs as a pair.
         val pair = j.collect { case Shuffle(s) if ids(s.id) => s }
-        if (pair.size == 2 && pair.forall(allowed)) suffix ++= pair.map(_.id)
-        else barriers ++= pair.map(_.id)
+        if (pair.size == 2 && pair.forall(allowed)) {
+          suffix ++= pair.map(_.id)
+        } else if (pair.size == 2 && buildFirstActive) {
+          val (_, probeSide) = BuildFirstStageSchedulingPolicy.joinBuildAndProbe(j, plan.conf)
+          pair.find(s => containsId(probeSide, s.id))
+            .filter(s => allowed(s) &&
+              canPipelineAsymmetricProbe(j, probeSide eq j.left, plan.conf))
+            .foreach(s => deferredProbes += s.id)
+          barriers ++= pair.map(_.id)
+        } else if (pair.size == 1 && buildFirstActive && allowed(pair.head) &&
+            canPipelineAsymmetricProbe(j, containsId(j.left, pair.head.id), plan.conf)) {
+          suffix += pair.head.id
+          asymmetricProbes += pair.head.id
+        } else {
+          barriers ++= pair.map(_.id)
+        }
         true
       case Shuffle(s) if ids(s.id) && allowed(s) =>
         suffix += s.id
@@ -307,6 +366,11 @@ private[sql] object PipelinedExchangePlacementPolicy {
         isAdaptive || hasOutputs(s)
       case _ => p.children.forall(visit)
     }
-    if (visit(plan)) (suffix.result(), barriers.result()) else (Set.empty, Set.empty)
+    if (visit(plan)) {
+      LocalPlacement(
+        suffix.result(), barriers.result(), deferredProbes.result(), asymmetricProbes.result())
+    } else {
+      LocalPlacement(Set.empty, Set.empty)
+    }
   }
 }
