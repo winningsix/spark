@@ -547,8 +547,16 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
         case None =>
           runFallback("regular shuffle prefix no longer available", None, reusePrefixes = false)
         case Some(prefixes) =>
+          val prevRequireMaterialized =
+            sparkContext.getLocalProperty("spark.sql.pipelined.requireMaterializedPrefix")
           try {
-            collect(pipelined)
+            sparkContext.setLocalProperty("spark.sql.pipelined.requireMaterializedPrefix", "true")
+            try {
+              collect(pipelined)
+            } finally {
+              sparkContext.setLocalProperty(
+                "spark.sql.pipelined.requireMaterializedPrefix", prevRequireMaterialized)
+            }
           } catch {
             case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
               runFallback("insufficient free task slots", Some(e), reusePrefixes = true)

@@ -181,11 +181,12 @@ class StreamingShuffleWriter[K, V](
   // independent raw block; this avoids constructing a framed OutputStream and copying through
   // it for every message.
   private val compressionCodec =
-    if (conf.get(STREAMING_SHUFFLE_COMPRESS).getOrElse(conf.get(SHUFFLE_COMPRESS))) {
-    Some(StreamingShuffleCompression.compressor)
-  } else {
-    None
-  }
+    if (conf.get(STREAMING_SHUFFLE_COMPRESS).getOrElse(
+        EXECUTOR_RECEIVE_SERVICE_ENABLED && conf.get(SHUFFLE_COMPRESS))) {
+      Some(StreamingShuffleCompression.compressor)
+    } else {
+      None
+    }
   // A row larger than the network buffer cannot be packed with any neighbor and forces its own
   // (oversized) buffer, defeating the batching that BUFFER_SIZE is meant to enable.
   private val largeRowThreshold = BUFFER_SIZE
@@ -437,10 +438,15 @@ class StreamingShuffleWriter[K, V](
       val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
       val taskLocation = StreamingShuffleTaskLocation(
         SparkEnv.get.executorId, hostname, server.getPort, context.partitionId())
-      // The writer's replay buffer makes location publication safe to perform asynchronously:
-      // readers which race this publication discover the writer on their next tracker poll and
-      // drain all data produced in the meantime. Do not stall every producer on a driver RPC.
-      tracker.publishShuffleWriterTask(streamingShuffleHandle.shuffleId, mapId, taskLocation)
+      // The writer's replay buffer makes location publication safe to perform asynchronously on
+      // the shared executor server: readers which race this publication discover the writer on
+      // their next tracker poll and drain all data produced in the meantime. Dedicated per-task
+      // servers register synchronously so constructor failures close the owned server cleanly.
+      if (sharedExecutorServer.isDefined) {
+        tracker.publishShuffleWriterTask(streamingShuffleHandle.shuffleId, mapId, taskLocation)
+      } else {
+        tracker.registerShuffleWriterTask(streamingShuffleHandle.shuffleId, mapId, taskLocation)
+      }
       logDebug(log"Created shuffle server for writer ${MDC(LogKeys.SHUFFLE_WRITER_ID,
         shuffleWriterId)} at ${MDC(LogKeys.TASK_LOCATION, taskLocation)}" +
         log" for shuffle ${MDC(LogKeys.SHUFFLE_ID, streamingShuffleHandle.shuffleId)}")

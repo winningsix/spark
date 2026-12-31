@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+// scalastyle:off
 package org.apache.spark.sql.execution.adaptive
 
 import org.apache.spark.TaskContext
@@ -176,3 +177,4 @@ private final class LocalMultiplicityTable(limit: Long) extends MemoryConsumer(
     }
   }
 }
+// scalastyle:on

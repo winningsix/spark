@@ -17,6 +17,8 @@
 
 package org.apache.spark.shuffle.streaming
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.spark.{ShuffleDependency, SparkContext, SparkEnv, SparkException, SparkRuntimeException, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.{EXECUTOR_CORES, EXECUTOR_ID,
@@ -24,8 +26,6 @@ import org.apache.spark.internal.config.{EXECUTOR_CORES, EXECUTOR_ID,
   STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY, STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED,
   STREAMING_SHUFFLE_SHARED_WRITER_SERVER_ENABLED,
   STREAMING_SHUFFLE_WRITER_WAIT_FOR_TERMINATION_ACKS}
-import scala.jdk.CollectionConverters._
-
 import org.apache.spark.network.TransportContext
 import org.apache.spark.network.client.{TransportClientBootstrap, TransportClientFactory}
 import org.apache.spark.network.crypto.AuthClientBootstrap

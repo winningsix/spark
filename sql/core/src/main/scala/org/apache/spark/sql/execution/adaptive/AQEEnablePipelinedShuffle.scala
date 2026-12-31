@@ -510,6 +510,10 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
         }
       }
       unwrapRegularReused(rewritten)
+    } else if (!conf.localPipelinedShuffleEnabled &&
+        !SparkEnv.get.conf.get(config.STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED) &&
+        !SparkEnv.get.pipelinedShuffleManager.supportsUnmaterializedRegularBoundary) {
+      plan
     } else {
       flipEligibleExchanges(plan)
     }

@@ -49,7 +49,8 @@ private[adaptive] object CompositeFactJoin extends Rule[LogicalPlan] with Predic
       val terms = splitConjunctivePredicates(cond)
       if (fileInput(left)) {
         val range = terms.exists {
-          case LessThan(_: Attribute, _: Attribute) | GreaterThan(_: Attribute, _: Attribute) => true
+          case LessThan(_: Attribute, _: Attribute) | GreaterThan(_: Attribute, _: Attribute) =>
+            true
           case _ => false
         }
         Option.when(range && terms.exists(connects(_, left.outputSet, right.outputSet))) {

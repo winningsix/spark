@@ -1066,15 +1066,16 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
   private[exchange] def readsShuffleThroughUnsupportedConsumer(
       plan: SparkPlan,
       supportsUnmaterializedRegularBoundary: Boolean = false): Boolean = {
-    def reachesShuffle(p: SparkPlan): Boolean = p match {
-      case PipelinedShuffleEligibility.Shuffle(_) => true
-      case other => other.children.exists(reachesShuffle)
+    def visit(p: SparkPlan, unsupportedAncestor: Boolean): Boolean = {
+      if (unsupportedAncestor && PipelinedShuffleEligibility.Shuffle.unapply(p).isDefined) {
+        true
+      } else {
+        val unsupported = unsupportedAncestor ||
+          PipelinedShuffleEligibility.isUnsupportedConsumer(
+            p, supportsUnmaterializedRegularBoundary)
+        p.children.exists(visit(_, unsupported))
+      }
     }
-    plan.exists {
-      case p if PipelinedShuffleEligibility.isUnsupportedConsumer(
-          p, supportsUnmaterializedRegularBoundary) =>
-        p.children.exists(reachesShuffle)
-      case _ => false
-    }
+    visit(plan, unsupportedAncestor = false)
   }
 }

@@ -1149,7 +1149,7 @@ class StreamingShuffleSuite
     }
 
     try {
-      handler.channelActive(client)
+      handler.register(client)
       checkControl(StreamingShuffleMessageType.CREDIT_CONTROL_MESSAGE)
       for (n <- 0 until 3) {
         val frame = ByteBuffer.allocate(48)

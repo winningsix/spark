@@ -292,7 +292,8 @@ trait SQLLastAttemptAccumulator[IN, OUT, PARTIAL, DRIVER_ACC]
 
 object SQLLastAttemptAccumulator extends Logging {
 
-  private[execution] def extractStageRDDScopes(sparkPlan: SparkPlan): Either[String, Seq[String]] = {
+  private[execution] def extractStageRDDScopes(
+      sparkPlan: SparkPlan): Either[String, Seq[String]] = {
     var bailOutReason: Option[String] = None
 
     // recurse, setting the bailOutReason on failure, or returning the list of scopes on success.

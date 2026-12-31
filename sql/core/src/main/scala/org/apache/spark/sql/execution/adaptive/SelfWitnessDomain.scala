@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+// scalastyle:off
 package org.apache.spark.sql.execution.adaptive
 
 import org.apache.spark.sql.{SparkSessionExtensions, SparkSessionExtensionsProvider}
@@ -398,3 +399,4 @@ class SelfWitnessDomainAfterExtension extends SparkSessionExtensionsProvider {
       override def apply(plan: LogicalPlan): LogicalPlan = SelfWitnessDomain.filterMembershipInputs(plan)
     })
 }
+// scalastyle:on

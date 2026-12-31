@@ -490,9 +490,9 @@ class QueryExecution(
     if (plan.isInstanceOf[PipelinedShuffleResultExec] || !needsRegularShuffle(plan)) {
       this
     } else {
-      val session = SparkSession.getOrCloneSessionWithConfigsOff(
-        sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED,
-          SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED))
+      val session = sparkSession.cloneSession()
+      session.sessionState.conf.setConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED, false)
+      session.sessionState.conf.setConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED, false)
       new QueryExecution(session, commandExecuted, mode = mode,
         shuffleCleanupModeOpt = shuffleCleanupModeOpt,
         refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))

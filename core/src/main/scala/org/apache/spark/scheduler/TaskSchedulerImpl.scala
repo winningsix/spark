@@ -1046,26 +1046,24 @@ private[spark] class TaskSchedulerImpl(
         val doneAt = readerAllMappersDoneAtMs.getOrElseUpdate(
           (taskSet.stageId, taskSet.taskSet.stageAttemptId), nowMs)
         val myComp = unreservedPlan.flatMap(_.componentByStage.get(taskSet.stageId))
-        val siblingRunningSameComp = myComp.isDefined && eligibleExecs.exists { other =>
+        val siblingRunningReaders = myComp.isDefined && eligibleExecs.exists { other =>
           other != execId && assignedOnExecutor(taskSet, other) < shareOf(other) &&
             executorIdToRunningTaskIds.get(other).exists { tids =>
               tids.exists { tid =>
                 val tsm = taskIdToTaskSetManager.get(tid)
                 tsm != null && tsm.runningTasksSet.contains(tid) &&
+                  tsm.taskSet.isPipelinedShuffleReader &&
                   unreservedPlan.flatMap(_.componentByStage.get(tsm.stageId)) == myComp
               }
             }
         }
-        return !siblingRunningSameComp && (nowMs - doneAt >= consumerStripeEscapeMs)
+        return !siblingRunningReaders && (nowMs - doneAt >= consumerStripeEscapeMs)
       }
       return !underWaveHasFree && !waitingReader
     }
     if (waitingReader) {
       return false
     }
-    val nowMs = clock.getTimeMillis()
-    val doneAt = readerAllMappersDoneAtMs.getOrElseUpdate(
-      (taskSet.stageId, taskSet.taskSet.stageAttemptId), nowMs)
     val underQuotaExecs = eligibleExecs.filter { other =>
       other != execId && assignedOnExecutor(taskSet, other) < shareOf(other)
     }
@@ -1079,12 +1077,30 @@ private[spark] class TaskSchedulerImpl(
     if (underQuotaHasFree) {
       return false
     }
+    val allUnderQuotaPinnedByLiveProducers = underQuotaExecs.forall { other =>
+      (capOf(other) - executorRunningCpusLocked(other) < taskCpus) &&
+        executorIdToRunningTaskIds.get(other).exists { tids =>
+          tids.exists { tid =>
+            val tsm = taskIdToTaskSetManager.get(tid)
+            tsm != null && tsm.runningTasksSet.contains(tid) &&
+              tsm.taskSet.isPipelinedShuffleProducer &&
+              !tsm.taskSet.shuffleId.exists(pendingResidentOutput)
+          }
+        }
+    }
+    if (allUnderQuotaPinnedByLiveProducers) {
+      return true
+    }
+    val nowMs = clock.getTimeMillis()
+    val doneAt = readerAllMappersDoneAtMs.getOrElseUpdate(
+      (taskSet.stageId, taskSet.taskSet.stageAttemptId), nowMs)
     val myComp = unreservedPlan.flatMap(_.componentByStage.get(taskSet.stageId))
     val underQuotaRunningSameComp = myComp.isDefined && underQuotaExecs.exists { other =>
       executorIdToRunningTaskIds.get(other).exists { tids =>
         tids.exists { tid =>
           val tsm = taskIdToTaskSetManager.get(tid)
           tsm != null && tsm.runningTasksSet.contains(tid) &&
+            tsm.taskSet.isPipelinedShuffleReader &&
             unreservedPlan.flatMap(_.componentByStage.get(tsm.stageId)) == myComp
         }
       }
@@ -1598,26 +1614,30 @@ private[spark] class TaskSchedulerImpl(
         r.taskSet.pipelinedReaderShuffleIds.exists(residentWaveShuffle)
       waveCapable && hasUnlaunchedUpstreamProducers(r, producersByShuffleMap)
     }.map(_.stageId).toSet
-    val scheduledTaskSets = offerPlan.taskSets.filterNot { m =>
-      deferredReaderStageIds.contains(m.stageId) || isBuildBlockedProducer(m)
-    }.zipWithIndex.sortBy { case (m, idx) =>
-      val orderTier = if (m.taskSet.isPipelinedShuffleReader) {
-        if (waveReadersBehindProducers.contains(m.stageId)) 4 else 0
-      } else if (m.taskSet.shuffleId.exists(deferredProducerShuffleIds.contains)) {
-        6
-      } else if (m.taskSet.shuffleId.exists(blockerShuffleSet.contains)) {
-        1
-      } else if (m.runningTasks == 0 &&
-          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
-        2
-      } else if (!m.taskSet.pipelinedGroupAdmissionRequired &&
-          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
-        3
-      } else {
-        5
-      }
-      (orderTier, idx)
-    }.map(_._1)
+    val scheduledTaskSets = if (activeWaitingReaders.isEmpty && blockerShuffleSet.isEmpty) {
+      offerPlan.taskSets
+    } else {
+      offerPlan.taskSets.filterNot { m =>
+        deferredReaderStageIds.contains(m.stageId) || isBuildBlockedProducer(m)
+      }.zipWithIndex.sortBy { case (m, idx) =>
+        val orderTier = if (m.taskSet.isPipelinedShuffleReader) {
+          if (waveReadersBehindProducers.contains(m.stageId)) 4 else 0
+        } else if (m.taskSet.shuffleId.exists(deferredProducerShuffleIds.contains)) {
+          6
+        } else if (m.taskSet.shuffleId.exists(blockerShuffleSet.contains)) {
+          1
+        } else if (m.runningTasks == 0 &&
+            m.taskSet.shuffleId.exists(pendingResidentOutput)) {
+          2
+        } else if (!m.taskSet.pipelinedGroupAdmissionRequired &&
+            m.taskSet.shuffleId.exists(pendingResidentOutput)) {
+          3
+        } else {
+          5
+        }
+        (orderTier, idx)
+      }.map(_._1)
+    }
     val activePureProdCount = scheduledTaskSets.count { m =>
       !m.taskSet.pipelinedGroupAdmissionRequired &&
         m.taskSet.isPipelinedShuffleProducer &&

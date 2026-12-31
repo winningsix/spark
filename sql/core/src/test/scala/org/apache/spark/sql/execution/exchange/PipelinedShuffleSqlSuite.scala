@@ -23,7 +23,6 @@ import java.util.concurrent.{Callable, CopyOnWriteArrayList, CountDownLatch, Exe
 import scala.concurrent.duration._
 
 import org.apache.logging.log4j.Level
-import org.mockito.Mockito.{never, spy, verify}
 import org.scalatest.concurrent.Eventually
 
 import org.apache.spark.{
@@ -37,7 +36,6 @@ import org.apache.spark.{
   SparkNumberFormatException,
   StreamingShuffleOutputTrackerMaster,
   TaskContext}
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.{
@@ -66,7 +64,7 @@ import org.apache.spark.sql.execution.{
   TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.CatalogFileIndex
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelation, ShuffledJoin}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledJoin}
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.expressions.Window

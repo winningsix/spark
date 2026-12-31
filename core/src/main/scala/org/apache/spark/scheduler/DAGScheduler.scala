@@ -2779,6 +2779,16 @@ private[spark] class DAGScheduler(
     // job-level flag true for that shape too, so the stage receives reader metadata and the task
     // scheduler prepares its executor-owned inboxes before launching it.
     val hasPipelined = shape.hasPipelined || shape.hasPipelinedBelowRegular
+    if (shape.prefixToSchedule.nonEmpty &&
+        Option(properties).exists(
+          _.getProperty("spark.sql.pipelined.requireMaterializedPrefix") == "true")) {
+      barrierJobIdToNumTasksCheckFailures.remove(jobId)
+      listener.jobFailed(new SparkException(
+        "A job that mixes a pipelined shuffle dependency with a regular shuffle dependency is " +
+          "only supported when every regular shuffle is a fully-materialized prefix below the " +
+          "pipelined shuffles; otherwise a job must be either all-regular or all-pipelined."))
+      return
+    }
     if (shape.hasPipelinedBelowRegular && !StreamingShuffleStagePlanning.supportsMixedShape(
         SparkEnv.get.pipelinedShuffleManager, shape.hasPipelined,
         shape.hasPipelinedBelowRegular, shape.prefixToSchedule.nonEmpty)) {

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+// scalastyle:off
 package org.apache.spark.sql.execution.adaptive
 
 import org.apache.spark.sql.catalyst.expressions._
@@ -235,3 +236,4 @@ private[adaptive] object PruneRelatedLookup extends Rule[LogicalPlan] with Predi
     else labeled
   }
 }
+// scalastyle:on

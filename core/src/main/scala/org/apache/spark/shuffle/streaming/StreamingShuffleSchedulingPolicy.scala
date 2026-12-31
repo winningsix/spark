@@ -133,10 +133,10 @@ private[spark] class StreamingShuffleSchedulingPolicy(
       (manager.stageId, manager.taskSet.stageAttemptId) -> manager
     }.toMap
     shuffleReadiness.foreach { coordinator =>
-      val snap = coordinator.snapshot
+      val readinessSnapshot = coordinator.snapshot
       if (admission.exists(a => managersByStage.keysIterator.exists(k => a.waitsForData(k._1)))) {
         val preparedCounts = new HashMap[(Int, Int), Int]
-        snap.foreach { case (key, state) =>
+        readinessSnapshot.foreach { case (key, state) =>
           if (state.prepared) {
             val k = (key.stageId, key.stageAttemptId)
             preparedCounts(k) = preparedCounts.getOrElse(k, 0) + 1
@@ -144,7 +144,7 @@ private[spark] class StreamingShuffleSchedulingPolicy(
         }
         admission.foreach(_.updatePreparedReaders(preparedCounts))
       }
-      snap.foreach { case (key, state) =>
+      readinessSnapshot.foreach { case (key, state) =>
         managersByStage.get((key.stageId, key.stageAttemptId)).foreach { manager =>
           val readyForLaunch =
             if (admission.exists(_.admitted(key.stageId))) {
@@ -244,10 +244,12 @@ private[spark] class StreamingShuffleSchedulingPolicy(
     // Ready readers drain before producers; preserve the pool order within each category.
     val ordered = if (admission.exists(a => taskSets.exists(m => a.contains(m.stageId)))) {
       admission.get.orderWithinGroups(taskSets)
-    } else {
+    } else if (executorReceiveServiceEnabled) {
       taskSets.zipWithIndex.sortBy { case (taskSet, index) =>
         (if (isOfferReadyPipelinedReader(taskSet)) 0 else 1, index)
       }.map(_._1)
+    } else {
+      taskSets
     }
     // Task-set references belong to this offer pass, not to the long-lived shuffle policy.
     StreamingShuffleOfferPlan(ordered, taskSet =>
