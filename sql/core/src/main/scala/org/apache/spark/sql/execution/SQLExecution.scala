@@ -33,7 +33,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
-import org.apache.spark.sql.execution.exchange.{PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.SQL_EVENT_TRUNCATE_LENGTH
@@ -92,6 +92,15 @@ object SQLExecution extends Logging {
     executionIdToQueryExecution.get(executionId)
   }
 
+  /** Publish the physical plan selected at job submission, scoped to this SQL execution ID. */
+  private[execution] def updatePhysicalPlan(id: Long, qe: QueryExecution): Unit = {
+    executionIdToQueryExecution.put(id, qe)
+    val session = qe.sparkSession
+    session.sparkContext.listenerBus.post(ui.SparkListenerSQLAdaptiveExecutionUpdate(
+      id, planDescription(qe, session.sessionState.conf.uiExplainMode),
+      SparkPlanInfo.fromSparkPlan(qe.executedPlan)))
+  }
+
   private val testing = sys.props.contains(IS_TESTING.key)
 
   private[sql] def executionIdJobTag(session: SparkSession, id: Long) =
@@ -143,12 +152,18 @@ object SQLExecution extends Logging {
       distributedActionPlan: Option[SparkPlan]): Unit = {
     val sc = queryExecution.sparkSession.sparkContext
     try {
+      val currentPlan = queryExecution.executedPlan
+      if (currentPlan.getTagValue(DistributedPipelinedShuffle.ownsShuffles).isDefined) {
+        DistributedPipelinedShuffle.cleanup(currentPlan)
+        return
+      }
+      if (queryExecution.shuffleCleanupMode == DoNotCleanup) return
       val shuffleIds = distributedActionPlan match {
         // The result node already cleaned its pipelined dependencies in collectWithPlan.
         case Some(selected) => selected.collect {
           case s: ShuffleExchangeExec if !s.pipelined => s.initializedShuffleId
         }.flatten
-        case None => queryExecution.executedPlan match {
+        case None => currentPlan match {
           case command: V2CommandExec =>
             command.children.flatMap(extractShuffleIds)
           case dataWritingCommand: DataWritingCommandExec =>
@@ -416,6 +431,7 @@ object SQLExecution extends Logging {
                 ex = Some(e)
                 throw e
             } finally {
+              val executedQuery = Option(getQueryExecution(executionId)).getOrElse(queryExecution)
               // `SparkContext.stop()` nulls `dagScheduler` before it stops the listener bus, so the
               // end event may still be posted after the scheduler is unavailable. Keep observation
               // completion in a `finally` so an error in this block never leaves a waiter hung.
@@ -439,8 +455,9 @@ object SQLExecution extends Logging {
                       e.getClass.getName
                   }
                 }
-                if (queryExecution.shuffleCleanupMode != DoNotCleanup && plan.isDefined) {
-                  cleanupShuffleDependencies(queryExecution, executionId, listenerPlan.map(_._2))
+                if (plan.isDefined) {
+                  cleanupShuffleDependencies(executedQuery, executionId, listenerPlan.map(_._2))
+                  Utils.tryLogNonFatalError { executedQuery.recordMetricScopes() }
                 }
                 val event = SparkListenerSQLExecutionEnd(
                   executionId,
@@ -456,7 +473,7 @@ object SQLExecution extends Logging {
                 event.executionName = name
                 event.duration = endTime - startTime
                 event.pipelinedPlan = listenerPlan
-                event.qe = queryExecution
+                event.qe = executedQuery
                 event.executionFailure = ex
                 // Snapshot the `@volatile` `dagScheduler` once and share it across both reads
                 // below; it is null once `SparkContext.stop()` has run.
@@ -483,7 +500,7 @@ object SQLExecution extends Logging {
                 // Complete the observation whatever the block above threw, so an `Observation.get`
                 // waiter is never left hung. `promise.tryComplete` is idempotent.
                 try {
-                  sparkSession.observationManager.tryComplete(queryExecution)
+                  sparkSession.observationManager.tryComplete(executedQuery)
                 } catch {
                   case NonFatal(e) =>
                     logWarning(log"Failed to complete observations for execution " +

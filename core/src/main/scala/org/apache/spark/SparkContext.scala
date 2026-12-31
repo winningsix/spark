@@ -648,11 +648,13 @@ class SparkContext(config: SparkConf) extends Logging {
     _heartbeatReceiver.ask[Boolean](TaskSchedulerIsSet)
     // Only a driver that runs tasks itself, with a LocalSchedulerBackend, stores off-heap blocks.
     // Other drivers' container memory is not sized for spark.memory.offHeap.size, so don't
-    // reserve off-heap memory there. This follows the DAGScheduler so that stop() also stops
+    // reserve off-heap memory there unless a plugin running native code on the driver opts in via
+    // spark.driver.memory.offHeap.enabled. This follows the DAGScheduler so that stop() also stops
     // the scheduler backend if this fails, e.g. with too little executor memory.
     _env.initializeMemoryManager(
       SparkContext.numDriverCores(master, conf),
-      offHeapAllowed = _schedulerBackend.isInstanceOf[LocalSchedulerBackend])
+      offHeapAllowed = _schedulerBackend.isInstanceOf[LocalSchedulerBackend] ||
+        conf.getBoolean("spark.driver.memory.offHeap.enabled", false))
 
     if (_conf.get(EXECUTOR_ALLOW_SYNC_LOG_LEVEL)) {
       _conf.get(SPARK_LOG_LEVEL)

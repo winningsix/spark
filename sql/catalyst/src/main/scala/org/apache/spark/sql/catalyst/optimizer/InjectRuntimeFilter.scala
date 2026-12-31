@@ -236,13 +236,33 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
     val hash = new XxHash64(Seq(filterCreationSideKey))
     val rowCount = filterCreationSide.rowCount
-    val expectedNumItems = BigInt(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))
-    // With an expected false positive probability, the bits are for all the expected items, even
-    // over the max number of items. The aggregate caps them at the max number of bits.
-    val bloomFilterAgg = BloomFilterAggregate.sized(hash,
-      capped(rowCount.getOrElse(expectedNumItems)),
-      Option.when(rowCount.isEmpty)(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)),
-      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
+    val bloomFilterAgg =
+      if (rowCount.isEmpty && conf.pipelinedHashJoinPolicyEnabled) {
+        // Without a row count the default sizing (1M items in 8M bits) saturates on a large
+        // filtered dimension and passes nearly every row. Size for the policy's expected key
+        // count instead, within the configured maximum number of bits.
+        val expectedNumItems =
+          conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_EXPECTED_NUM_ITEMS)
+        // A creation side far larger than the filter's capacity yields a saturated filter that
+        // costs a full aggregation job and filters nothing, so do not build one.
+        if (pipelinedPolicyRowEstimate(filterCreationSidePlan, conf) >
+            conf.getConf(SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_MAX_ESTIMATED_ITEMS)) {
+          return filterApplicationSidePlan
+        }
+        val numBits = math.min(
+          org.apache.spark.util.sketch.BloomFilter.optimalNumOfBits(expectedNumItems, 0.03),
+          conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS))
+        new BloomFilterAggregate(hash, Literal(expectedNumItems), Literal(numBits))
+      } else {
+        val expectedNumItems =
+          BigInt(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS))
+        // With an expected false positive probability, the bits are for all the expected items,
+        // even over the max number of items. The aggregate caps them at the max number of bits.
+        BloomFilterAggregate.sized(hash,
+          capped(rowCount.getOrElse(expectedNumItems)),
+          Option.when(rowCount.isEmpty)(conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)),
+          conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_FPP))
+      }
 
     val alias = Alias(bloomFilterAgg.toAggregateExpression(), "bloomFilter")()
     val aggregate =

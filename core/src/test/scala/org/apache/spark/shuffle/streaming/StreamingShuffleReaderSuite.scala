@@ -17,15 +17,9 @@
 
 package org.apache.spark.shuffle.streaming
 
+import java.io.RandomAccessFile
 import java.util.Properties
-import java.util.concurrent.{
-  CompletableFuture,
-  CountDownLatch,
-  LinkedBlockingQueue,
-  Semaphore,
-  TimeoutException,
-  TimeUnit
-}
+import java.util.concurrent.{Callable, CompletableFuture, CompletionException, CountDownLatch, ExecutionException, Executors, LinkedBlockingQueue, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -45,14 +39,14 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.config.SHUFFLE_MANAGER_INCREMENTAL
-import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
+import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager, UnifiedMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
 import org.apache.spark.network.client.TransportClient
 import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, TerminationControlMessage}
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{ErrorNotifier, ThreadUtils}
 
 /**
  * Reader-side unit tests that do not require a shuffle writer. End-to-end writer <-> reader
@@ -134,6 +128,419 @@ class StreamingShuffleReaderSuite
     appender.count.get() - start
   }
 
+  private def location(mapIndex: Int): StreamingShuffleTaskLocation =
+    StreamingShuffleTaskLocation("executor-1", "writer-host", 7337, mapIndex)
+
+  test("spilled queue data frees payload but defers producer credit until consumption") {
+    withTempDir { spillDir =>
+      val queue = new StreamingShuffleMessageQueue(1L, Some(spillDir))
+      val payloadReleases = new AtomicInteger(0)
+      val creditReleases = new AtomicInteger(0)
+      val bytes = Array.fill[Byte](128)(1)
+      val buffer = Unpooled.wrappedBuffer(bytes)
+      val data = new DataMessage(0, 0, bytes.length, buffer, 0L)
+      buffer.release()
+      data.setResourceReleaseCallback(() => payloadReleases.incrementAndGet())
+      data.setReleaseCallback(() => creditReleases.incrementAndGet())
+
+      try {
+        queue.put(data)
+        queue.spilledBytesCount shouldBe bytes.length.toLong
+        payloadReleases.get() shouldBe 1
+        creditReleases.get() shouldBe 0
+
+        queue.take().release()
+        creditReleases.get() shouldBe 1
+      } finally {
+        StreamingShuffleReceiveService.closeQueue(queue)
+      }
+    }
+  }
+
+  test("prepared inboxes share executor memory until consumption, independent of task cleanup") {
+    withTempDir { spillDir =>
+      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+      val first = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
+      val second = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
+      val credits = new AtomicInteger(0)
+      val resources = new AtomicInteger(0)
+      def message(): DataMessage = {
+        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(7))
+        val data = new DataMessage(0, 0, 400, buffer, 0L)
+        buffer.release()
+        data.setResourceReleaseCallback(() => resources.incrementAndGet())
+        data.setReleaseCallback(() => credits.incrementAndGet())
+        data
+      }
+      try {
+        first.put(message())
+        second.put(message())
+        manager.executionMemoryUsed shouldBe 400L
+        first.spilledBytesCount shouldBe 0L
+        second.spilledBytesCount shouldBe 400L
+        resources.get() shouldBe 1
+        credits.get() shouldBe 0
+        new TaskMemoryManager(manager, 1L).cleanUpAllAllocatedMemory()
+        manager.executionMemoryUsed shouldBe 400L
+        val input = first.take()
+        try {
+          first.queuedMemoryBytesCount shouldBe 0L
+          manager.executionMemoryUsed shouldBe 400L
+        } finally {
+          input.release()
+        }
+        manager.executionMemoryUsed shouldBe 0L
+        resources.get() shouldBe 2
+        val spilled = second.take().asInstanceOf[DataMessage]
+        try {
+          spilled.data.getByte(spilled.data.readerIndex()) shouldBe 7.toByte
+          credits.get() shouldBe 1
+        } finally {
+          spilled.release()
+        }
+        credits.get() shouldBe 2
+        // A later task wave can reuse the same budget.
+        second.put(message())
+        manager.executionMemoryUsed shouldBe 400L
+      } finally {
+        StreamingShuffleReceiveService.closeQueue(first)
+        StreamingShuffleReceiveService.closeQueue(second)
+      }
+      manager.executionMemoryUsed shouldBe 0L
+      credits.get() shouldBe 3
+    }
+  }
+
+  test("cancelling a spilled inbox releases credit without reading its spill file") {
+    withTempDir { spillDir =>
+      val queue = new StreamingShuffleMessageQueue(1L, Some(spillDir))
+      val credits = new AtomicInteger(0)
+      (1 to 3).foreach { _ =>
+        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](128)(1))
+        val data = new DataMessage(0, 0, 128, buffer, 0L)
+        buffer.release()
+        data.setReleaseCallback(() => credits.incrementAndGet())
+        queue.put(data)
+      }
+      // Cleanup must not deserialize or even read these now-unused records.
+      spillDir.listFiles().foreach { file =>
+        val truncated = new RandomAccessFile(file, "rw")
+        try truncated.setLength(0L) finally truncated.close()
+      }
+      StreamingShuffleReceiveService.closeQueue(queue)
+      credits.get() shouldBe 3
+      queue.size() shouldBe 0
+      queue.queuedMemoryBytesCount shouldBe 0L
+      spillDir.listFiles() shouldBe empty
+      StreamingShuffleReceiveService.closeQueue(queue)
+      credits.get() shouldBe 3
+    }
+  }
+
+  test("inbox cancellation fences concurrent and late network publication") {
+    withTempDir { spillDir =>
+      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+      val queue = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
+      val credits = new AtomicInteger(0)
+      val pool = Executors.newSingleThreadExecutor()
+      val started = new CountDownLatch(1)
+      def publish(): Unit = {
+        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
+        val message = new DataMessage(0, 0, 400, buffer, 0L)
+        buffer.release()
+        message.setReleaseCallback(() => credits.incrementAndGet())
+        queue.put(message)
+      }
+      try {
+        val producer = pool.submit(new Runnable {
+          override def run(): Unit = {
+            started.countDown()
+            (1 to 100).foreach(_ => publish())
+          }
+        })
+        assert(started.await(10, TimeUnit.SECONDS))
+        StreamingShuffleReceiveService.closeQueue(queue)
+        producer.get(10, TimeUnit.SECONDS)
+        publish()
+        manager.executionMemoryUsed shouldBe 0L
+        queue.size() shouldBe 0
+        credits.get() shouldBe 101
+        spillDir.listFiles() shouldBe empty
+      } finally {
+        pool.shutdownNow()
+        StreamingShuffleReceiveService.closeQueue(queue)
+      }
+    }
+  }
+
+  test("inbox cleanup releases every reservation even if credit callbacks fail") {
+    withTempDir { spillDir =>
+      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+      val queue = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
+      val failure = new IllegalStateException("injected credit callback failure")
+      val credits = new AtomicInteger(0)
+      (1 to 3).foreach { _ =>
+        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
+        val message = new DataMessage(0, 0, 400, buffer, 0L)
+        buffer.release()
+        message.setReleaseCallback(() => {
+          credits.incrementAndGet()
+          throw failure
+        })
+        queue.put(message)
+      }
+      val thrown = intercept[IllegalStateException] {
+        StreamingShuffleReceiveService.closeQueue(queue)
+      }
+      assert(thrown eq failure)
+      credits.get() shouldBe 3
+      manager.executionMemoryUsed shouldBe 0L
+      queue.size() shouldBe 0
+      spillDir.listFiles() shouldBe empty
+      StreamingShuffleReceiveService.closeQueue(queue)
+    }
+  }
+
+  test("receive session discovers each logical writer once across incremental snapshots") {
+    var initialized = 0
+    var discoveriesFinished = 0
+    var connected = Set.empty[Long]
+    val session = new StreamingShuffleReceiveSession(
+      7, new ErrorNotifier(), (_, _, _) => (), () => discoveriesFinished += 1)
+    def discover(locations: Map[Long, StreamingShuffleTaskLocation]): Unit = {
+      session.onWriterSnapshot(ShuffleLocationResponse(locations, 2), _ => initialized += 1) {
+        fresh => fresh.map { case (writerId, _) =>
+          connected += writerId
+          session.registerRoute(
+            writerId, mock[TransportClient], mock[StreamingShuffleClientHandler])
+          writerId -> CompletableFuture.completedFuture[Void](null)
+        }
+      }
+    }
+    try {
+      discover(Map(1L -> location(0)))
+      session.isDiscoveryFinished shouldBe false
+      discoveriesFinished shouldBe 0
+      discover(Map(2L -> location(0), 3L -> location(1)))
+      connected shouldBe Set(1L, 3L)
+      initialized shouldBe 1
+      discoveriesFinished shouldBe 1
+      session.isDiscoveryFinished shouldBe true
+      session.awaitConnections()
+      discover(Map(4L -> location(1)))
+      connected shouldBe Set(1L, 3L)
+    } finally {
+      session.close()
+    }
+    discoveriesFinished shouldBe 1
+  }
+
+  test("receive session rejects changed writer counts and excess logical writers") {
+    val session = new StreamingShuffleReceiveSession(7, new ErrorNotifier(), (_, _, _) => ())
+    try {
+      session.onWriterSnapshot(ShuffleLocationResponse(Map.empty, 2), _ => ())(_ => Map.empty)
+      intercept[IllegalArgumentException] {
+        session.onWriterSnapshot(ShuffleLocationResponse(Map.empty, 3), _ => ())(_ => Map.empty)
+      }.getMessage should include("Writer count changed")
+      intercept[IllegalArgumentException] {
+        session.onWriterSnapshot(ShuffleLocationResponse(
+          Map(1L -> location(0), 2L -> location(1), 3L -> location(2)), 2), _ => ()) { _ =>
+          fail("Excess writer locations must be rejected before opening connections")
+        }
+      }.getMessage should include("too many writer locations")
+    } finally {
+      session.close()
+    }
+  }
+
+  test("receive session requires all terminal ACKs before signaling drain readiness") {
+    var ready = 0
+    val session = new StreamingShuffleReceiveSession(
+      7, new ErrorNotifier(), (_, _, _) => (), onDrainReady = () => ready += 1)
+    try {
+      session.onWriterSnapshot(ShuffleLocationResponse(Map.empty, 2), _ => ())(_ => Map.empty)
+      session.onTerminationAck(1)
+      session.onTerminationAck(1)
+      ready shouldBe 0
+      session.allTermAcksSentNotice.tryAcquire() shouldBe false
+      session.onTerminationAck(2)
+      ready shouldBe 1
+      session.allTermAcksSentNotice.tryAcquire() shouldBe true
+      session.onTerminationAck(2)
+      session.allTermAcksSentNotice.tryAcquire() shouldBe false
+      ready shouldBe 1
+    } finally {
+      session.close()
+    }
+  }
+
+  test("receive session makes empty input drain-ready without terminal messages") {
+    var ready = 0
+    val session = new StreamingShuffleReceiveSession(
+      7, new ErrorNotifier(), (_, _, _) => (), onDrainReady = () => ready += 1)
+    try {
+      val empty = ShuffleLocationResponse(Map.empty, 0)
+      session.onWriterSnapshot(empty, _ => ())(_ => Map.empty)
+      session.onWriterSnapshot(empty, _ => ())(_ => Map.empty)
+      session.isDiscoveryFinished shouldBe true
+      session.awaitConnections()
+      ready shouldBe 1
+    } finally {
+      session.close()
+    }
+  }
+
+  test("receive session releases both installed and late routes exactly once on close") {
+    var released = Vector.empty[Long]
+    val session = new StreamingShuffleReceiveSession(
+      7, new ErrorNotifier(), (writerId, _, _) => released :+= writerId)
+    session.registerRoute(1L, mock[TransportClient], mock[StreamingShuffleClientHandler])
+    session.close()
+    session.registerRoute(2L, mock[TransportClient], mock[StreamingShuffleClientHandler])
+    session.close()
+    released shouldBe Vector(1L, 2L)
+    session.clients.isEmpty shouldBe true
+    session.routes shouldBe empty
+  }
+
+  Seq(false, true).foreach { closed =>
+    test(s"receive session handles connection failure after discovery (closed=$closed)") {
+      var ready = 0
+      val notifier = new ErrorNotifier()
+      val session = new StreamingShuffleReceiveSession(
+        7, notifier, (_, _, _) => (), onDrainReady = () => ready += 1)
+      val connection = new CompletableFuture[Void]()
+      val error = new IllegalStateException("connection failed")
+      try {
+        session.onWriterSnapshot(
+          ShuffleLocationResponse(Map(1L -> location(0)), 1), _ => ()) { _ =>
+          Map(1L -> connection)
+        }
+        session.isDiscoveryFinished shouldBe true
+        ready shouldBe 0
+        if (closed) session.close()
+        connection.completeExceptionally(error)
+        notifier.getError() shouldBe (if (closed) None else Some(error))
+        ready shouldBe (if (closed) 0 else 1)
+      } finally {
+        session.close()
+      }
+    }
+  }
+
+  test("receive session publishes connection failure before releasing connection waiters") {
+    val publicationStarted = new CountDownLatch(1)
+    val allowPublication = new CountDownLatch(1)
+    val publications = new AtomicInteger()
+    val error = new SparkException("connection failed", new IllegalStateException("root cause"))
+    val notifier = new ErrorNotifier() {
+      override def markError(failure: Throwable): Unit = {
+        publications.incrementAndGet()
+        publicationStarted.countDown()
+        assert(allowPublication.await(10, TimeUnit.SECONDS))
+        super.markError(failure)
+      }
+    }
+    val session = new StreamingShuffleReceiveSession(7, notifier, (_, _, _) => ())
+    val connection = new CompletableFuture[Void]()
+    val executor = Executors.newFixedThreadPool(2)
+    try {
+      // Prepared discovery can share one connection future across multiple writers.
+      session.onWriterSnapshot(
+          ShuffleLocationResponse(Map(1L -> location(0), 2L -> location(1)), 2), _ => ()) {
+        _ => Map(1L -> connection, 2L -> connection)
+      }
+      val completion = executor.submit(new Runnable {
+        override def run(): Unit = {
+          connection.completeExceptionally(new CompletionException(error))
+        }
+      })
+      assert(publicationStarted.await(10, TimeUnit.SECONDS))
+      val waiter = executor.submit(new Callable[ExecutionException] {
+        override def call(): ExecutionException = {
+          intercept[ExecutionException] { session.awaitConnections() }
+        }
+      })
+      // A failed raw future is not enough: its original error must be visible first.
+      intercept[TimeoutException] { waiter.get(1, TimeUnit.SECONDS) }
+      notifier.getError() shouldBe None
+      allowPublication.countDown()
+      val wrapper = waiter.get(10, TimeUnit.SECONDS)
+      completion.get(10, TimeUnit.SECONDS)
+      publications.get() shouldBe 1
+      notifier.getError() shouldBe Some(error)
+      session.failDiscovery(wrapper)
+      notifier.getError() shouldBe Some(error)
+      error.getSuppressed shouldBe empty
+    } finally {
+      allowPublication.countDown()
+      executor.shutdownNow()
+      assert(executor.awaitTermination(10, TimeUnit.SECONDS))
+      session.close()
+    }
+  }
+
+  test("receive session unwraps only future exceptions and preserves the domain error") {
+    val error = new SparkException("connection failed", new IllegalStateException("root cause"))
+    val causeLessWrapper = new CompletionException(null: Throwable)
+    Seq(
+      error -> error,
+      new CompletionException(error) -> error,
+      new ExecutionException(new CompletionException(error)) -> error,
+      causeLessWrapper -> causeLessWrapper).foreach { case (failure, expected) =>
+      val notifier = new ErrorNotifier()
+      val session = new StreamingShuffleReceiveSession(7, notifier, (_, _, _) => ())
+      try {
+        session.failDiscovery(failure)
+        notifier.getError() shouldBe Some(expected)
+      } finally {
+        session.close()
+      }
+    }
+  }
+
+  test("decompression input reuses direct scratch for a scattered transport frame") {
+    val input = new StreamingShuffleDecompressionInput
+    val contiguous = Unpooled.directBuffer(3).writeBytes(Array[Byte](11, 12, 13))
+    try {
+      input.prepare(contiguous, contiguous.readableBytes()).isDirect shouldBe true
+      input.scratchCapacity shouldBe 0
+    } finally {
+      contiguous.release()
+    }
+
+    val first = Unpooled.directBuffer(3).writeBytes(Array[Byte](1, 2, 3))
+    val second = Unpooled.directBuffer(3).writeBytes(Array[Byte](4, 5, 6))
+    val scattered = Unpooled.compositeBuffer()
+      .addComponent(true, first)
+      .addComponent(true, second)
+    try {
+      val prepared = input.prepare(scattered, scattered.readableBytes())
+      prepared.isDirect shouldBe true
+      val bytes = new Array[Byte](prepared.remaining())
+      prepared.get(bytes)
+      bytes should contain theSameElementsInOrderAs Array[Byte](1, 2, 3, 4, 5, 6)
+      input.scratchCapacity shouldBe 6
+
+      val smallerFirst = Unpooled.directBuffer(2).writeBytes(Array[Byte](7, 8))
+      val smallerSecond = Unpooled.directBuffer(2).writeBytes(Array[Byte](9, 10))
+      val smaller = Unpooled.compositeBuffer()
+        .addComponent(true, smallerFirst)
+        .addComponent(true, smallerSecond)
+      try {
+        input.prepare(smaller, smaller.readableBytes()).isDirect shouldBe true
+        input.scratchCapacity shouldBe 6
+      } finally {
+        smaller.release()
+      }
+    } finally {
+      input.close()
+      input.close()
+      scattered.release()
+    }
+    input.scratchCapacity shouldBe 0
+  }
+
   test("iterator emits all rows from data messages then stops on termination") {
     val queue = new LinkedBlockingQueue[StreamingShuffleMessage]()
     queue.put(emptyDataMessage())
@@ -198,6 +605,69 @@ class StreamingShuffleReaderSuite
     // The pending message must not have been processed: the error was surfaced first. This is
     // what would keep the reader from emitting rows after a writer has already failed.
     dataHandled should be(false)
+  }
+
+  test("iterator terminates when discovery reports a zero-writer shuffle") {
+    val queue = new LinkedBlockingQueue[StreamingShuffleMessage]()
+    var checked = 0
+    val it = factory.create[Int, Int](
+      queue,
+      handleTerminationMessage = _ => false,
+      handleDataMessage = _ => Iterator.empty,
+      checkTaskFailure = () => checked += 1,
+      inputExhausted = () => true)
+
+    it.hasNext shouldBe false
+    checked shouldBe 1
+    queue shouldBe empty
+  }
+
+  Seq("exhausted", "cancelled", "failed").foreach { completion =>
+    test(s"reader publishes final shuffle metrics when $completion without a heartbeat") {
+      withSpark(new SparkContext("local", "final-reader-metrics", newConf())) { sc =>
+        val numMaps = if (completion == "exhausted") 0 else 1
+        SparkEnv.get.streamingShuffleOutputTracker.get
+          .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+          .registerShuffle(shuffleId = 0, numMaps = numMaps, numReduces = 1, jobId = 0)
+        val rdd = sc.parallelize(Seq.empty[(Int, Int)], numSlices = 1)
+        val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+        val context = createTaskContext(sc.conf, 0)
+        val metrics = context.taskMetrics
+        val readMetrics = metrics.createTempShuffleReadMetrics()
+        val siblingMetrics = metrics.createTempShuffleReadMetrics()
+        val manager = new StreamingShuffleManager()
+        try {
+          val reader = manager.getReader[Int, Int](
+            new StreamingShuffleHandle(0, dep), 0, numMaps, 0, 1, context, readMetrics)
+          val it = reader.read()
+          // A heartbeat captured only the early wait. Both dependencies continue afterwards.
+          readMetrics.incFetchWaitTime(5L)
+          metrics.mergeShuffleReadMetrics()
+          readMetrics.incFetchWaitTime(7L)
+          siblingMetrics.incFetchWaitTime(13L)
+          metrics.shuffleReadMetrics.fetchWaitTime shouldBe 5L
+
+          completion match {
+            case "exhausted" =>
+              it.hasNext shouldBe false
+              metrics.shuffleReadMetrics.fetchWaitTime shouldBe 25L
+              context.markTaskCompleted(None)
+            case "cancelled" =>
+              context.markInterrupted("cancelled before consuming the input")
+              context.markTaskCompleted(None)
+            case "failed" =>
+              val error = new IllegalStateException("failed before consuming the input")
+              context.markTaskFailed(error)
+              context.markTaskCompleted(Some(error))
+          }
+          // Completion must publish all final values without double counting an exhausted reader.
+          metrics.shuffleReadMetrics.fetchWaitTime shouldBe 25L
+        } finally {
+          context.markTaskCompleted(None)
+          manager.stop()
+        }
+      }
+    }
   }
 
   test("getReader routes to a StreamingShuffleReader wired with the given context and reduce " +
@@ -342,8 +812,8 @@ class StreamingShuffleReaderSuite
       }
     }
     // The reader takes only its conf, security manager and tracker from SparkEnv, so a mock with
-    // those three stands in for an executor's SparkEnv. Only the dependency's map count is
-    // needed to size the client pool while the reader waits for the tracker.
+    // those three stands in for an executor's SparkEnv. The shuffle dependency is a mock because
+    // the reader does not use it until it reads.
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
     when(env.securityManager).thenReturn(new SecurityManager(conf))
@@ -451,84 +921,6 @@ class StreamingShuffleReaderSuite
         ThreadUtils.awaitResult(records, 10.seconds) shouldBe empty
       } finally {
         context.markTaskCompleted(None)
-      }
-    }
-  }
-
-  test("reader surfaces error and task failure recorded while waiting on term-ack semaphore") {
-    val boom = new SparkException("term-ack failure")
-    val triggers: Seq[
-        (String, (StreamingShuffleReader[Int, Int], TaskContextImpl) => Unit)] = Seq(
-      ("errorNotifier", (reader, _) => reader.errorNotifier.markError(boom)),
-      ("taskFailure", (_, ctx) => ctx.markTaskFailed(boom)))
-
-    for ((label, trigger) <- triggers) {
-      withClue(s"trigger=$label: ") {
-        withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
-          val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
-            .asInstanceOf[StreamingShuffleOutputTrackerMaster]
-          tracker.registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
-          tracker.registerShuffleWriterTask(
-            shuffleId = 0,
-            mapId = 0L,
-            location = StreamingShuffleTaskLocation("exec-1", "localhost", 1))
-          val dep =
-            new ShuffleDependency[Int, Int, Int](sc.emptyRDD[(Int, Int)], new HashPartitioner(1))
-          val context = createTaskContext(sc.conf, 0)
-          try {
-            // Stub createClient with an inert TransportClient mock so task discovery records one
-            // connected writer without opening a socket, leaving allTermAcksSentNotice at zero
-            // permits when the final TerminationControlMessage is dequeued.
-            val reader = new StreamingShuffleReader[Int, Int](
-                new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
-              // A safety poll must not be able to satisfy the five-second wakeup bound.
-              override private[streaming] def ackWaitIntervalMs: Long = 60000L
-
-              override protected def createClient(
-                  mapId: Int,
-                  remoteHost: String,
-                  remotePort: Int): TransportClient = mock[TransportClient]
-            }
-            eventually(timeout(10.seconds), interval(10.milliseconds)) {
-              assert(reader.taskDiscoveryExecutor.getCompletedTaskCount == 1)
-            }
-
-            reader.messageQueue.put(new TerminationControlMessage(0, 0))
-            val readError = new CompletableFuture[Throwable]()
-            val readerThread = new Thread(() => {
-              try {
-                reader.read().hasNext
-                readError.complete(null)
-              } catch {
-                case t: Throwable => readError.complete(t)
-              }
-            })
-            readerThread.setDaemon(true)
-            readerThread.start()
-
-            eventually(timeout(10.seconds), interval(10.milliseconds)) {
-              assert(readerThread.getState == Thread.State.TIMED_WAITING)
-              assert(readerThread.getStackTrace.exists(frame =>
-                frame.getClassName == classOf[Semaphore].getName &&
-                  frame.getMethodName == "tryAcquire"))
-            }
-            assert(!readError.isDone)
-
-            // Both listeners release allTermAcksSentNotice; checkTaskFailure() after tryAcquire
-            // must throw boom instead of letting handleTerminationMessage return true.
-            trigger(reader, context)
-            try {
-              readError.get(5, TimeUnit.SECONDS) should be theSameInstanceAs boom
-            } catch {
-              case _: TimeoutException => fail("Reader did not wake on the term-ack semaphore")
-            } finally {
-              readerThread.interrupt()
-              readerThread.join(5000L)
-            }
-          } finally {
-            context.markTaskCompleted(None)
-          }
-        }
       }
     }
   }
