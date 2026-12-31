@@ -30,6 +30,8 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.QueryStageSchedulingPolicy
+import org.apache.spark.sql.execution.exchange.PipelinedExchangePlacementPolicy
 
 /**
  * :: Experimental ::
@@ -117,6 +119,9 @@ class SparkSessionExtensions {
   type QueryPostPlannerStrategyBuilder = SparkSession => Rule[SparkPlan]
   type QueryStagePrepRuleBuilder = SparkSession => Rule[SparkPlan]
   type QueryStageOptimizerRuleBuilder = SparkSession => Rule[SparkPlan]
+  type PhysicalPreparationRuleBuilder = SparkSession => Rule[SparkPlan]
+  type PipelinedExchangePlacementPolicyBuilder = SparkSession => PipelinedExchangePlacementPolicy
+  type QueryStageSchedulingPolicyBuilder = SparkSession => QueryStageSchedulingPolicy
 
   private[this] val columnarRuleBuilders = mutable.Buffer.empty[ColumnarRuleBuilder]
   private[this] val queryPostPlannerStrategyRuleBuilders =
@@ -125,6 +130,11 @@ class SparkSessionExtensions {
   private[this] val runtimeOptimizerRules = mutable.Buffer.empty[RuleBuilder]
   private[this] val queryStageOptimizerRuleBuilders =
     mutable.Buffer.empty[QueryStageOptimizerRuleBuilder]
+  private[this] val resultStageOptimizerRules = mutable.Buffer.empty[QueryStageOptimizerRuleBuilder]
+  private[this] val physicalPreparationRules = mutable.Buffer.empty[PhysicalPreparationRuleBuilder]
+  private[this] val placementPolicies =
+    mutable.Buffer.empty[PipelinedExchangePlacementPolicyBuilder]
+  private[this] val schedulingPolicies = mutable.Buffer.empty[QueryStageSchedulingPolicyBuilder]
 
   /**
    * Build the override rules for columnar execution.
@@ -161,6 +171,20 @@ class SparkSessionExtensions {
   private[sql] def buildQueryStageOptimizerRules(session: SparkSession): Seq[Rule[SparkPlan]] = {
     queryStageOptimizerRuleBuilders.map(_.apply(session)).toSeq
   }
+
+  private[sql] def buildResultStageOptimizerRules(session: SparkSession): Seq[Rule[SparkPlan]] =
+    resultStageOptimizerRules.map(_.apply(session)).toSeq
+
+  private[sql] def buildPhysicalPreparationRules(session: SparkSession): Seq[Rule[SparkPlan]] =
+    physicalPreparationRules.map(_.apply(session)).toSeq
+
+  private[sql] def buildPipelinedExchangePlacementPolicy(
+      session: SparkSession): PipelinedExchangePlacementPolicy =
+    PipelinedExchangePlacementPolicy.compose(placementPolicies.map(_.apply(session)).toSeq)
+
+  private[sql] def buildQueryStageSchedulingPolicies(
+      session: SparkSession): Seq[QueryStageSchedulingPolicy] =
+    schedulingPolicies.iterator.map(_(session)).toList
 
   /**
    * Inject a rule that can override the columnar execution of an executor.
@@ -206,6 +230,23 @@ class SparkSessionExtensions {
   def injectQueryStageOptimizerRule(builder: QueryStageOptimizerRuleBuilder): Unit = {
     queryStageOptimizerRuleBuilders += builder
   }
+
+  /** Inject a rule applied to AQE's final result query stage after child stages materialize. */
+  def injectResultStageOptimizerRule(builder: QueryStageOptimizerRuleBuilder): Unit =
+    resultStageOptimizerRules += builder
+
+  /** Inject a physical plan preparation rule executed during non-adaptive query preparation. */
+  def injectPhysicalPreparationRule(builder: PhysicalPreparationRuleBuilder): Unit =
+    physicalPreparationRules += builder
+
+  /** Inject a policy customizing pipelined vs. blocking shuffle exchange placement. */
+  def injectPipelinedExchangePlacementPolicy(
+      builder: PipelinedExchangePlacementPolicyBuilder): Unit =
+    placementPolicies += builder
+
+  /** Inject a session policy for deferring ready exchanges before AQE creates query stages. */
+  def injectQueryStageSchedulingPolicy(builder: QueryStageSchedulingPolicyBuilder): Unit =
+    schedulingPolicies += builder
 
   private[this] val resolutionRuleBuilders = mutable.Buffer.empty[RuleBuilder]
 
@@ -368,7 +409,9 @@ class SparkSessionExtensions {
     optimizerRules.nonEmpty || preOperatorOptimizationRuleBuilders.nonEmpty ||
       preCBORules.nonEmpty || plannerStrategyBuilders.nonEmpty || columnarRuleBuilders.nonEmpty ||
       runtimeOptimizerRules.nonEmpty || queryPostPlannerStrategyRuleBuilders.nonEmpty ||
-      queryStagePrepRuleBuilders.nonEmpty || queryStageOptimizerRuleBuilders.nonEmpty
+      queryStagePrepRuleBuilders.nonEmpty || queryStageOptimizerRuleBuilders.nonEmpty ||
+      resultStageOptimizerRules.nonEmpty || physicalPreparationRules.nonEmpty ||
+      placementPolicies.nonEmpty || schedulingPolicies.nonEmpty
 
   private[this] val parserBuilders = mutable.Buffer.empty[ParserBuilder]
 

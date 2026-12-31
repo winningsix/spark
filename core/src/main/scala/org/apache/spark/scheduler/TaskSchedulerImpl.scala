@@ -547,13 +547,13 @@ private[spark] class TaskSchedulerImpl(
       case Some(Int.MaxValue) => Int.MaxValue
       case Some(explicit) =>
         if (activePureProdCount >= 2) {
-          math.min(explicit, math.max(4, execSlots / 2))
+          math.min(explicit, math.max(4, execSlots / activePureProdCount))
         } else {
           explicit
         }
       case None =>
         if (activePureProdCount >= 2) {
-          math.max(4, execSlots / 2)
+          math.max(4, execSlots / activePureProdCount)
         } else {
           math.max(8, (execSlots * 3) / 4)
         }
@@ -1308,23 +1308,54 @@ private[spark] class TaskSchedulerImpl(
         .filterNot(liveShuffles.contains)
         .toSet
     }
+    val pureProducerByShuffleId: Map[Int, TaskSetManager] =
+      taskSetsByStageIdAndAttempt.valuesIterator.flatMap(_.valuesIterator).collect {
+        case m if m.isActiveForScheduling &&
+            !m.taskSet.pipelinedGroupAdmissionRequired &&
+            m.taskSet.isPipelinedShuffleProducer &&
+            !m.taskSet.isPipelinedShuffleReader &&
+            m.taskSet.shuffleId.isDefined =>
+          m.taskSet.shuffleId.get -> m
+      }.toMap
+    def isBuildBlockedProducer(m: TaskSetManager): Boolean =
+      !m.taskSet.pipelinedGroupAdmissionRequired &&
+        m.taskSet.isPipelinedShuffleProducer &&
+        !m.taskSet.isPipelinedShuffleReader &&
+        m.taskSet.shuffleId.exists { sid =>
+          residentBuildBlockerIds(sid).exists { bId =>
+            bId != sid && !deferredProducerShuffleIds.contains(bId) &&
+              pendingResidentOutput(bId) && {
+                if (totalClusterCpus <= BigDecimal(32)) {
+                  true
+                } else {
+                  pureProducerByShuffleId.get(bId) match {
+                    case None => true
+                    case Some(bm) => bm.runningTasks + bm.numCompletedTasks == 0
+                  }
+                }
+              }
+          }
+        }
+    val blockerShuffleSet: Set[Int] = offerPlan.taskSets.iterator
+      .flatMap(_.taskSet.shuffleId)
+      .flatMap(sid => residentBuildBlockerIds(sid).iterator)
+      .filter(pendingResidentOutput)
+      .toSet
     val scheduledTaskSets = offerPlan.taskSets.filterNot { m =>
-      deferredReaderStageIds.contains(m.stageId) ||
-        (!m.taskSet.pipelinedGroupAdmissionRequired &&
-          m.taskSet.isPipelinedShuffleProducer &&
-          !m.taskSet.isPipelinedShuffleReader &&
-          m.taskSet.shuffleId.exists { sid =>
-            residentBuildBlockerIds(sid).exists { bId =>
-              bId != sid && !deferredProducerShuffleIds.contains(bId) &&
-                pendingResidentOutput(bId)
-            }
-          })
+      deferredReaderStageIds.contains(m.stageId) || isBuildBlockedProducer(m)
     }.zipWithIndex.sortBy { case (m, idx) =>
       val deferTier = if (!m.taskSet.isPipelinedShuffleReader &&
           m.taskSet.shuffleId.exists(deferredProducerShuffleIds.contains)) {
+        3
+      } else if (!m.taskSet.isPipelinedShuffleReader &&
+          m.taskSet.shuffleId.exists(blockerShuffleSet.contains)) {
+        0
+      } else if (!m.taskSet.isPipelinedShuffleReader &&
+          m.runningTasks == 0 &&
+          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
         1
       } else {
-        0
+        2
       }
       (if (m.taskSet.isPipelinedShuffleReader) 0 else 1 + deferTier, idx)
     }.map(_._1)
@@ -1332,7 +1363,8 @@ private[spark] class TaskSchedulerImpl(
       !m.taskSet.pipelinedGroupAdmissionRequired &&
         m.taskSet.isPipelinedShuffleProducer &&
         !m.taskSet.isPipelinedShuffleReader &&
-        m.taskSet.shuffleId.exists(pendingResidentOutput)
+        m.taskSet.shuffleId.exists(pendingResidentOutput) &&
+        m.numTasks - m.numCompletedTasks - m.runningTasks > 0
     }
     val offerStreamingCtx = StreamingOfferContext(
       unreservedPlan = Some(unreservedPlan),

@@ -42,6 +42,9 @@ case class FilterEstimation(
     output: Seq[Attribute],
     childIsLeaf: Boolean) extends Logging with PredicateHelper {
 
+  def this(plan: Filter) =
+    this(plan.condition, plan.child.stats, plan.output, plan.child.isInstanceOf[LeafNode])
+
   private val colStatsMap = ColumnStatsMap(childStats.attributeStats)
 
   /**

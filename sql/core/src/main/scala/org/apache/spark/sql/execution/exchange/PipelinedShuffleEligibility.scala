@@ -38,6 +38,28 @@ import org.apache.spark.sql.internal.SQLConf
  */
 private[sql] object PipelinedShuffleEligibility extends Logging {
 
+  // Reuse is a leaf. Placement policies see the actual exchange and its id, not the alias.
+  object Shuffle {
+    def unapply(plan: SparkPlan): Option[ShuffleExchangeLike] = plan match {
+      case s: ShuffleExchangeLike => Some(s)
+      case ReusedExchangeExec(_, s: ShuffleExchangeLike) => Some(s)
+      case _ => None
+    }
+  }
+
+  def isPipelined(s: ShuffleExchangeLike): Boolean = s match {
+    case e: ShuffleExchangeExec => e.pipelined
+    case _ => false
+  }
+
+  // Only Spark's exchange supports withPipelinedShuffle. Never mark just the known subset
+  // of a mixed group, or a reused producer with multiple readers.
+  def unsupportedShuffle(plan: SparkPlan): Boolean = plan match {
+    case _: ReusedExchangeExec => true
+    case s: ShuffleExchangeLike => s.getClass != classOf[ShuffleExchangeExec]
+    case _ => false
+  }
+
   // The flag/manager mismatch is a start-up misconfiguration, so warn once per JVM rather than on
   // every query planned in the session.
   private val mismatchWarned = new AtomicBoolean(false)
@@ -128,8 +150,9 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
     } else if (!distributedEnabled || manager.requiresSingleExecutor) {
       if (conf.localPipelinedShuffleEnabled && mismatchWarned.compareAndSet(false, true)) {
         logWarning(log"${MDC(CONFIG, SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key)} requires the " +
-          log"in-process channel manager in ${MDC(CONFIG2, config.SHUFFLE_MANAGER_INCREMENTAL.key)}" +
-          log" (${MDC(CLASS_NAME, classOf[PipelinedChannelShuffleManager].getName)}). " +
+          log"in-process channel manager in " +
+          log"${MDC(CONFIG2, config.SHUFFLE_MANAGER_INCREMENTAL.key)} " +
+          log"(${MDC(CLASS_NAME, classOf[PipelinedChannelShuffleManager].getName)}). " +
           log"Distributed batch execution requires " +
           log"${MDC(CONFIG, SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key)}.")
       }
@@ -147,6 +170,7 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
       case _: DeserializeToObjectExec | _: InMemoryTableScanExec |
           _: RDDScanExec | _: ExternalRDDScanExec[_] => true
       case q: QueryStageExec => hasUnsupportedBoundary(q.plan)
+      case r: ReusedExchangeExec => hasUnsupportedBoundary(r.child)
       case other => other.children.exists(hasUnsupportedBoundary)
     }
     if (hasUnsupportedBoundary(plan)) return false

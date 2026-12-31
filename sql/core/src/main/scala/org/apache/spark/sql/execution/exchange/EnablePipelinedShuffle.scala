@@ -80,6 +80,23 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // mode also invokes it directly after the adaptive plan is visible.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
+    val allShuffleLikes = plan.collect { case PipelinedShuffleEligibility.Shuffle(s) => s }
+    if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
+        allShuffleLikes.nonEmpty &&
+        plan.subqueriesAll.isEmpty) {
+      val sessionState = Option(plan.session).map(_.sessionState).orNull
+      val policy = PipelinedExchangePlacementPolicy.effectivePolicy(sessionState, conf)
+      if (!(policy eq NoopPipelinedExchangePlacementPolicy) ||
+          plan.exists(PipelinedShuffleEligibility.unsupportedShuffle)) {
+        if (readsShuffleThroughUnsupportedConsumer(plan,
+            supportsUnmaterializedRegularBoundary = false)) {
+          return plan
+        }
+        return PipelinedExchangePlacementPolicy.applyLocal(
+          plan, allShuffleLikes.map(_.id).toSet, isAdaptive = false)
+      }
+    }
+
     val shuffles = plan.collectWithSubqueries { case s: ShuffleExchangeExec => s }
     if (shuffles.isEmpty) return plan
     if (shuffles.exists(_.shuffleOrigin == ORDERED_LIMIT)) {
@@ -1060,7 +1077,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       plan: SparkPlan,
       supportsUnmaterializedRegularBoundary: Boolean = false): Boolean = {
     def reachesShuffle(p: SparkPlan): Boolean = p match {
-      case _: ShuffleExchangeExec => true
+      case PipelinedShuffleEligibility.Shuffle(_) => true
       case other => other.children.exists(reachesShuffle)
     }
     plan.exists {
