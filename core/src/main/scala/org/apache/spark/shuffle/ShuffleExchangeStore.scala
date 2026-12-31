@@ -523,11 +523,17 @@ private[spark] object ShuffleExchangeStore {
     Collections.synchronizedMap(new WeakHashMap[BlockManager, ShuffleExchangeStore]())
 
   def isConfigured(conf: SparkConf): Boolean = {
-    conf != null &&
-      !conf.getBoolean("spark.shuffle.service.enabled", false) &&
-      conf.getBoolean(
-        "spark.shuffle.exchangeStore.enabled",
-        conf.getBoolean("spark.sql.shuffle.distributedPipelined.enabled", false))
+    if (conf == null || conf.getBoolean("spark.shuffle.service.enabled", false)) {
+      return false
+    }
+    conf.getOption("spark.shuffle.exchangeStore.enabled") match {
+      case Some(v) => v.trim.toBoolean
+      case None =>
+        val mgr = conf.get("spark.shuffle.manager", "sort")
+        val isBuiltInSort = mgr == "sort" ||
+          mgr == "org.apache.spark.shuffle.sort.SortShuffleManager"
+        isBuiltInSort && conf.getBoolean("spark.sql.shuffle.distributedPipelined.enabled", false)
+    }
   }
 
   private def initShmDir(conf: SparkConf, subDirs: Int): Option[File] = {

@@ -4026,4 +4026,133 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       s"Probe producer must fill remaining 44 slots concurrently on 64-core node, got $totalProbe")
   }
 
+  test("unreserved pipelined readers stripe evenly and by modulo across multi-executor offers") {
+    val scheduler = setupScheduler()
+    var pending = true
+    scheduler.installResidentShuffleWaves(
+      (sid: Int) => sid == 7 && pending,
+      (_: Int) => Array.emptyIntArray,
+      (sid: Int) => sid == 7)
+
+    // Register two 16-core executors and submit a 40-task producer + 64-task reader.
+    val initialOffers = IndexedSeq(
+      WorkerOffer("executor0", "host0", 16),
+      WorkerOffer("executor1", "host1", 16))
+    scheduler.resourceOffers(initialOffers)
+
+    val prod = new TaskSet(
+      Array.tabulate[Task[_]](40)(i => new FakeTask(10, i)),
+      stageId = 10, stageAttemptId = 0, priority = 0, properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(7), isPipelined = true, isPipelinedShuffleProducer = true)
+    val reader = new TaskSet(
+      Array.tabulate[Task[_]](64)(i => new FakeTask(11, i)),
+      stageId = 11, stageAttemptId = 0, priority = 0, properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = None, isPipelined = true, isPipelinedShuffleReader = true,
+      pipelinedReaderShuffleIds = Seq(7))
+    scheduler.submitTasks(prod)
+    scheduler.submitTasks(reader)
+
+    // Wave 1: 40 unlaunched producer tasks > 32 cluster cores -> 100% producer width (32/32),
+    // zero blocked readers launched.
+    val wave1 = scheduler.resourceOffers(initialOffers).flatten
+    assert(wave1.size === 32)
+    assert(wave1.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 10))
+
+    val prodTsm = scheduler.taskSetManagerForAttempt(10, 0).get
+    val serVal = SparkEnv.get.serializer.newInstance().serialize(1)
+    wave1.foreach { t =>
+      prodTsm.handleSuccessfulTask(
+        t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+    }
+
+    // Wave 2 (partial final producer wave: 8 remaining producer tasks across 32 cores):
+    // All 8 remaining producer tasks launch first, then readers overlap in the same offer pass
+    // while leaving 1 retry reserve slot per executor while pendingResidentOutput == true.
+    val wave2 = scheduler.resourceOffers(initialOffers).flatten
+    val wave2Prod = wave2.filter(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 10)
+    val wave2Reader = wave2.filter(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 11)
+    assert(wave2Prod.size === 8)
+    assert(wave2Reader.nonEmpty, "Final partial producer wave must overlap reader launches")
+    assert(wave2.count(_.executorId == "executor0") <= 15)
+    assert(wave2.count(_.executorId == "executor1") <= 15)
+
+    // Complete final producer wave -> pending flips false -> greedy single-executor offers on
+    // executor0 first must NOT pack >32 of the 64 reader tasks onto executor0!
+    wave2Prod.foreach { t =>
+      prodTsm.handleSuccessfulTask(
+        t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+    }
+    pending = false
+
+    val readerTsm = scheduler.taskSetManagerForAttempt(11, 0).get
+    val allReaderLaunches = scala.collection.mutable.ArrayBuffer[TaskDescription]()
+    allReaderLaunches ++= wave2Reader
+
+    // Offer executor0 repeatedly first with all 16 cores free to simulate greedy single-node offer
+    // arrival before executor1 offers.
+    for (_ <- 0 until 4) {
+      val curOn0 = allReaderLaunches.count(
+        t => t.executorId == "executor0" && readerTsm.runningTasksSet.contains(t.taskId))
+      val free0 = math.max(0, 16 - curOn0)
+      if (free0 > 0) {
+        val launched0 = scheduler.resourceOffers(
+          IndexedSeq(WorkerOffer("executor0", "host0", free0))).flatten
+        allReaderLaunches ++= launched0
+        launched0.foreach { t =>
+          readerTsm.handleSuccessfulTask(
+            t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+        }
+      }
+    }
+    // Drain any wave2Reader tasks already running on both executors, then offer executor1 + 0.
+    wave2Reader.foreach { t =>
+      if (readerTsm.runningTasksSet.contains(t.taskId)) {
+        readerTsm.handleSuccessfulTask(
+          t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+      }
+    }
+    while (readerTsm.numCompletedTasks < 64) {
+      val launched = scheduler.resourceOffers(initialOffers).flatten
+      assert(launched.nonEmpty)
+      allReaderLaunches ++= launched
+      launched.foreach { t =>
+        readerTsm.handleSuccessfulTask(
+          t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+      }
+    }
+
+    val exec0Parts = allReaderLaunches.filter(_.executorId == "executor0").map(_.partitionId)
+    val exec1Parts = allReaderLaunches.filter(_.executorId == "executor1").map(_.partitionId)
+    assert(exec0Parts.size === 32, s"Expected 32 tasks on executor0, got ${exec0Parts.size}")
+    assert(exec1Parts.size === 32, s"Expected 32 tasks on executor1, got ${exec1Parts.size}")
+    assert(exec0Parts.forall(_ % 2 == 0), "executor0 must receive even modulo partitions")
+    assert(exec1Parts.forall(_ % 2 == 1), "executor1 must receive odd modulo partitions")
+
+    // Verify zero residual state leaks after stage completion and executor loss.
+    assert(scheduler.knownReaderStripeTimersSize === 0)
+    scheduler.executorLost("executor0", ExecutorProcessLost("done"))
+    scheduler.executorLost("executor1", ExecutorProcessLost("done"))
+    assert(scheduler.knownExecutorTotalCpusSize === 0)
+  }
+
+  test("ShuffleExchangeStore auto-enables only for built-in SortShuffleManager") {
+    val sortConf = new SparkConf()
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+    assert(org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(sortConf))
+
+    val customMgrConf = new SparkConf()
+      .set("spark.sql.shuffle.distributedPipelined.enabled", "true")
+      .set("spark.shuffle.manager", "org.example.CustomColumnarShuffleManager")
+    assert(!org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(customMgrConf))
+
+    val explicitConf = new SparkConf()
+      .set("spark.shuffle.manager", "org.example.CustomColumnarShuffleManager")
+      .set("spark.shuffle.exchangeStore.enabled", "true")
+    assert(org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(explicitConf))
+  }
+
 }

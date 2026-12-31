@@ -248,9 +248,16 @@ private[spark] class TaskSchedulerImpl(
   }
 
   private val executorTotalCpus = new HashMap[String, BigDecimal]
+  private val readerAllMappersDoneAtMs = new HashMap[(Int, Int), Long]
+  private val consumerStripeEscapeMs: Long =
+    conf.getLong("spark.shuffle.streaming.consumerStripeEscapeMs", 3000L).max(0L)
 
   private[scheduler] def knownExecutorTotalCpusSize: Int = synchronized {
     executorTotalCpus.size
+  }
+
+  private[scheduler] def knownReaderStripeTimersSize: Int = synchronized {
+    readerAllMappersDoneAtMs.size
   }
 
   private def executorRunningCpusLocked(executorId: String): BigDecimal = {
@@ -319,8 +326,10 @@ private[spark] class TaskSchedulerImpl(
 
   private case class StreamingOfferContext(
       unreservedPlan: Option[UnreservedStreamingPlan] = None,
-      multiWaveResident: Boolean = true,
-      activePureProdCount: Int = 1)
+      multiWaveResident: Boolean = false,
+      activePureProdCount: Int = 1,
+      activeExecutorHosts: Map[String, String] = Map.empty,
+      producersByShuffle: Map[Int, Seq[TaskSetManager]] = Map.empty)
 
   private val defaultStreamingOfferCtx = StreamingOfferContext()
 
@@ -437,32 +446,63 @@ private[spark] class TaskSchedulerImpl(
       (admittedStages, executorId) => executorNonAdmittedRunningCpusLocked(
         admittedStages, executorId))
 
-  // Per task set, running-task counts by executor. Admission asks for these for every
-  // (executor, stage) pair on every offer and status update; counting the running set each time
-  // made the scheduler thread quadratic in group size. Recompute only when the task set's
-  // launch / running / success counters change.
-  private val runningByExecutor =
-    new java.util.WeakHashMap[TaskSetManager, ((Int, Int, Int), Map[String, Int])]()
-  private def runningOnExecutor(manager: TaskSetManager, executorId: String): Int = {
+  // Per task set, running and assigned (running + succeeded) task counts by executor.
+  // Recompute only when launch / running / success counters change.
+  private val statsByExecutor =
+    new java.util.WeakHashMap[TaskSetManager,
+      ((Int, Int, Int), Map[String, Int], Map[String, Int])]()
+
+  private def executorTaskStats(
+      manager: TaskSetManager): (Map[String, Int], Map[String, Int]) = {
     val key = (manager.taskInfos.size, manager.runningTasksSet.size, manager.numCompletedTasks)
-    val cached = runningByExecutor.get(manager)
-    val counts = if (cached != null && cached._1 == key) cached._2 else {
-      val c = manager.runningTasksSet.iterator.map(id => manager.taskInfos(id).executorId)
-        .toSeq.groupBy(identity).view.mapValues(_.size).toMap
-      runningByExecutor.put(manager, (key, c))
-      c
+    val cached = statsByExecutor.get(manager)
+    if (cached != null && cached._1 == key) {
+      (cached._2, cached._3)
+    } else {
+      val running = new HashMap[String, Int]
+      val assigned = new HashMap[String, Int]
+      val runningIndices = new HashSet[Int]
+      manager.runningTasksSet.foreach { tid =>
+        val info = manager.taskInfos(tid)
+        val execId = info.executorId
+        running(execId) = running.getOrElse(execId, 0) + 1
+        if (!manager.successful(info.index) && runningIndices.add(info.index)) {
+          assigned(execId) = assigned.getOrElse(execId, 0) + 1
+        }
+      }
+      var idx = 0
+      while (idx < manager.numTasks) {
+        if (manager.successful(idx)) {
+          val succeededInfo = manager.taskAttempts(idx).find { info =>
+            info.finished && !info.failed && !info.killed
+          }
+          succeededInfo.foreach { info =>
+            val execId = info.executorId
+            assigned(execId) = assigned.getOrElse(execId, 0) + 1
+          }
+        }
+        idx += 1
+      }
+      val rMap = running.toMap
+      val aMap = assigned.toMap
+      statsByExecutor.put(manager, (key, rMap, aMap))
+      (rMap, aMap)
     }
-    counts.getOrElse(executorId, 0)
   }
 
-  // A transport with bounded executor-resident output can serve late readers. The
-  // callback runs under the scheduler lock and must be non-blocking (no RPC or locks).
+  private def runningOnExecutor(manager: TaskSetManager, executorId: String): Int =
+    executorTaskStats(manager)._1.getOrElse(executorId, 0)
+
+  private def assignedOnExecutor(manager: TaskSetManager, executorId: String): Int =
+    executorTaskStats(manager)._2.getOrElse(executorId, 0)
+
+  // A transport with bounded executor-resident output can serve late readers. Callbacks run
+  // under the scheduler lock and must be non-blocking (no RPC or external monitors).
   private var pendingResidentOutput: Int => Boolean = _ => false
   private val emptyShuffleIds = Array.emptyIntArray
   private var residentBuildBlockerIds: Int => Array[Int] = _ => emptyShuffleIds
-  // A producer parked on a transport permit still occupies a Spark slot. Let the
-  // transport's active window be enforced at offer time, before allocating a CPU
-  // and fractional accelerator. Only applies to registered resident shuffles.
+  private var residentWaveShuffle: Int => Boolean = _ => false
+
   private val explicitResidentProducerLimit: Option[Int] =
     conf.getOption("spark.shuffle.streaming.resident.maxPureProducersPerExecutor").map { v =>
       val parsed = v.trim.toInt
@@ -473,7 +513,8 @@ private[spark] class TaskSchedulerImpl(
   private def residentProducerLimitForExecutor(
       execTotalCpus: BigDecimal,
       taskCpus: BigDecimal,
-      activePureProdCount: Int): Int = {
+      activePureProdCount: Int,
+      isWaveProducer: Boolean): Int = {
     val execSlots = if (taskCpus > 0) {
       math.max(1, (execTotalCpus / taskCpus).toInt)
     } else {
@@ -490,6 +531,8 @@ private[spark] class TaskSchedulerImpl(
       case None =>
         if (activePureProdCount >= 2) {
           math.max(4, execSlots / activePureProdCount)
+        } else if (isWaveProducer) {
+          execSlots
         } else {
           math.max(8, (execSlots * 3) / 4)
         }
@@ -505,6 +548,15 @@ private[spark] class TaskSchedulerImpl(
       buildBlockerIds: Int => Array[Int]): Unit = synchronized {
     pendingResidentOutput = pending
     residentBuildBlockerIds = buildBlockerIds
+  }
+
+  private[spark] def installResidentShuffleWaves(
+      pending: Int => Boolean,
+      buildBlockerIds: Int => Array[Int],
+      waveShuffle: Int => Boolean): Unit = synchronized {
+    pendingResidentOutput = pending
+    residentBuildBlockerIds = buildBlockerIds
+    residentWaveShuffle = waveShuffle
   }
 
   private[spark] def reviveResidentOffers(): Unit = {
@@ -699,6 +751,7 @@ private[spark] class TaskSchedulerImpl(
           }
         }
         pipelinedScheduling.releaseStage(stageId, tsm.taskSet.stageAttemptId)
+        readerAllMappersDoneAtMs -= ((stageId, tsm.taskSet.stageAttemptId))
         tsm.suspend()
         logInfo(log"Stage ${MDC(LogKeys.STAGE_ID, stageId)}." +
           log"${MDC(LogKeys.STAGE_ATTEMPT_ID, tsm.taskSet.stageAttemptId)} was cancelled")
@@ -740,6 +793,7 @@ private[spark] class TaskSchedulerImpl(
     }
     pipelinedAdmission.finishStage(manager)
     pipelinedScheduling.releaseStage(manager.taskSet.stageId, manager.taskSet.stageAttemptId)
+    readerAllMappersDoneAtMs -= ((manager.taskSet.stageId, manager.taskSet.stageAttemptId))
     noRejectsSinceLastReset -= manager.taskSet
     manager.parent.removeSchedulable(manager)
     logInfo(log"Removed TaskSet " + manager.taskSet.logId +
@@ -843,6 +897,133 @@ private[spark] class TaskSchedulerImpl(
     }
   }
 
+  private def eligibleReaderExecutors(
+      taskSet: TaskSetManager,
+      activeExecutorHosts: Map[String, String],
+      shuffledOffers: Seq[WorkerOffer]): IndexedSeq[String] = {
+    val rpId = taskSet.taskSet.resourceProfileId
+    val offerRp = shuffledOffers.iterator.map(o => o.executorId -> o.resourceProfileId).toMap
+    activeExecutorHosts.iterator.collect {
+      case (eid, host)
+          if !taskSet.taskSetExcludelistHelperOpt.exists { el =>
+            el.isExecutorExcludedForTaskSet(eid) || el.isNodeExcludedForTaskSet(host)
+          } && executorIdToRunningTaskIds.contains(eid) &&
+            offerRp.get(eid).forall(erp => sc.resourceProfileManager.canBeScheduled(rpId, erp)) =>
+        eid
+    }.toIndexedSeq.sorted
+  }
+
+  private def hasUnlaunchedUpstreamProducers(
+      reader: TaskSetManager,
+      producersByShuffle: Map[Int, Seq[TaskSetManager]]): Boolean = {
+    reader.taskSet.pipelinedReaderShuffleIds.exists { sid =>
+      pendingResidentOutput(sid) && {
+        val prods = producersByShuffle.getOrElse(sid, Nil)
+        prods.isEmpty || prods.exists { p =>
+          (p.numTasks - p.numCompletedTasks - p.runningTasks) > 0
+        }
+      }
+    }
+  }
+
+  private def streamingConsumerStripeAllowed(
+      taskSet: TaskSetManager,
+      execId: String,
+      taskCpus: BigDecimal,
+      shuffledOffers: Seq[WorkerOffer],
+      availableCpus: Array[BigDecimal],
+      eligibleExecs: IndexedSeq[String],
+      waitingReader: Boolean,
+      unreservedPlan: Option[UnreservedStreamingPlan]): Boolean = {
+    if (eligibleExecs.size < 2 || taskSet.numTasks < 2 || taskSet.isBarrier ||
+        pipelinedAdmission.admitted(taskSet.stageId) ||
+        !isUnreservedBatchPipelined(taskSet) ||
+        !taskSet.taskSet.isPipelinedShuffleReader) {
+      return true
+    }
+    if (!eligibleExecs.contains(execId)) {
+      return true
+    }
+    def capOf(eid: String): BigDecimal =
+      executorTotalCpus.getOrElse(eid, BigDecimal(1)).max(BigDecimal(1))
+    val totalCap = eligibleExecs.map(capOf).sum
+    if (totalCap <= 0) return true
+    def shareOf(eid: String): Int = {
+      (BigDecimal(taskSet.numTasks) * capOf(eid) / totalCap)
+        .setScale(0, BigDecimal.RoundingMode.CEILING)
+        .toInt
+        .max(1)
+    }
+    val myShare = shareOf(execId)
+    val myAssigned = assignedOnExecutor(taskSet, execId)
+    if (myAssigned < myShare) {
+      // Keep multi-wave launches balanced across executors within one executor wave width.
+      val minAssigned = eligibleExecs.map(e => assignedOnExecutor(taskSet, e)).min
+      val execWaveWidth = if (taskCpus > 0) {
+        math.max(1, (capOf(execId) / taskCpus).toInt)
+      } else {
+        8
+      }
+      if (myAssigned < minAssigned + execWaveWidth) {
+        return true
+      }
+      val underWaveHasFree = shuffledOffers.indices.exists { idx =>
+        val other = shuffledOffers(idx).executorId
+        other != execId && eligibleExecs.contains(other) &&
+          assignedOnExecutor(taskSet, other) < myAssigned &&
+          availableCpus(idx) >= taskCpus
+      }
+      if (!underWaveHasFree && !waitingReader) {
+        val nowMs = clock.getTimeMillis()
+        val doneAt = readerAllMappersDoneAtMs.getOrElseUpdate(
+          (taskSet.stageId, taskSet.taskSet.stageAttemptId), nowMs)
+        val myComp = unreservedPlan.flatMap(_.componentByStage.get(taskSet.stageId))
+        val siblingRunningSameComp = myComp.isDefined && eligibleExecs.exists { other =>
+          other != execId && assignedOnExecutor(taskSet, other) < shareOf(other) &&
+            executorIdToRunningTaskIds.get(other).exists { tids =>
+              tids.exists { tid =>
+                val tsm = taskIdToTaskSetManager.get(tid)
+                tsm != null && tsm.runningTasksSet.contains(tid) &&
+                  unreservedPlan.flatMap(_.componentByStage.get(tsm.stageId)) == myComp
+              }
+            }
+        }
+        return !siblingRunningSameComp && (nowMs - doneAt >= consumerStripeEscapeMs)
+      }
+      return !underWaveHasFree && !waitingReader
+    }
+    if (waitingReader) {
+      return false
+    }
+    val nowMs = clock.getTimeMillis()
+    val doneAt = readerAllMappersDoneAtMs.getOrElseUpdate(
+      (taskSet.stageId, taskSet.taskSet.stageAttemptId), nowMs)
+    val underQuotaExecs = eligibleExecs.filter { other =>
+      other != execId && assignedOnExecutor(taskSet, other) < shareOf(other)
+    }
+    if (underQuotaExecs.isEmpty) {
+      return true
+    }
+    val underQuotaSet = underQuotaExecs.toSet
+    val underQuotaHasFree = shuffledOffers.indices.exists { idx =>
+      underQuotaSet.contains(shuffledOffers(idx).executorId) && availableCpus(idx) >= taskCpus
+    }
+    if (underQuotaHasFree) {
+      return false
+    }
+    val myComp = unreservedPlan.flatMap(_.componentByStage.get(taskSet.stageId))
+    val underQuotaRunningSameComp = myComp.isDefined && underQuotaExecs.exists { other =>
+      executorIdToRunningTaskIds.get(other).exists { tids =>
+        tids.exists { tid =>
+          val tsm = taskIdToTaskSetManager.get(tid)
+          tsm != null && tsm.runningTasksSet.contains(tid) &&
+            unreservedPlan.flatMap(_.componentByStage.get(tsm.stageId)) == myComp
+        }
+      }
+    }
+    !underQuotaRunningSameComp && (nowMs - doneAt >= consumerStripeEscapeMs)
+  }
+
   private def resourceOfferSingleTaskSet(
       taskSet: TaskSetManager,
       maxLocality: TaskLocality,
@@ -859,6 +1040,14 @@ private[spark] class TaskSchedulerImpl(
     val multiWaveResident = streamingCtx.multiWaveResident
     val activePureProdCount = streamingCtx.activePureProdCount
     if (!pipelinedScheduling.preTaskReaderTaskSetReady(taskSet)) return (true, None)
+    val waitingReader = !taskSet.taskSet.pipelinedGroupAdmissionRequired &&
+      taskSet.taskSet.pipelinedReaderShuffleIds.exists(pendingResidentOutput)
+    val isWaveReader = waitingReader &&
+      (multiWaveResident || taskSet.taskSet.pipelinedReaderShuffleIds.exists(residentWaveShuffle))
+    if (!loanOffer && isWaveReader &&
+        hasUnlaunchedUpstreamProducers(taskSet, streamingCtx.producersByShuffle)) {
+      return (true, None)
+    }
     var noDelayScheduleRejects = true
     var minLaunchedLocality: Option[TaskLocality] = None
     // Resolve the task cpus once per (task set, locality) round; the per-offer probes below
@@ -868,15 +1057,20 @@ private[spark] class TaskSchedulerImpl(
     val profileTaskCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(taskSetProf, conf)
     val taskCpus = StreamingShuffleTaskResources.taskCpus(
       conf, taskSet.taskSet, profileTaskCpus)
-    // Do not let waiting readers take the last producer slot, including when a downstream
-    // stage arrives before its parents. Each intermediate stage becomes unrestricted as
-    // soon as its direct writers finish. Unrelated and prepared-inbox shuffles are unchanged.
-    val waitingReader = !taskSet.taskSet.pipelinedGroupAdmissionRequired &&
-      taskSet.taskSet.pipelinedReaderShuffleIds.exists(pendingResidentOutput)
     val limitProducer = !explicitResidentProducerLimit.contains(Int.MaxValue) &&
       !taskSet.taskSet.pipelinedGroupAdmissionRequired &&
       taskSet.taskSet.isPipelinedShuffleProducer && !taskSet.taskSet.isPipelinedShuffleReader &&
       taskSet.taskSet.shuffleId.exists(pendingResidentOutput)
+    val isWaveProducer = limitProducer &&
+      (multiWaveResident || taskSet.taskSet.shuffleId.exists(residentWaveShuffle))
+    val stripeEligibleExecs =
+      if (!loanOffer && !taskSet.isBarrier && isUnreservedBatchPipelined(taskSet) &&
+          taskSet.taskSet.isPipelinedShuffleReader &&
+          streamingCtx.activeExecutorHosts.size >= 2) {
+        eligibleReaderExecutors(taskSet, streamingCtx.activeExecutorHosts, shuffledOffers)
+      } else {
+        IndexedSeq.empty[String]
+      }
     // nodes and executors that are excluded for the entire application have already been
     // filtered out by this point
     for (i <- shuffledOffers.indices) {
@@ -891,20 +1085,25 @@ private[spark] class TaskSchedulerImpl(
       } else {
         pipelinedAdmission.launchAllowed(taskSet, execId, availableCpus(i)) &&
           streamingConsumerSlotAllowed(
-            taskSet, execId, i, taskCpus, availableCpus, unreservedPlan)
+            taskSet, execId, i, taskCpus, availableCpus, unreservedPlan) &&
+          streamingConsumerStripeAllowed(
+            taskSet, execId, taskCpus, shuffledOffers, availableCpus,
+            stripeEligibleExecs, waitingReader, unreservedPlan)
       }
+      // Leave at least one slot per executor while upstream mappers are still completing so any
+      // final-wave map retry can always acquire a slot; non-wave readers preserve 25% for maps.
       val roomForProducer = if (!waitingReader) {
         true
-      } else if (multiWaveResident) {
-        availableCpus(i) >= taskCpus + profileTaskCpus &&
-          taskCpus * runningOnExecutor(taskSet, execId) < availableCpus(i)
+      } else if (isWaveReader) {
+        availableCpus(i) >= taskCpus + profileTaskCpus
       } else {
         val minProdReserve = profileTaskCpus *
           BigDecimal(math.max(1, (execTotalCpus / (profileTaskCpus * 4)).toInt))
         availableCpus(i) >= taskCpus + minProdReserve
       }
       val maxPureProdPerExec = if (limitProducer) {
-        residentProducerLimitForExecutor(execTotalCpus, taskCpus, activePureProdCount)
+        residentProducerLimitForExecutor(
+          execTotalCpus, taskCpus, activePureProdCount, isWaveProducer)
       } else {
         Int.MaxValue
       }
@@ -918,7 +1117,7 @@ private[spark] class TaskSchedulerImpl(
         val taskResAssignmentsOpt = resourcesMeetTaskRequirements(taskSet, taskCpus,
           availableCpus(i), availableResources(i))
         // A fractional GPU resource can be scarcer than CPU. Leave one compatible
-        // allocation for the upstream writer as well, using the normal resource allocator.
+        // allocation for any final-wave upstream writer retry while output is pending.
         taskResAssignmentsOpt.filter { assigned =>
           if (!waitingReader || assigned.isEmpty) {
             true
@@ -933,6 +1132,25 @@ private[spark] class TaskSchedulerImpl(
           }
         }.foreach { taskResAssignments =>
           try {
+            val execRank = if (stripeEligibleExecs.size >= 2) {
+              stripeEligibleExecs.indexOf(execId)
+            } else {
+              -1
+            }
+            val useModuloFilter = execRank >= 0 && {
+              val nExec = stripeEligibleExecs.size
+              var k = execRank
+              var found = false
+              while (k < taskSet.numTasks && !found) {
+                if (taskSet.isTaskPendingForOffer(k) &&
+                    pipelinedScheduling.preTaskReaderIndexAllowed(taskSet, execId, k) &&
+                    taskSet.canPrepareReaderOnExecutor(k, execId, host)) {
+                  found = true
+                }
+                k += nExec
+              }
+              found
+            }
             val (taskDescOption, didReject, index) =
               taskSet.resourceOffer(
                 execId,
@@ -940,8 +1158,9 @@ private[spark] class TaskSchedulerImpl(
                 maxLocality,
                 taskCpus,
                 taskResAssignments,
-                taskIndex => pipelinedScheduling.preTaskReaderIndexAllowed(
-                  taskSet, execId, taskIndex))
+                taskIndex =>
+                  (!useModuloFilter || (taskIndex % stripeEligibleExecs.size == execRank)) &&
+                    pipelinedScheduling.preTaskReaderIndexAllowed(taskSet, execId, taskIndex))
             if (taskDescOption.isDefined && index >= 0) {
               pipelinedScheduling.readerTaskLaunched(taskSet, execId, index)
             }
@@ -1130,9 +1349,12 @@ private[spark] class TaskSchedulerImpl(
         executorIdToRunningTaskIds(o.executorId) = HashSet[Long]()
         newExecAvail = true
       }
-      val observedAll = o.cores + executorRunningCpusLocked(o.executorId)
-      if (observedAll > executorTotalCpus.getOrElse(o.executorId, BigDecimal(0))) {
-        executorTotalCpus(o.executorId) = observedAll
+      if (executorIdToRunningTaskIds(o.executorId).isEmpty ||
+          !executorTotalCpus.contains(o.executorId)) {
+        val observed = o.cores + executorRunningCpusLocked(o.executorId)
+        if (observed > executorTotalCpus.getOrElse(o.executorId, BigDecimal(0))) {
+          executorTotalCpus(o.executorId) = observed
+        }
       }
     }
     val hosts = offers.map(_.host).distinct
@@ -1167,9 +1389,12 @@ private[spark] class TaskSchedulerImpl(
     val resourceProfileIds = shuffledOffers.map(o => o.resourceProfileId).toArray
     for (i <- shuffledOffers.indices) {
       val execId = shuffledOffers(i).executorId
-      val observed = availableCpus(i) + executorRunningCpusLocked(execId)
-      val prev = executorTotalCpus.getOrElse(execId, BigDecimal(0))
-      if (observed > prev) executorTotalCpus(execId) = observed
+      if (executorIdToRunningTaskIds.get(execId).forall(_.isEmpty) ||
+          !executorTotalCpus.contains(execId)) {
+        val observed = availableCpus(i) + executorRunningCpusLocked(execId)
+        val prev = executorTotalCpus.getOrElse(execId, BigDecimal(0))
+        if (observed > prev) executorTotalCpus(execId) = observed
+      }
     }
     pipelinedAdmission.syncPoolAccounting()
     val sortedTaskSets = rootPool.getSortedTaskSetQueue
@@ -1211,12 +1436,33 @@ private[spark] class TaskSchedulerImpl(
       BigDecimal(math.max(0, m.numTasks - m.numCompletedTasks)) * taskCpusForManager(m)
     }.sum
     val multiWaveResident = activeWaitingReaders.nonEmpty &&
-      waitingReaderDemand * 4 > totalClusterCpus * 3
+      (waitingReaderDemand * 4 > totalClusterCpus * 3 ||
+        activeWaitingReaders.exists(_.taskSet.pipelinedReaderShuffleIds.exists(
+          residentWaveShuffle)))
+    // Collect active producer TaskSetManagers by shuffleId (including fully-running stages
+    // omitted from rootPool.getSortedTaskSetQueue once hasPendingTasks is false).
+    val producersByShuffle = new HashMap[Int, ArrayBuffer[TaskSetManager]]
+    taskSetsByStageIdAndAttempt.valuesIterator.flatMap(_.valuesIterator).foreach { tsm =>
+      if (tsm.isActiveForScheduling && tsm.numCompletedTasks < tsm.numTasks &&
+          tsm.taskSet.isPipelinedShuffleProducer) {
+        tsm.taskSet.shuffleId.foreach { sid =>
+          producersByShuffle.getOrElseUpdate(sid, new ArrayBuffer[TaskSetManager]) += tsm
+        }
+      }
+    }
     val intermediateResidentShuffles: Set[Int] = if (multiWaveResident) {
       activeWaitingReaders.iterator
         .filter(_.taskSet.isPipelinedShuffleProducer)
         .flatMap(_.taskSet.shuffleId)
-        .filter(pendingResidentOutput)
+        .filter { sid =>
+          pendingResidentOutput(sid) && {
+            val prods = producersByShuffle.getOrElse(sid, ArrayBuffer.empty)
+            prods.isEmpty || prods.exists { p =>
+              (p.numTasks - p.numCompletedTasks - p.runningTasks) > 0 ||
+                p.taskSet.pipelinedReaderShuffleIds.exists(pendingResidentOutput)
+            }
+          }
+        }
         .toSet
     } else {
       Set.empty
@@ -1274,23 +1520,36 @@ private[spark] class TaskSchedulerImpl(
       .flatMap(sid => residentBuildBlockerIds(sid).iterator)
       .filter(pendingResidentOutput)
       .toSet
+    val producersByShuffleMap: Map[Int, Seq[TaskSetManager]] =
+      producersByShuffle.iterator.map { case (k, v) => k -> v.toSeq }.toMap
+    // Wave-capable waiting readers whose upstream producers still have unlaunched tasks are
+    // ordered behind active producers so producers fill 100% of executor slots first; if the
+    // final partial producer wave consumes fewer slots than offered, the reader immediately
+    // launches in the same offer pass once `hasUnlaunchedUpstreamProducers` reaches false.
+    val waveReadersBehindProducers: Set[Int] = activeWaitingReaders.iterator.filter { r =>
+      val waveCapable = multiWaveResident ||
+        r.taskSet.pipelinedReaderShuffleIds.exists(residentWaveShuffle)
+      waveCapable && hasUnlaunchedUpstreamProducers(r, producersByShuffleMap)
+    }.map(_.stageId).toSet
     val scheduledTaskSets = offerPlan.taskSets.filterNot { m =>
       deferredReaderStageIds.contains(m.stageId) || isBuildBlockedProducer(m)
     }.zipWithIndex.sortBy { case (m, idx) =>
-      val deferTier = if (!m.taskSet.isPipelinedShuffleReader &&
-          m.taskSet.shuffleId.exists(deferredProducerShuffleIds.contains)) {
-        3
-      } else if (!m.taskSet.isPipelinedShuffleReader &&
-          m.taskSet.shuffleId.exists(blockerShuffleSet.contains)) {
-        0
-      } else if (!m.taskSet.isPipelinedShuffleReader &&
-          m.runningTasks == 0 &&
-          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
+      val orderTier = if (m.taskSet.isPipelinedShuffleReader) {
+        if (waveReadersBehindProducers.contains(m.stageId)) 4 else 0
+      } else if (m.taskSet.shuffleId.exists(deferredProducerShuffleIds.contains)) {
+        6
+      } else if (m.taskSet.shuffleId.exists(blockerShuffleSet.contains)) {
         1
-      } else {
+      } else if (m.runningTasks == 0 &&
+          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
         2
+      } else if (!m.taskSet.pipelinedGroupAdmissionRequired &&
+          m.taskSet.shuffleId.exists(pendingResidentOutput)) {
+        3
+      } else {
+        5
       }
-      (if (m.taskSet.isPipelinedShuffleReader) 0 else 1 + deferTier, idx)
+      (orderTier, idx)
     }.map(_._1)
     val activePureProdCount = scheduledTaskSets.count { m =>
       !m.taskSet.pipelinedGroupAdmissionRequired &&
@@ -1302,7 +1561,9 @@ private[spark] class TaskSchedulerImpl(
     val offerStreamingCtx = StreamingOfferContext(
       unreservedPlan = Some(unreservedPlan),
       multiWaveResident = multiWaveResident,
-      activePureProdCount = activePureProdCount)
+      activePureProdCount = activePureProdCount,
+      activeExecutorHosts = activeExecutorHostsMap,
+      producersByShuffle = producersByShuffleMap)
 
     // Take each TaskSet in our scheduling order, and then offer it to each node in increasing order
     // of locality levels so that it gets a chance to launch local tasks on all of them.
