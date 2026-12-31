@@ -2526,4 +2526,38 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
         "Missing or unexpected reused ReusedSubqueryExec in the plan")
     }
   }
+
+  test("skip widened runtime bloom filter on shared scan relation when exchange reuse is on") {
+    val sharedQuery =
+      "SELECT /*+ MERGE(x, bf2, y) */ * FROM bf1 x JOIN bf2 ON x.c1 = bf2.c2 " +
+        "JOIN bf1 y ON x.c1 = y.c1 WHERE bf2.a2 = 62"
+    val distinctQuery =
+      "SELECT /*+ MERGE(x, bf2, y) */ * FROM bf1 x JOIN bf2 ON x.c1 = bf2.c2 " +
+        "JOIN bf3 y ON x.c1 = y.c3 WHERE bf2.a2 = 62"
+
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "100b",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_ENABLED.key -> "true",
+        SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.PIPELINED_HASH_JOIN_POLICY_RUNTIME_FILTER_CREATION_SIDE_THRESHOLD.key -> "10m") {
+      assert(getNumBloomFilters(sql(sharedQuery).queryExecution.optimizedPlan) == 0)
+      assert(getNumBloomFilters(sql(distinctQuery).queryExecution.optimizedPlan) >= 1)
+    }
+
+    // Standard non-widened bloom filters (fitting base creationSideThreshold) remain enabled.
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "10m") {
+      assert(getNumBloomFilters(sql(sharedQuery).queryExecution.optimizedPlan) >= 1)
+    }
+  }
 }
