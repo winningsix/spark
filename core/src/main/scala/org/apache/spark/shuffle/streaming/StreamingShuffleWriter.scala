@@ -247,16 +247,11 @@ class StreamingShuffleWriter[K, V](
   // Holds per-shard state. Public for testing.
   private[streaming] val shards: Array[ShardState] = Array.tabulate(numPartitions)(ShardState(_))
 
-  // Start accepting reader connections only after the shard array is initialized. A reader can
-  // send its first credit message immediately after the writer registers the server; starting
-  // the server above this field allowed the connection callback to observe a null `shards`.
-  private[streaming] val server: TransportServer = startShuffleServer()
-
   // When logical reader routes share one executor connection, combine complete per-route bodies
   // before handing them to Netty. The shared writer server owns one batcher per executor so bodies
   // from different map writers can also be coalesced; non-shared connections keep the original
   // one-route path unchanged.
-  private val crossRouteBatcher = if (conf.get(STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED)) {
+  private lazy val crossRouteBatcher = if (conf.get(STREAMING_SHUFFLE_SHARED_CONNECTIONS_ENABLED)) {
     Some(sharedExecutorServer.map(_.crossRouteBatcher).getOrElse {
       // This should be unreachable because the manager requires a shared writer server whenever
       // shared connections are enabled, but retain a local fallback for low-level tests and

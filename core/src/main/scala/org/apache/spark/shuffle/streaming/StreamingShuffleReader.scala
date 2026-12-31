@@ -21,6 +21,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.{BlockingQueue, CompletableFuture, ConcurrentLinkedQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.jdk.CollectionConverters._
+
 import io.netty.buffer.{ByteBuf, ByteBufInputStream}
 
 import org.apache.spark.{SparkContext, SparkEnv, SparkRuntimeException, TaskContext}
