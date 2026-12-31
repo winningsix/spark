@@ -4155,4 +4155,57 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(org.apache.spark.shuffle.ShuffleExchangeStore.isConfigured(explicitConf))
   }
 
+  test("watermark-triggered consumer drain launches bounded reader slots during producer waves") {
+    val scheduler = setupScheduler()
+    var pending = true
+    var drainNeeded = false
+    scheduler.installResidentShuffleWaves(
+      (sid: Int) => sid == 9 && pending,
+      (_: Int) => Array.emptyIntArray,
+      (sid: Int) => sid == 9,
+      (sid: Int) => sid == 9 && drainNeeded)
+
+    scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 16)))
+
+    val prod = new TaskSet(
+      Array.tabulate[Task[_]](32)(i => new FakeTask(20, i)),
+      stageId = 20, stageAttemptId = 0, priority = 0, properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = Some(9), isPipelined = true, isPipelinedShuffleProducer = true)
+    val reader = new TaskSet(
+      Array.tabulate[Task[_]](8)(i => new FakeTask(21, i)),
+      stageId = 21, stageAttemptId = 0, priority = 0, properties = null,
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID,
+      shuffleId = None, isPipelined = true, isPipelinedShuffleReader = true,
+      pipelinedReaderShuffleIds = Seq(9))
+    scheduler.submitTasks(prod)
+    scheduler.submitTasks(reader)
+
+    // Wave 1 (drainNeeded = false): all 16 slots go to producer tasks; 0 consumer tasks launch.
+    val wave1 = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 16))).flatten
+    assert(wave1.size === 16)
+    assert(wave1.forall(t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 20))
+
+    val serVal = sc.env.closureSerializer.newInstance().serialize(1)
+    val prodTsm = scheduler.taskSetManagerForAttempt(20, 0).get
+    wave1.foreach { t =>
+      prodTsm.handleSuccessfulTask(
+        t.taskId, new DirectTaskResult[Int](serVal, Seq(), Array.empty[Long]))
+    }
+
+    // Wave 2 (drainNeeded = true on 16-slot executor): bounded 2 consumer drain slots launch
+    // concurrently alongside 14 producer tasks!
+    drainNeeded = true
+    val wave2 = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 16))).flatten
+    val byStage = wave2.groupBy(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).view.mapValues(_.size).toMap
+    assert(byStage.getOrElse(21, 0) === 2, s"Expected 2 bounded drain readers, got $byStage")
+    assert(byStage.getOrElse(20, 0) === 14, s"Expected 14 overlapping producers, got $byStage")
+
+    pending = false
+    scheduler.executorLost("executor0", ExecutorProcessLost("done"))
+  }
+
 }

@@ -502,6 +502,7 @@ private[spark] class TaskSchedulerImpl(
   private val emptyShuffleIds = Array.emptyIntArray
   private var residentBuildBlockerIds: Int => Array[Int] = _ => emptyShuffleIds
   private var residentWaveShuffle: Int => Boolean = _ => false
+  private var residentDrainNeeded: Int => Boolean = _ => false
 
   private val explicitResidentProducerLimit: Option[Int] =
     conf.getOption("spark.shuffle.streaming.resident.maxPureProducersPerExecutor").map { v =>
@@ -557,6 +558,17 @@ private[spark] class TaskSchedulerImpl(
     pendingResidentOutput = pending
     residentBuildBlockerIds = buildBlockerIds
     residentWaveShuffle = waveShuffle
+  }
+
+  private[spark] def installResidentShuffleWaves(
+      pending: Int => Boolean,
+      buildBlockerIds: Int => Array[Int],
+      waveShuffle: Int => Boolean,
+      drainNeeded: Int => Boolean): Unit = synchronized {
+    pendingResidentOutput = pending
+    residentBuildBlockerIds = buildBlockerIds
+    residentWaveShuffle = waveShuffle
+    residentDrainNeeded = drainNeeded
   }
 
   private[spark] def reviveResidentOffers(): Unit = {
@@ -1044,8 +1056,11 @@ private[spark] class TaskSchedulerImpl(
       taskSet.taskSet.pipelinedReaderShuffleIds.exists(pendingResidentOutput)
     val isWaveReader = waitingReader &&
       (multiWaveResident || taskSet.taskSet.pipelinedReaderShuffleIds.exists(residentWaveShuffle))
-    if (!loanOffer && isWaveReader &&
-        hasUnlaunchedUpstreamProducers(taskSet, streamingCtx.producersByShuffle)) {
+    val hasUnlaunchedProds = !loanOffer && isWaveReader &&
+      hasUnlaunchedUpstreamProducers(taskSet, streamingCtx.producersByShuffle)
+    val drainModeActive = hasUnlaunchedProds &&
+      taskSet.taskSet.pipelinedReaderShuffleIds.exists(residentDrainNeeded)
+    if (hasUnlaunchedProds && !drainModeActive) {
       return (true, None)
     }
     var noDelayScheduleRejects = true
@@ -1094,6 +1109,15 @@ private[spark] class TaskSchedulerImpl(
       // final-wave map retry can always acquire a slot; non-wave readers preserve 25% for maps.
       val roomForProducer = if (!waitingReader) {
         true
+      } else if (drainModeActive) {
+        val execSlots = if (profileTaskCpus > 0) (execTotalCpus / profileTaskCpus).toInt else 0
+        val drainCap = if (execSlots >= 8 && taskSet.numTasks <= math.max(8, execSlots / 2)) {
+          math.max(1, math.min(4, execSlots / 8))
+        } else {
+          0
+        }
+        drainCap > 0 && runningOnExecutor(taskSet, execId) < drainCap &&
+          availableCpus(i) >= taskCpus + profileTaskCpus
       } else if (isWaveReader) {
         availableCpus(i) >= taskCpus + profileTaskCpus
       } else {
@@ -1529,7 +1553,15 @@ private[spark] class TaskSchedulerImpl(
     val waveReadersBehindProducers: Set[Int] = activeWaitingReaders.iterator.filter { r =>
       val waveCapable = multiWaveResident ||
         r.taskSet.pipelinedReaderShuffleIds.exists(residentWaveShuffle)
-      waveCapable && hasUnlaunchedUpstreamProducers(r, producersByShuffleMap)
+      val drainPrioritized =
+        r.taskSet.pipelinedReaderShuffleIds.exists(residentDrainNeeded) && {
+          val prof = sc.resourceProfileManager.resourceProfileFromId(r.taskSet.resourceProfileId)
+          val pCpus = ResourceProfile.getTaskCpusOrDefaultForProfile(prof, conf)
+          val clusterSlots = if (pCpus > 0) (totalClusterCpus / pCpus).toInt else 0
+          clusterSlots >= 8 && r.numTasks <= math.max(8, clusterSlots / 2) &&
+            r.runningTasks < math.max(1, math.min(4, clusterSlots / 8))
+        }
+      waveCapable && hasUnlaunchedUpstreamProducers(r, producersByShuffleMap) && !drainPrioritized
     }.map(_.stageId).toSet
     val scheduledTaskSets = offerPlan.taskSets.filterNot { m =>
       deferredReaderStageIds.contains(m.stageId) || isBuildBlockedProducer(m)
