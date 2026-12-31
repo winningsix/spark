@@ -818,6 +818,25 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     } else {
       Nil
     }
+    lazy val sharedLeaves: Seq[LogicalPlan] = if (conf.exchangeReuseEnabled) {
+      val leaves = plan.collect { case l: LeafNode => l }
+      leaves.zipWithIndex.filter { case (leaf, idx) =>
+        leaves.indices.exists(j => j != idx && leaf.sameResult(leaves(j)))
+      }.map(_._1)
+    } else {
+      Nil
+    }
+    val baseBloomCreationThreshold =
+      conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD)
+    def breaksSharedLeafReuse(
+        key: Expression,
+        side: LogicalPlan,
+        c: FilterCreationSide): Boolean = {
+      c.sizeInBytes > baseBloomCreationThreshold && sharedLeaves.nonEmpty &&
+        findExpressionAndTrackAllLineagesDown(key, side, strict = false).exists {
+          case (_, leaf) => sharedLeaves.exists(_.sameResult(leaf))
+        }
+    }
     val inSubquery = plan.isInstanceOf[Subquery]
     def isKept(dpp: DynamicPruningSubquery): Boolean =
       !dpp.onlyInBroadcast || inSubquery ||
@@ -859,8 +878,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
               extractBeneficialFilterCreatePlan(
                 side, withoutPerPartitionRuntimeFilters(withoutDppFilters(other, keyDpps.contains)),
                 key, otherKey).filter { c =>
-                keyDpps.isEmpty || (UnsafeRowUtils.isBinaryStable(key.dataType) &&
-                  canPushDown(key, side) && canEvaluateAgain(c))
+                !breaksSharedLeafReuse(key, side, c) &&
+                  (keyDpps.isEmpty || (UnsafeRowUtils.isBinaryStable(key.dataType) &&
+                    canPushDown(key, side) && canEvaluateAgain(c)))
               }
             // `injectFilter` on `key` of `plan`, with its filters counted under the number
             // threshold.
