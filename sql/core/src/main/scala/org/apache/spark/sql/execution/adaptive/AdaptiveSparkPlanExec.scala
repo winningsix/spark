@@ -241,11 +241,14 @@ case class AdaptiveSparkPlanExec(
   )
 
   private def optimizeQueryStage(plan: SparkPlan, isFinalStage: Boolean): SparkPlan = {
+    val candidateRules = queryStageOptimizerRules ++ (if (isFinalStage) {
+      context.session.sessionState.adaptiveRulesHolder.resultStageOptimizerRules
+    } else Nil)
     val baseRules = if (isFinalStage &&
         !conf.getConf(SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS)) {
-      queryStageOptimizerRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
+      candidateRules.filterNot(_.isInstanceOf[AQEShuffleReadRule])
     } else {
-      queryStageOptimizerRules
+      candidateRules
     }
     val rules = if (isFinalStage) {
       AQEPropagateBroadcastFilter +: baseRules
@@ -404,7 +407,14 @@ case class AdaptiveSparkPlanExec(
         // Use inputPlan logicalLink here in case some top level physical nodes may be removed
         // during `initialPlan`
         var currentLogicalPlan = inputPlan.logicalLink.get
-        var result = createQueryStages(fun, currentPhysicalPlan, firstRun = true)
+        val policies = QueryStageSchedulingPolicy.effectivePolicies(
+          context.session.sessionState.adaptiveRulesHolder.queryStageSchedulingPolicies, conf)
+        val schedule: SparkPlan => CreateStageResult = if (policies.isEmpty) {
+          createNonResultQueryStages(_)
+        } else {
+          stageWaveScheduler(policies)
+        }
+        var result = createQueryStages(fun, currentPhysicalPlan, firstRun = true, schedule)
         val events = new LinkedBlockingQueue[StageMaterializationEvent]()
         val errors = new mutable.ArrayBuffer[Throwable]()
         val obsoleteCancelledStageIds = new mutable.HashSet[Int]
@@ -525,7 +535,7 @@ case class AdaptiveSparkPlanExec(
             }
           }
           // Now that some stages have finished, we can try creating new stages.
-          result = createQueryStages(fun, currentPhysicalPlan, firstRun = false)
+          result = createQueryStages(fun, currentPhysicalPlan, firstRun = false, schedule)
         }
       }
     }
@@ -885,7 +895,14 @@ case class AdaptiveSparkPlanExec(
   private def createQueryStages(
       resultHandler: SparkPlan => Any,
       plan: SparkPlan,
-      firstRun: Boolean): CreateStageResult = {
+      firstRun: Boolean): CreateStageResult =
+    createQueryStages(resultHandler, plan, firstRun, createNonResultQueryStages)
+
+  private def createQueryStages(
+      resultHandler: SparkPlan => Any,
+      plan: SparkPlan,
+      firstRun: Boolean,
+      schedule: SparkPlan => CreateStageResult): CreateStageResult = {
     plan match {
       // 1. ResultQueryStageExec is already created, no need to create non-result stages
       case resultStage @ ResultQueryStageExec(_, optimizedPlan, _) =>
@@ -894,7 +911,20 @@ case class AdaptiveSparkPlanExec(
           // There is already an existing ResultQueryStage created in previous `withFinalPlanUpdate`
           // e.g, when we do `df.collect` multiple times. Here we create a new result stage to
           // execute it again, as the handler function can be different.
-          val newResultStage = ResultQueryStageExec(currentStageId, optimizedPlan, resultHandler)
+          // Only regular jobs can recover a barrier whose files a prior action cleaned up.
+          val missing = optimizedPlan.exists {
+            case q: ShuffleQueryStageExec =>
+              q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) &&
+                !PipelinedExchangePlacementPolicy.hasOutputs(q)
+            case _ => false
+          }
+          val nextPlan = if (missing) optimizedPlan.transformDown {
+            case s: ShuffleExchangeExec if s.pipelined =>
+              val r = s.copy(pipelined = false)
+              r.copyTagsFrom(s)
+              r
+          } else optimizedPlan
+          val newResultStage = ResultQueryStageExec(currentStageId, nextPlan, resultHandler)
           currentStageId += 1
           setLogicalLinkForNewQueryStage(newResultStage, optimizedPlan)
           CreateStageResult(newPlan = newResultStage,
@@ -909,7 +939,7 @@ case class AdaptiveSparkPlanExec(
         }
       case _ =>
         // 2. Create non result query stage
-        val result = createNonResultQueryStages(plan)
+        val result = schedule(plan)
         var allNewStages = result.newStages
         var newPlan = result.newPlan
         var allChildStagesMaterialized = result.allChildStagesMaterialized
@@ -927,6 +957,63 @@ case class AdaptiveSparkPlanExec(
     }
   }
 
+  /** Owned by one withFinalPlanUpdate call, never by a session or the shared AQE context. */
+  private def stageWaveScheduler(
+      policies: Seq[QueryStageSchedulingPolicy]): SparkPlan => CreateStageResult = {
+    var previous = WaveResolution()
+    var bindings = Map.empty[WaveRef, QueryStageExec]
+
+    @scala.annotation.tailrec
+    def schedule(plan: SparkPlan): CreateStageResult = {
+      // Resolve cache hits in the normal traversal, including parents newly exposed by a
+      // materialized hit. Never publish an unlaunched exchange into the shared stage cache.
+      val candidates = mutable.ArrayBuffer.empty[ReadyExchangeRef]
+      val discovered = createNonResultQueryStages(plan, Some(candidates))
+      val ready = candidates.toList.distinctBy(_.exchange.id)
+      if (ready.isEmpty && discovered.newStages.isEmpty) return discovered
+
+      val mandatory = discovered.newStages.map(new StageRef(_))
+      val newIds = mandatory.iterator.map(_.stage.id).toSet
+      val (done, running) = discovered.newPlan.collect {
+        case q: QueryStageExec => q
+      }.partition(_.isMaterialized)
+      val inFlight = running.filterNot(q => newIds(q.id)).map(new StageRef(_))
+      val last = previous.copy(completedGates = bindings.iterator.collect {
+        case (ref, stage) if stage.isMaterialized => ref
+      }.toSet)
+      val wave = StageWaveContext(discovered.newPlan, ready, inFlight, mandatory, done,
+        last, conf, isSubquery, isSharedCTEPlan = false)
+      try {
+        previous = StageWaveScheduler.resolve(wave, policies)
+      } catch {
+        case NonFatal(e) => cleanUpAndThrowException(Seq(e), None)
+      }
+
+      val held = previous.deferred.iterator.map(_.exchange).toSet
+      val launch = ready.iterator.filterNot(held).map(r => r.exchange.id -> r).toMap
+      val stages = mutable.ArrayBuffer.from(discovered.newStages)
+      val gates = (previous.deferred ++ previous.cycleBreaks).iterator.flatMap(_.gates).toSet
+      bindings = (mandatory ++ inFlight).iterator.filter(gates).map(r => r -> r.stage).toMap
+      val next = discovered.newPlan.transformDown {
+        case e: Exchange if launch.contains(e.id) =>
+          // Recheck reuse: another launch (or another adaptive plan) may have won the race.
+          val result = createNonResultQueryStages(e)
+          stages ++= result.newStages
+          val ref = launch(e.id)
+          if (gates(ref)) bindings += ref -> result.newPlan.asInstanceOf[QueryStageExec]
+          result.newPlan
+      }
+      if (stages.isEmpty && inFlight.isEmpty) {
+        // All chosen launches were already materialized on the second lookup. There will
+        // be no event to wake us; discover again on the rewritten plan, not the old frontier.
+        schedule(next)
+      } else {
+        CreateStageResult(next, allChildStagesMaterialized = false, stages.toList)
+      }
+    }
+    schedule
+  }
+
   /**
    * This method is called recursively to traverse the plan tree bottom-up and create a new query
    * stage or try reusing an existing stage if the current node is an [[Exchange]] node and all of
@@ -937,7 +1024,13 @@ case class AdaptiveSparkPlanExec(
    * 2) Whether the child query stages (if any) of the current node have all been materialized.
    * 3) A list of the new query stages that have been created.
    */
-  private def createNonResultQueryStages(plan: SparkPlan): CreateStageResult = plan match {
+  private def createNonResultQueryStages(plan: SparkPlan): CreateStageResult =
+    createNonResultQueryStages(plan, None)
+
+  /** In discovery mode, stop at ready exchanges without optimizing or caching them. */
+  private def createNonResultQueryStages(
+      plan: SparkPlan,
+      discover: Option[mutable.ArrayBuffer[ReadyExchangeRef]]): CreateStageResult = plan match {
     // A pipelined shuffle exchange must NOT be promoted to a query stage: a pipelined
     // producer cannot materialize on its own (its consumer must be gang-scheduled with it;
     // the DAGScheduler rejects a map-stage job over a pipelined dependency outright).
@@ -961,10 +1054,10 @@ case class AdaptiveSparkPlanExec(
             allChildStagesMaterialized = isMaterialized,
             newStages = if (isMaterialized) Seq.empty else Seq(stage))
         case None =>
-          val result = createNonResultQueryStages(s.child)
+          val result = createNonResultQueryStages(s.child, discover)
           val cachedAfterOpt =
-            if (conf.exchangeReuseEnabled && result.allChildStagesMaterialized &&
-                !context.stageCache.isEmpty) {
+            if (discover.isEmpty && conf.exchangeReuseEnabled &&
+                result.allChildStagesMaterialized && !context.stageCache.isEmpty) {
               val candidate = s.copy(pipelined = false)
                 .withNewChildren(Seq(optimizeQueryStage(result.newPlan, isFinalStage = false)))
               val prepared = applyPhysicalRules(
@@ -1013,10 +1106,13 @@ case class AdaptiveSparkPlanExec(
             newStages = if (isMaterialized) Seq.empty else Seq(stage))
 
         case None =>
-          val result = createNonResultQueryStages(e.child)
+          val result = createNonResultQueryStages(e.child, discover)
           val newPlan = e.withNewChildren(Seq(result.newPlan)).asInstanceOf[Exchange]
           // Create a query stage only when all the child query stages are ready.
-          if (result.allChildStagesMaterialized) {
+          if (result.allChildStagesMaterialized && discover.isDefined) {
+            discover.get += new ReadyExchangeRef(newPlan)
+            CreateStageResult(newPlan, allChildStagesMaterialized = false, Nil)
+          } else if (result.allChildStagesMaterialized) {
             var newStage = newQueryStage(newPlan).asInstanceOf[ExchangeQueryStageExec]
             if (conf.exchangeReuseEnabled) {
               // Check the `stageCache` again for reuse. If a match is found, ditch the new stage
@@ -1061,7 +1157,7 @@ case class AdaptiveSparkPlanExec(
       if (plan.children.isEmpty) {
         CreateStageResult(newPlan = plan, allChildStagesMaterialized = true, newStages = Seq.empty)
       } else {
-        val results = plan.children.map(createNonResultQueryStages)
+        val results = plan.children.map(createNonResultQueryStages(_, discover))
         CreateStageResult(
           newPlan = plan.withNewChildren(results.map(_.newPlan)),
           allChildStagesMaterialized = results.forall(_.allChildStagesMaterialized),

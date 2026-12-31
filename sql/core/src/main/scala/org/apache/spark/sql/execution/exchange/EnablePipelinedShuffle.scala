@@ -80,6 +80,23 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
     // mode also invokes it directly after the adaptive plan is visible.
     if (!PipelinedShuffleEligibility.enabled(plan, conf)) return plan
 
+    val allShuffleLikes = plan.collect { case PipelinedShuffleEligibility.Shuffle(s) => s }
+    if (SparkEnv.get.pipelinedShuffleManager.requiresSingleExecutor &&
+        allShuffleLikes.nonEmpty &&
+        plan.subqueriesAll.isEmpty) {
+      val sessionState = Option(plan.session).map(_.sessionState).orNull
+      val policy = PipelinedExchangePlacementPolicy.effectivePolicy(sessionState, conf)
+      if (!(policy eq NoopPipelinedExchangePlacementPolicy) ||
+          plan.exists(PipelinedShuffleEligibility.unsupportedShuffle)) {
+        if (readsShuffleThroughUnsupportedConsumer(plan,
+            supportsUnmaterializedRegularBoundary = false)) {
+          return plan
+        }
+        return PipelinedExchangePlacementPolicy.applyLocal(
+          plan, allShuffleLikes.map(_.id).toSet, isAdaptive = false)
+      }
+    }
+
     val shuffles = plan.collectWithSubqueries { case s: ShuffleExchangeExec => s }
     if (shuffles.isEmpty) return plan
 
@@ -1056,7 +1073,7 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       plan: SparkPlan,
       supportsUnmaterializedRegularBoundary: Boolean): Boolean = {
     def reachesShuffle(p: SparkPlan): Boolean = p match {
-      case _: ShuffleExchangeExec => true
+      case PipelinedShuffleEligibility.Shuffle(_) => true
       case other => other.children.exists(reachesShuffle)
     }
     plan.exists {
@@ -1117,13 +1134,22 @@ private[sql] object DistributedPipelinedShuffle extends Rule[SparkPlan] {
     if (sc.isLocal || sc.cleaner.isEmpty || sc.conf.get(config.SPECULATION_ENABLED) ||
         sc.conf.get(config.DYN_ALLOCATION_ENABLED) ||
         !sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED) ||
-        !SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) return plan
+        !SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager]) {
+      return plan
+    }
     val readers = group.map(_.outputPartitioning.numPartitions)
     val fits = stageWidth(group.head.child).exists { source =>
       PipelinedShuffleEligibility.fitsCapacity(plan, source +: readers)
     }
     if (!fits) return plan
     val ids = group.iterator.map(_.id).toSet
+    val sessionState = Option(plan.session).map(_.sessionState).orNull
+    val policy = PipelinedExchangePlacementPolicy.effectivePolicy(sessionState, conf)
+    if (policy.selectSubgroupBarrierIds(ids, plan, isAdaptive = false, conf).exists(ids) ||
+        !group.forall(s => policy.canPipelineExchange(s, plan, isAdaptive = false, conf)) ||
+        input.exists(PipelinedShuffleEligibility.unsupportedShuffle)) {
+      return plan
+    }
     if (isResult) {
       PipelinedShuffleResultExec(input, ids)
     } else {

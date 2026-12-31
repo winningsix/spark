@@ -864,6 +864,14 @@ object QueryExecution {
     // from the same values however long preparation takes.
     val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
     val ensureRequirements = EnsureRequirements()
+    val physicalRules = sparkSession.sessionState.adaptiveRulesHolder.physicalPreparationRules
+    val nonAdaptiveRules = physicalRules.map { rule =>
+      new Rule[SparkPlan] {
+        override val ruleName: String = rule.ruleName
+        override def apply(plan: SparkPlan): SparkPlan =
+          if (plan.isInstanceOf[AdaptiveSparkPlanExec]) plan else rule(plan)
+      }
+    }
     // `AdaptiveSparkPlanExec` is a leaf node. If inserted, all the following rules will be no-op
     // as the original plan is hidden behind `AdaptiveSparkPlanExec`.
     adaptiveExecutionRule.toSeq ++
@@ -905,7 +913,9 @@ object QueryExecution {
       // output ordering, so running sort-removal first could strip a sort that the scan appeared
       // to satisfy and then silently lose that ordering. (This also matches the AQE rule order,
       // see `AdaptiveSparkPlanExec.queryStagePreparationRules`.)
-      RemoveRedundantSorts,
+      RemoveRedundantSorts) ++
+    SnapshotUnionPreparationConf.before(unionConf, nonAdaptiveRules) ++
+    Seq(
       ApplyColumnarRulesAndInsertTransitions(
         SnapshotUnionPreparationConf.after(unionConf, sparkSession.sessionState.columnarRules),
         outputsColumnar = false),

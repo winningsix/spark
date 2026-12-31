@@ -3974,4 +3974,56 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(scheduler.knownExecutorTotalCpusSize === 0)
   }
 
+  test("wide-cluster resident shuffle waves prioritize build blockers and overlap dual producers") {
+    val scheduler = setupScheduler()
+    val pending = scala.collection.mutable.HashSet(20, 21)
+    scheduler.installResidentShuffleWaves(
+      sid => pending.contains(sid),
+      sid => if (sid == 21) Array(20) else Array.emptyIntArray)
+
+    def residentTasks(
+        stageId: Int,
+        count: Int,
+        reads: Seq[Int],
+        writes: Option[Int]): TaskSet = {
+      val props = new Properties()
+      props.setProperty("spark.sql.execution.root.id", "2")
+      new TaskSet(
+        Array.tabulate[Task[_]](count)(i => new FakeTask(stageId, i)),
+        stageId, 0, 0, props, 0, writes,
+        isPipelined = true,
+        isPipelinedShuffleReader = reads.nonEmpty,
+        pipelinedReaderShuffleIds = reads,
+        isPipelinedShuffleProducer = writes.nonEmpty)
+    }
+
+    // Submit probeProd (stage 0, 48 tasks) BEFORE buildProd (stage 1, 12 tasks) on a 64-core
+    // executor: blocker priority must launch all 12 buildProd tasks first while overlapping
+    // probeProd on remaining idle cores once buildProd starts.
+    val probeProd = residentTasks(0, 48, Seq.empty, Some(21))
+    val buildProd = residentTasks(1, 12, Seq.empty, Some(20))
+    val joinReader = residentTasks(2, 8, Seq(20, 21), None)
+    Seq(probeProd, buildProd, joinReader).foreach(scheduler.submitTasks)
+
+    val offer1 = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("executor0", "host0", 64))).flatten
+    val stages1 = offer1.groupBy(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId).view.mapValues(_.size).toMap
+    assert(stages1.getOrElse(2, 0) === 8)
+    assert(stages1.getOrElse(1, 0) === 12,
+      s"Build blocker must launch all 12 tasks ahead of probe producer, got $stages1")
+    // Since buildProd has 0 unlaunched tasks left once its 12 tasks launch, activePureProdCount
+    // on the follow-up offer scales probeProd up to remaining executor slots (44).
+    val freeAfter1 = 64 - offer1.size
+    val offer2 = if (freeAfter1 > 0) {
+      scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", freeAfter1))).flatten
+    } else {
+      Seq.empty
+    }
+    val totalProbe = stages1.getOrElse(0, 0) + offer2.count(
+      t => scheduler.taskIdToTaskSetManager.get(t.taskId).stageId == 0)
+    assert(totalProbe === 44,
+      s"Probe producer must fill remaining 44 slots concurrently on 64-core node, got $totalProbe")
+  }
+
 }

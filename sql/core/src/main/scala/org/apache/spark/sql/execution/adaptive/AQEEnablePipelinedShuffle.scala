@@ -33,7 +33,9 @@ import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.WriteFilesExecBase
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle,
-  PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+  NoopPipelinedExchangePlacementPolicy, PipelinedExchangePlacementPolicy,
+  PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
 import org.apache.spark.sql.execution.joins.{ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
@@ -85,7 +87,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     case _ => Nil
   }
 
-  private[adaptive] def pureSinkOrImmediateSortKeysAndIds(
+  private[sql] def pureSinkOrImmediateSortKeysAndIds(
       plan: SparkPlan): (Set[Int], Set[Int]) = {
     val found = mutable.ArrayBuffer.empty[ShuffleExchangeExec]
     val internalSorts = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
@@ -200,7 +202,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     (sharedIds.toSet, sharedKeys.toSet, sharedCanons.toSet)
   }
 
-  private[adaptive] def maxAllowedConsumerPartitions(
+  private[sql] def maxAllowedConsumerPartitions(
       plan: SparkPlan,
       conf: SQLConf): Option[Long] = {
     if (!conf.getConf(SQLConf.PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED)) {
@@ -309,7 +311,37 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       val baseRewritten = EnablePipelinedShuffle.apply(deduped)
       val costGateEnabled = conf.getConf(SQLConf.PIPELINED_SHUFFLE_SELECTIVE_COST_GATE_ENABLED)
       val multicastReuseEnabled = conf.getConf(SQLConf.PIPELINED_SHUFFLE_MULTICAST_REUSE_ENABLED)
+      val sessionState = Option(plan.session).map(_.sessionState).orNull
+      val policy = PipelinedExchangePlacementPolicy.effectivePolicy(sessionState, conf)
+      val policyCutKeys = mutable.HashSet.empty[Int]
       val disallowedKeys = mutable.HashSet.empty[Int]
+      if (!(policy eq NoopPipelinedExchangePlacementPolicy)) {
+        val candIds = mutable.HashSet.empty[Int]
+        (baseRewritten +: baseRewritten.subqueriesAll).foreach { scope =>
+          scope.foreach {
+            case s: ShuffleExchangeExec if s.pipelined =>
+              candIds += s.id
+              if (!policy.canPipelineExchange(s, scope, isAdaptive = true, conf)) {
+                disallowedKeys += s.pipelinedReuseKey
+              }
+            case _ =>
+          }
+        }
+        if (candIds.nonEmpty) {
+          val cutIds = policy.selectSubgroupBarrierIds(
+            candIds.toSet, baseRewritten, isAdaptive = true, conf)
+          if (cutIds.nonEmpty) {
+            (baseRewritten +: baseRewritten.subqueriesAll).foreach { scope =>
+              scope.foreach {
+                case s: ShuffleExchangeExec if cutIds.contains(s.id) =>
+                  disallowedKeys += s.pipelinedReuseKey
+                  policyCutKeys += s.pipelinedReuseKey
+                case _ =>
+              }
+            }
+          }
+        }
+      }
       if (costGateEnabled) {
         disallowedKeys ++= pureSinkOrImmediateSortKeysAndIds(baseRewritten)._2
         maxAllowedConsumerPartitions(plan, conf).foreach { maxParts =>
@@ -369,6 +401,9 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
             demotedByKey.getOrElseUpdate(s.pipelinedReuseKey, {
               val reg = s.copy(pipelined = false)
               reg.copyTagsFrom(s)
+              if (policyCutKeys.contains(s.pipelinedReuseKey)) {
+                reg.setTagValue(PipelinedExchangePlacementPolicy.barrier, ())
+              }
               reg
             })
           case s: ShuffleExchangeExec
@@ -490,21 +525,22 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     } else {
       None
     }
-    val (sharedIds, _, sharedCanons) = if (!multicastReuseEnabled &&
-        (conf.exchangeReuseEnabled || plan.exists(_.isInstanceOf[ReusedExchangeExec]))) {
-      sharedExchangeKeysAndForms(plan, countCanonicalDuplicates = conf.exchangeReuseEnabled)
+    val (sharedIds, _, sharedCanons) = if (!multicastReuseEnabled && conf.exchangeReuseEnabled) {
+      val dups = AQEUtils.duplicatedShuffleForms(plan)
+      val dupIds = mutable.HashSet.empty[Int]
+      plan.foreachWithSubqueries {
+        case s: ShuffleExchangeExec if dups.contains(regularCanonical(s)) => dupIds += s.id
+        case _ =>
+      }
+      (dupIds.toSet, Set.empty[Int], dups)
     } else {
       (Set.empty[Int], Set.empty[Int], Set.empty[SparkPlan])
     }
-    val shared = if (conf.exchangeReuseEnabled && !multicastReuseEnabled) {
-      AQEUtils.duplicatedShuffleForms(plan) ++ sharedCanons
-    } else {
-      sharedCanons
-    }
+    val shared = sharedCanons
     val blockedIds = mutable.HashSet.empty[Int] ++= sinkSortIds ++= sharedIds
     maxPartsOpt.foreach { maxParts =>
       plan.foreachWithSubqueries {
-        case s: ShuffleExchangeExec if s.outputPartitioning.numPartitions.toLong > maxParts =>
+        case Shuffle(s) if s.outputPartitioning.numPartitions.toLong > maxParts =>
           blockedIds += s.id
         case _ =>
       }
@@ -526,47 +562,25 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // prefix inside a running pipelined group. Keep the entire plan regular if any
     // exchange stays regular, including sibling branches and materialized query stages.
     def hasRegularPrefix(p: SparkPlan): Boolean = p match {
-      case s: ShuffleExchangeExec =>
-        (!s.pipelined && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
+      case Shuffle(s) =>
+        (!isPipelined(s) && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
+      case q: ShuffleQueryStageExec if q.isMaterialized &&
+          q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) => false
       case q: QueryStageExec => hasRegularPrefix(q.plan)
       case r: ReusedExchangeExec => hasRegularPrefix(r.child)
       case other => other.children.exists(hasRegularPrefix)
     }
     if (hasRegularPrefix(plan)) return plan
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, toFlip.toSet)) return plan
 
-    // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
-    // above a hash candidate). transformUp rebuilds children first, so by the time it
-    // reaches the upper candidate that node is a NEW instance whose (already flipped) child
-    // caused it to be rebuilt with a fresh ID. toFlip holds the original ID, so the upper flip is
-    // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
-    // rejects. transformDown hands each candidate to the pattern before its subtree is
-    // rebuilt, so both nested flips apply.
-    val flippedByKey = mutable.HashMap.empty[Int, ShuffleExchangeExec]
-    val marked = plan.transformDown {
-      case s: ShuffleExchangeExec if !s.pipelined && toFlip.contains(s.id) =>
-        val pipe = s.withPipelinedShuffle
-        flippedByKey.put(s.pipelinedReuseKey, pipe)
-        pipe
-    }
-    if (flippedByKey.isEmpty) {
-      marked
-    } else {
-      marked.transformUp {
-        case r @ ReusedExchangeExec(_, s: ShuffleExchangeExec)
-            if flippedByKey.contains(s.pipelinedReuseKey) =>
-          val copied = r.copy(child = flippedByKey(s.pipelinedReuseKey))
-          copied.copyTagsFrom(r)
-          copied
-      }
-    }
+    PipelinedExchangePlacementPolicy.applyLocal(
+      plan, toFlip.toSet, isAdaptive = true, allowMulticastReuse = multicastReuseEnabled)
   }
 
   private def isCandidate(
-      s: ShuffleExchangeExec,
+      s: ShuffleExchangeLike,
       shared: Set[SparkPlan],
       blockedIds: Set[Int]): Boolean =
-    !s.pipelined && !blockedIds.contains(s.id) &&
+    !isPipelined(s) && !blockedIds.contains(s.id) &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**
@@ -579,7 +593,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       shared: Set[SparkPlan],
       blockedIds: Set[Int],
       out: mutable.HashSet[Int]): Unit = plan match {
-    case s: ShuffleExchangeExec =>
+    case Shuffle(s) =>
       val flipped = !blocked && isCandidate(s, shared, blockedIds)
       if (flipped) {
         out += s.id
@@ -605,6 +619,10 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
         case (Some(l), Some(r)) =>
           out += l.id
           out += r.id
+        // A deferred partner of an accepted barrier may be replanned as a fresh exchange.
+        // Include it in placement so localSuffix can restore the cut, never flip it alone.
+        case (Some(l), None) if materializedBarrier(j.right) => out += l.id
+        case (None, Some(r)) if materializedBarrier(j.left) => out += r.id
         case _ => // asymmetric (a broadcast side, a materialized stage, no clean input): skip
       }
       // Anything deeper is below a join input; blocked either way.
@@ -617,24 +635,31 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 
   /**
-   * The single eligible [[ShuffleExchangeExec]] at the top of one join input, looking
+   * The single eligible [[ShuffleExchangeLike]] at the top of one join input, looking
    * through unary non-stats-sensitive forwarders. None if the input is anything else.
    */
   private def immediateShuffleInput(
       plan: SparkPlan,
       shared: Set[SparkPlan],
-      blockedIds: Set[Int]): Option[ShuffleExchangeExec] = plan match {
-    case s: ShuffleExchangeExec => Some(s).filter(isCandidate(_, shared, blockedIds))
+      blockedIds: Set[Int]): Option[ShuffleExchangeLike] = plan match {
+    case Shuffle(s) => Some(s).filter(isCandidate(_, shared, blockedIds))
     case _: QueryStageExec => None
     case p if isStatsSensitive(p) => None
     case p if p.children.size == 1 => immediateShuffleInput(p.children.head, shared, blockedIds)
     case _ => None
   }
 
+  private def materializedBarrier(plan: SparkPlan): Boolean = plan match {
+    case q: ShuffleQueryStageExec =>
+      q.isMaterialized && q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier)
+    case p if !isStatsSensitive(p) && p.children.size == 1 => materializedBarrier(p.children.head)
+    case _ => false
+  }
+
   /** Block candidates below stats consumers and operators unsupported by the channel. */
   private def isStatsSensitive(plan: SparkPlan): Boolean = plan match {
     case _: BinaryExecNode => true
-    case _: ShuffleExchangeExec => true
+    case Shuffle(_) => true
     case p if PipelinedShuffleEligibility.isUnsupportedConsumer(p) => true
     case _ => false
   }
