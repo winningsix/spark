@@ -633,6 +633,21 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
   private val locationRefreshNanos = TimeUnit.MILLISECONDS.toNanos(
     conf.get(STREAMING_SHUFFLE_LOCATION_REFRESH_INTERVAL))
 
+  override def unregisterShuffle(shuffleId: Int): Unit = {
+    availableLocationCache.remove(shuffleId)
+    Option(availableLocationRefreshLocks.remove(shuffleId)).foreach { lock =>
+      lock.synchronized { lock.notifyAll() }
+    }
+  }
+
+  override def stop(): Unit = {
+    availableLocationCache.clear()
+    availableLocationRefreshLocks.forEach { (_, lock) =>
+      lock.synchronized { lock.notifyAll() }
+    }
+    availableLocationRefreshLocks.clear()
+  }
+
   private def freshCachedLocations(
       shuffleId: Int,
       nowNanos: Long): Option[Option[ShuffleLocationResponse]] = {

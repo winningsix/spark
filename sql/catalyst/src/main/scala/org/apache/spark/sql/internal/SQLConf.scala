@@ -1498,7 +1498,7 @@ object SQLConf {
         "size-based selection. Unknown input sizes are ineligible. This is an average input " +
         "size estimate, not a bound on skewed partitions or hash-table memory. Explicit join " +
         "hints retain their precedence. It does not replace adaptive join selection.")
-      .version("4.4.0")
+      .version("4.5.0")
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ >= 0, "must be non-negative")
       .createOptional
@@ -1510,7 +1510,7 @@ object SQLConf {
         "producing at most as many rows as its larger input (key/foreign-key assumption) " +
         "instead of the product of input sizes. Only the build-side eligibility and choice " +
         "use this estimate; other statistics are unchanged.")
-      .version("4.4.0")
+      .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
 
@@ -1842,7 +1842,7 @@ object SQLConf {
         "distributed pipelined stages may require for its resident readers. Exchanges that " +
         "would make a group exceed it are kept regular, splitting the group into batch-" +
         "separated segments that can each be admitted. Zero or negative disables the bound.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
       .createWithDefault(0.75)
@@ -1859,7 +1859,7 @@ object SQLConf {
         "Sort is a pipeline breaker, while a hash-join build side is already materialized " +
         "before its pipelined probe starts. Queries that do not use distributed pipelined " +
         "shuffle are unaffected. Experimental.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -1870,7 +1870,7 @@ object SQLConf {
       .doc("Estimated build input bytes per shuffle partition below which the pipelined hash " +
         "join policy may choose a shuffled hash join. This is an average input estimate, not " +
         "a bound on a skewed partition or on hash-table memory.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ > 0, "must be positive")
@@ -1883,7 +1883,7 @@ object SQLConf {
         "a join is broadcast even when spark.sql.autoBroadcastJoinThreshold is lower. A tiny " +
         "build keyed on a low-cardinality column would otherwise co-partition the probe side " +
         "into a few skewed shuffle partitions.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("10MB")
@@ -1897,7 +1897,7 @@ object SQLConf {
         "Estimates without CBO ignore filter selectivity, so the default " +
         "spark.sql.optimizer.runtime.bloomFilter.creationSideThreshold rarely admits a " +
         "filtered fact or dimension scan. The effective threshold is the larger of the two.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("10GB")
@@ -1909,7 +1909,7 @@ object SQLConf {
         "used to size a runtime bloom filter when the creation side has no row count. The " +
         "number of bits is the optimal value for this many items at a 3% false-positive " +
         "rate, capped by spark.sql.optimizer.runtime.bloomFilter.maxNumBits.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .longConf
       .checkValue(_ > 0, "must be positive")
@@ -1921,7 +1921,7 @@ object SQLConf {
       .internal()
       .doc("When the pipelined hash join policy sizes a runtime bloom filter without a row " +
         "count, skip the filter if the policy's estimate of creation-side rows exceeds this.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .longConf
       .checkValue(_ > 0, "must be positive")
@@ -1933,7 +1933,7 @@ object SQLConf {
       .doc("Testing and attribution only: apply the pipelined join policy to queries that do " +
         "not use distributed pipelined shuffle, so plan effects can be separated from " +
         "transport effects.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -1943,7 +1943,7 @@ object SQLConf {
       .internal()
       .doc("Minimum ratio of the streamed side's estimated size to the build side's for the " +
         "pipelined hash join policy to choose a shuffled hash join.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(_ >= 1, "must be at least 1")
@@ -1956,7 +1956,7 @@ object SQLConf {
         "query stages. This preserves the selected physical operators but deliberately gives up " +
         "runtime map statistics for later AQE replanning. Use matched BSP and pipelined runs " +
         "with the same join and partitioning configuration.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -1967,7 +1967,7 @@ object SQLConf {
       .doc("When true, adaptive query execution defers shuffled join probe exchanges behind " +
         "their build-side exchanges through QueryStageSchedulingPolicy so empty-build pruning, " +
         "dynamic broadcast conversion, and runtime skew inspection occur before probe launch.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
@@ -1978,7 +1978,7 @@ object SQLConf {
       .doc("Minimum estimated input size in bytes for a multi-partition shuffle stage to use " +
         "pipelined execution when selective cost gating and partition coalescing are enabled. " +
         "Smaller stages remain blocking so CoalesceShufflePartitions can coalesce them.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("0b")
@@ -1990,7 +1990,7 @@ object SQLConf {
         "file-write sink without intervening joins, aggregations, or selective filters, or " +
         "immediately enters a full partition sort over unreduced input, and falls back to batch " +
         "shuffle when partition fan-out exceeds available streaming consumer slot capacity.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
@@ -2002,7 +2002,7 @@ object SQLConf {
         "streaming multicast or sequential replay when all occurrences can pipeline uniformly. " +
         "When false, shared shuffle exchanges remain materialized so ReusedExchangeExec " +
         "computes the upstream scan and shuffle once.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -2013,7 +2013,7 @@ object SQLConf {
       .doc("Maximum ratio of shuffle partitions to concurrent consumer task slots allowed for " +
         "elastic AQE pipelined shuffle when whole-group slot admission is off. Exchanges " +
         "exceeding this bound fall back cleanly to batch shuffle.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(_ >= 1, "must be at least 1")
@@ -2025,7 +2025,7 @@ object SQLConf {
       .doc("When true, keep the immediate build exchanges of shuffled hash joins regular, " +
         "but allow probe exchanges below those boundaries to pipeline. Requires a transport " +
         "supporting unmaterialized regular boundaries. Experimental; disabled by default.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)

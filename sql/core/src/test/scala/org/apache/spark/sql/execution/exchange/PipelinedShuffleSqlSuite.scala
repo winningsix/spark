@@ -420,15 +420,15 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
     }
   }
 
-  test("prepared inbox spill wakes consumers before the ready-bytes threshold") {
+  test("credit-bounded prepared inbox wakes consumers before the ready-bytes threshold") {
     withDistributedPipelinedSession(adaptive = false, extraConf = Map(
         "spark.shuffle.streaming.readerQueueMaxMemory" -> "1b",
         "spark.shuffle.streaming.preparedInbox.readyBytes" -> "1m",
         "spark.shuffle.streaming.readerMaxMemory" -> "8192",
         "spark.shuffle.streaming.networkBufferSize" -> "1024",
         "spark.shuffle.compress" -> "false")) { spark =>
-      // Route credit is much smaller than the optional readiness threshold. Waiting for that
-      // threshold after spilling would leave producers waiting for consumers that cannot start.
+      // Route credit is much smaller than the optional readiness threshold. Waiting for the raw
+      // threshold without capping by live route credit would leave producers blocked on credit.
       val df = spark.range(0, 20000, 1, 4).repartition(2)
       assert(df.collect().sorted.toSeq === (0L until 20000L))
       assert(collect(df.queryExecution.executedPlan) {

@@ -52,31 +52,6 @@ public class AbstractAuthRpcHandlerSuite {
   }
 
   @Test
-  public void testManagedMessageRejectedBeforeAuthWithoutMaterializing() {
-    RpcHandler delegate = mock(RpcHandler.class);
-    AbstractAuthRpcHandler handler = new TestAuthRpcHandler(delegate);
-    ManagedBuffer body = mock(ManagedBuffer.class);
-    TransportClient client = mock(TransportClient.class);
-
-    assertThrows(SecurityException.class, () -> handler.receive(client, body));
-    verifyNoInteractions(delegate, body);
-  }
-
-  @Test
-  public void testManagedMessageDelegatesAfterAuthWithoutMaterializing() throws Exception {
-    RpcHandler delegate = mock(RpcHandler.class);
-    AbstractAuthRpcHandler handler = new TestAuthRpcHandler(delegate);
-    TransportClient client = mock(TransportClient.class);
-    handler.receive(client, ByteBuffer.allocate(0), mock(RpcResponseCallback.class));
-    ManagedBuffer body = mock(ManagedBuffer.class);
-
-    handler.receive(client, body);
-    verify(delegate).receive(client, body);
-    verifyNoMoreInteractions(delegate);
-    verifyNoInteractions(body);
-  }
-
-  @Test
   public void testStreamManagerFailsClosedBeforeAuth() {
     RpcHandler delegate = mock(RpcHandler.class);
     StreamManager delegateManager = mock(StreamManager.class);

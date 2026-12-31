@@ -17,7 +17,6 @@
 
 package org.apache.spark.shuffle.streaming
 
-import java.io.File
 import java.util.concurrent.{BlockingQueue, CompletableFuture, ConcurrentHashMap,
   CopyOnWriteArrayList, ExecutorService, ScheduledExecutorService, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
@@ -71,17 +70,15 @@ private[streaming] object StreamingShuffleReceiveService {
   def createQueue(conf: SparkConf): BlockingQueue[StreamingShuffleMessage] = {
     new StreamingShuffleMessageQueue(
       conf.get(STREAMING_SHUFFLE_READER_QUEUE_MAX_MEMORY),
-      Some(new File(Utils.getLocalDir(conf))),
       Option(SparkEnv.get).flatMap(env => Option(env.memoryManager)))
   }
 
   def closeQueue(
       queue: BlockingQueue[StreamingShuffleMessage]): StreamingShuffleReceiveInboxStats = {
     queue match {
-      case spillable: StreamingShuffleMessageQueue =>
-        spillable.close()
-        StreamingShuffleReceiveInboxStats(
-          spillable.spilledBytesCount, spillable.spilledMessagesCount)
+      case inMemory: StreamingShuffleMessageQueue =>
+        inMemory.close()
+        StreamingShuffleReceiveInboxStats(0L, 0L)
       case _ =>
         val messages = new java.util.ArrayList[StreamingShuffleMessage]()
         queue.drainTo(messages)
@@ -500,6 +497,7 @@ private[streaming] class StreamingShufflePreparedReceiveSession(
     }
   private var lastPreTaskRepairNanos = System.nanoTime()
   private var perWriterByteLimit = 1L
+  @volatile private var liveCreditReadyCap = Long.MaxValue
   val shuffleId: Int = inbox.id.shuffleId
   val receiveSession = new StreamingShuffleReceiveSession(
     shuffleId,
@@ -528,14 +526,17 @@ private[streaming] class StreamingShufflePreparedReceiveSession(
     }
   }
 
+  private def effectiveDrainReadyBytes: Long =
+    if (drainReadyBytes <= 0L) 0L else math.min(drainReadyBytes, liveCreditReadyCap)
+
   private def maybeMarkDrainReady(): Unit = inbox.queue match {
     case queue: StreamingShuffleMessageQueue
-        if drainReadyBytes == 0L || queue.queuedMemoryBytesCount >= drainReadyBytes ||
-          queue.spilledMessagesCount > 0L =>
-      // Memory pressure must wake the consumer even if the optional batching threshold was
-      // not reached. Otherwise spilled input can exhaust route credit before compute starts.
+        if effectiveDrainReadyBytes == 0L ||
+          queue.queuedMemoryBytesCount >= effectiveDrainReadyBytes =>
+      // Wake the consumer before live producers exhaust their route credit window even when
+      // an optional ready-bytes batching threshold is larger than the configured credit cap.
       markDrainReady()
-    case queue if drainReadyBytes == 0L && !queue.isEmpty =>
+    case queue if effectiveDrainReadyBytes == 0L && !queue.isEmpty =>
       markDrainReady()
     case _ =>
   }
@@ -571,6 +572,8 @@ private[streaming] class StreamingShufflePreparedReceiveSession(
         .map(math.min(numWriters, _)).getOrElse(numWriters)
       perWriterByteLimit = math.max(
         conf.get(STREAMING_SHUFFLE_READER_MAX_MEMORY) / math.max(1, liveWriterWindow), 1L)
+      liveCreditReadyCap =
+        math.max(1L, (perWriterByteLimit * math.max(1, liveWriterWindow)) / 2L)
     }) { fresh =>
       // One initial-credit body per physical executor, using the executor-owned creation pool.
       fresh.groupBy { case (_, location) => (location.host, location.port) }

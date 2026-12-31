@@ -17,7 +17,6 @@
 
 package org.apache.spark.shuffle.streaming
 
-import java.io.RandomAccessFile
 import java.util.Properties
 import java.util.concurrent.{Callable, CompletableFuture, CompletionException, CountDownLatch, ExecutionException, Executors, LinkedBlockingQueue, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -137,174 +136,161 @@ class StreamingShuffleReaderSuite
   private def location(mapIndex: Int): StreamingShuffleTaskLocation =
     StreamingShuffleTaskLocation("executor-1", "writer-host", 7337, mapIndex)
 
-  test("spilled queue data frees payload but defers producer credit until consumption") {
-    withTempDir { spillDir =>
-      val queue = new StreamingShuffleMessageQueue(1L, Some(spillDir))
-      val payloadReleases = new AtomicInteger(0)
-      val creditReleases = new AtomicInteger(0)
-      val bytes = Array.fill[Byte](128)(1)
-      val buffer = Unpooled.wrappedBuffer(bytes)
-      val data = new DataMessage(0, 0, bytes.length, buffer, 0L)
-      buffer.release()
-      data.setResourceReleaseCallback(() => payloadReleases.incrementAndGet())
-      data.setReleaseCallback(() => creditReleases.incrementAndGet())
+  test("in-memory queue retains payload and defers producer credit until consumption") {
+    val queue = new StreamingShuffleMessageQueue(1L)
+    val payloadReleases = new AtomicInteger(0)
+    val creditReleases = new AtomicInteger(0)
+    val bytes = Array.fill[Byte](128)(1)
+    val buffer = Unpooled.wrappedBuffer(bytes)
+    val data = new DataMessage(0, 0, bytes.length, buffer, 0L)
+    buffer.release()
+    data.setResourceReleaseCallback(() => payloadReleases.incrementAndGet())
+    data.setReleaseCallback(() => creditReleases.incrementAndGet())
 
-      try {
-        queue.put(data)
-        queue.spilledBytesCount shouldBe bytes.length.toLong
-        payloadReleases.get() shouldBe 1
-        creditReleases.get() shouldBe 0
+    try {
+      queue.put(data)
+      queue.queuedMemoryBytesCount shouldBe bytes.length.toLong
+      payloadReleases.get() shouldBe 0
+      creditReleases.get() shouldBe 0
 
-        queue.take().release()
-        creditReleases.get() shouldBe 1
-      } finally {
-        StreamingShuffleReceiveService.closeQueue(queue)
-      }
+      queue.take().release()
+      payloadReleases.get() shouldBe 1
+      creditReleases.get() shouldBe 1
+    } finally {
+      StreamingShuffleReceiveService.closeQueue(queue)
     }
   }
 
   test("prepared inboxes share executor memory until consumption, independent of task cleanup") {
-    withTempDir { spillDir =>
-      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
-      val first = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
-      val second = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
-      val credits = new AtomicInteger(0)
-      val resources = new AtomicInteger(0)
-      def message(): DataMessage = {
-        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(7))
-        val data = new DataMessage(0, 0, 400, buffer, 0L)
-        buffer.release()
-        data.setResourceReleaseCallback(() => resources.incrementAndGet())
-        data.setReleaseCallback(() => credits.incrementAndGet())
-        data
-      }
+    val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+    val first = new StreamingShuffleMessageQueue(1024L, Some(manager))
+    val second = new StreamingShuffleMessageQueue(1024L, Some(manager))
+    val credits = new AtomicInteger(0)
+    val resources = new AtomicInteger(0)
+    def message(): DataMessage = {
+      val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(7))
+      val data = new DataMessage(0, 0, 400, buffer, 0L)
+      buffer.release()
+      data.setResourceReleaseCallback(() => resources.incrementAndGet())
+      data.setReleaseCallback(() => credits.incrementAndGet())
+      data
+    }
+    try {
+      first.put(message())
+      second.put(message())
+      manager.executionMemoryUsed shouldBe 400L
+      first.queuedMemoryBytesCount shouldBe 400L
+      second.queuedMemoryBytesCount shouldBe 400L
+      resources.get() shouldBe 0
+      credits.get() shouldBe 0
+      new TaskMemoryManager(manager, 1L).cleanUpAllAllocatedMemory()
+      manager.executionMemoryUsed shouldBe 400L
+      val input = first.take()
       try {
-        first.put(message())
-        second.put(message())
-        manager.executionMemoryUsed shouldBe 400L
-        first.spilledBytesCount shouldBe 0L
-        second.spilledBytesCount shouldBe 400L
-        resources.get() shouldBe 1
-        credits.get() shouldBe 0
-        new TaskMemoryManager(manager, 1L).cleanUpAllAllocatedMemory()
-        manager.executionMemoryUsed shouldBe 400L
-        val input = first.take()
-        try {
-          first.queuedMemoryBytesCount shouldBe 0L
-          manager.executionMemoryUsed shouldBe 400L
-        } finally {
-          input.release()
-        }
-        manager.executionMemoryUsed shouldBe 0L
-        resources.get() shouldBe 2
-        val spilled = second.take().asInstanceOf[DataMessage]
-        try {
-          spilled.data.getByte(spilled.data.readerIndex()) shouldBe 7.toByte
-          credits.get() shouldBe 1
-        } finally {
-          spilled.release()
-        }
-        credits.get() shouldBe 2
-        // A later task wave can reuse the same budget.
-        second.put(message())
+        first.queuedMemoryBytesCount shouldBe 0L
         manager.executionMemoryUsed shouldBe 400L
       } finally {
-        StreamingShuffleReceiveService.closeQueue(first)
-        StreamingShuffleReceiveService.closeQueue(second)
+        input.release()
       }
       manager.executionMemoryUsed shouldBe 0L
-      credits.get() shouldBe 3
+      resources.get() shouldBe 1
+      val retained = second.take().asInstanceOf[DataMessage]
+      try {
+        retained.data.getByte(retained.data.readerIndex()) shouldBe 7.toByte
+        credits.get() shouldBe 1
+      } finally {
+        retained.release()
+      }
+      resources.get() shouldBe 2
+      credits.get() shouldBe 2
+      // A later task wave can reuse the same budget.
+      second.put(message())
+      manager.executionMemoryUsed shouldBe 400L
+    } finally {
+      StreamingShuffleReceiveService.closeQueue(first)
+      StreamingShuffleReceiveService.closeQueue(second)
     }
+    manager.executionMemoryUsed shouldBe 0L
+    credits.get() shouldBe 3
   }
 
-  test("cancelling a spilled inbox releases credit without reading its spill file") {
-    withTempDir { spillDir =>
-      val queue = new StreamingShuffleMessageQueue(1L, Some(spillDir))
-      val credits = new AtomicInteger(0)
-      (1 to 3).foreach { _ =>
-        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](128)(1))
-        val data = new DataMessage(0, 0, 128, buffer, 0L)
-        buffer.release()
-        data.setReleaseCallback(() => credits.incrementAndGet())
-        queue.put(data)
-      }
-      // Cleanup must not deserialize or even read these now-unused records.
-      spillDir.listFiles().foreach { file =>
-        val truncated = new RandomAccessFile(file, "rw")
-        try truncated.setLength(0L) finally truncated.close()
-      }
-      StreamingShuffleReceiveService.closeQueue(queue)
-      credits.get() shouldBe 3
-      queue.size() shouldBe 0
-      queue.queuedMemoryBytesCount shouldBe 0L
-      spillDir.listFiles() shouldBe empty
-      StreamingShuffleReceiveService.closeQueue(queue)
-      credits.get() shouldBe 3
+  test("cancelling an inbox releases retained payloads and credits idempotently") {
+    val queue = new StreamingShuffleMessageQueue(1L)
+    val resources = new AtomicInteger(0)
+    val credits = new AtomicInteger(0)
+    (1 to 3).foreach { _ =>
+      val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](128)(1))
+      val data = new DataMessage(0, 0, 128, buffer, 0L)
+      buffer.release()
+      data.setResourceReleaseCallback(() => resources.incrementAndGet())
+      data.setReleaseCallback(() => credits.incrementAndGet())
+      queue.put(data)
     }
+    StreamingShuffleReceiveService.closeQueue(queue)
+    resources.get() shouldBe 3
+    credits.get() shouldBe 3
+    queue.size() shouldBe 0
+    queue.queuedMemoryBytesCount shouldBe 0L
+    StreamingShuffleReceiveService.closeQueue(queue)
+    credits.get() shouldBe 3
   }
 
   test("inbox cancellation fences concurrent and late network publication") {
-    withTempDir { spillDir =>
-      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
-      val queue = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
-      val credits = new AtomicInteger(0)
-      val pool = Executors.newSingleThreadExecutor()
-      val started = new CountDownLatch(1)
-      def publish(): Unit = {
-        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
-        val message = new DataMessage(0, 0, 400, buffer, 0L)
-        buffer.release()
-        message.setReleaseCallback(() => credits.incrementAndGet())
-        queue.put(message)
-      }
-      try {
-        val producer = pool.submit(new Runnable {
-          override def run(): Unit = {
-            started.countDown()
-            (1 to 100).foreach(_ => publish())
-          }
-        })
-        assert(started.await(10, TimeUnit.SECONDS))
-        StreamingShuffleReceiveService.closeQueue(queue)
-        producer.get(10, TimeUnit.SECONDS)
-        publish()
-        manager.executionMemoryUsed shouldBe 0L
-        queue.size() shouldBe 0
-        credits.get() shouldBe 101
-        spillDir.listFiles() shouldBe empty
-      } finally {
-        pool.shutdownNow()
-        StreamingShuffleReceiveService.closeQueue(queue)
-      }
+    val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+    val queue = new StreamingShuffleMessageQueue(1024L, Some(manager))
+    val credits = new AtomicInteger(0)
+    val pool = Executors.newSingleThreadExecutor()
+    val started = new CountDownLatch(1)
+    def publish(): Unit = {
+      val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
+      val message = new DataMessage(0, 0, 400, buffer, 0L)
+      buffer.release()
+      message.setReleaseCallback(() => credits.incrementAndGet())
+      queue.put(message)
+    }
+    try {
+      val producer = pool.submit(new Runnable {
+        override def run(): Unit = {
+          started.countDown()
+          (1 to 100).foreach(_ => publish())
+        }
+      })
+      assert(started.await(10, TimeUnit.SECONDS))
+      StreamingShuffleReceiveService.closeQueue(queue)
+      producer.get(10, TimeUnit.SECONDS)
+      publish()
+      manager.executionMemoryUsed shouldBe 0L
+      queue.size() shouldBe 0
+      credits.get() shouldBe 101
+    } finally {
+      pool.shutdownNow()
+      StreamingShuffleReceiveService.closeQueue(queue)
     }
   }
 
   test("inbox cleanup releases every reservation even if credit callbacks fail") {
-    withTempDir { spillDir =>
-      val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
-      val queue = new StreamingShuffleMessageQueue(1024L, Some(spillDir), Some(manager))
-      val failure = new IllegalStateException("injected credit callback failure")
-      val credits = new AtomicInteger(0)
-      (1 to 3).foreach { _ =>
-        val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
-        val message = new DataMessage(0, 0, 400, buffer, 0L)
-        buffer.release()
-        message.setReleaseCallback(() => {
-          credits.incrementAndGet()
-          throw failure
-        })
-        queue.put(message)
-      }
-      val thrown = intercept[IllegalStateException] {
-        StreamingShuffleReceiveService.closeQueue(queue)
-      }
-      assert(thrown eq failure)
-      credits.get() shouldBe 3
-      manager.executionMemoryUsed shouldBe 0L
-      queue.size() shouldBe 0
-      spillDir.listFiles() shouldBe empty
+    val manager = new UnifiedMemoryManager(new SparkConf(false), 1024L, 0L, 1)
+    val queue = new StreamingShuffleMessageQueue(1024L, Some(manager))
+    val failure = new IllegalStateException("injected credit callback failure")
+    val credits = new AtomicInteger(0)
+    (1 to 3).foreach { _ =>
+      val buffer = Unpooled.wrappedBuffer(Array.fill[Byte](400)(1))
+      val message = new DataMessage(0, 0, 400, buffer, 0L)
+      buffer.release()
+      message.setReleaseCallback(() => {
+        credits.incrementAndGet()
+        throw failure
+      })
+      queue.put(message)
+    }
+    val thrown = intercept[IllegalStateException] {
       StreamingShuffleReceiveService.closeQueue(queue)
     }
+    assert(thrown eq failure)
+    credits.get() shouldBe 3
+    manager.executionMemoryUsed shouldBe 0L
+    queue.size() shouldBe 0
+    StreamingShuffleReceiveService.closeQueue(queue)
   }
 
   test("receive session discovers each logical writer once across incremental snapshots") {

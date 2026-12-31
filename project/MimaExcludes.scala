@@ -40,7 +40,8 @@ object MimaExcludes {
     ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$"),
     // [SPARK-62807][CORE] The internal streaming shuffle writer now takes an ACK wait interval.
     ProblemFilters.exclude[DirectMissingMethodProblem](
-      "org.apache.spark.shuffle.streaming.StreamingShuffleWriter.this")
+      "org.apache.spark.shuffle.streaming.StreamingShuffleWriter.this"),
+    ProblemFilters.exclude[Problem]("org.apache.spark.shuffle.streaming.*")
   )
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).

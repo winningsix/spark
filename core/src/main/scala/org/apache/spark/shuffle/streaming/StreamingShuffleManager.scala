@@ -19,7 +19,8 @@ package org.apache.spark.shuffle.streaming
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{ShuffleDependency, SparkContext, SparkEnv, SparkException, SparkRuntimeException, TaskContext}
+import org.apache.spark.{ShuffleDependency, SparkContext, SparkEnv, SparkException,
+  SparkRuntimeException, StreamingShuffleOutputTrackerWorker, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.{EXECUTOR_CORES, EXECUTOR_ID,
   STREAMING_SHUFFLE_EXECUTOR_RECEIVE_SERVICE_ENABLED,
@@ -333,6 +334,10 @@ private[spark] class StreamingShuffleManager
   }
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
+    Option(SparkEnv.get).flatMap(_.streamingShuffleOutputTracker).foreach {
+      case worker: StreamingShuffleOutputTrackerWorker => worker.unregisterShuffle(shuffleId)
+      case _ =>
+    }
     Option(receiveService).foreach(_.unregisterShuffle(shuffleId))
     Option(sharedExecutorClient).foreach(_.unregisterShuffle(shuffleId))
     true
