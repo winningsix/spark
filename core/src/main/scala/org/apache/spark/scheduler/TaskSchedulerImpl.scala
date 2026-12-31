@@ -598,8 +598,10 @@ private[spark] class TaskSchedulerImpl(
           math.max(4, execSlots / activePureProdCount)
         } else if (isWaveProducer) {
           execSlots
+        } else if (execSlots >= 24) {
+          (execSlots * 3) / 4
         } else {
-          math.max(8, (execSlots * 3) / 4)
+          math.max(2, execSlots / 2)
         }
     }
   }
@@ -1205,8 +1207,11 @@ private[spark] class TaskSchedulerImpl(
       } else if (isWaveReader) {
         availableCpus(i) >= taskCpus + profileTaskCpus
       } else {
-        val minProdReserve = profileTaskCpus *
-          BigDecimal(math.max(1, (execTotalCpus / (profileTaskCpus * 4)).toInt))
+        val targetProdSlots = math.max(1, (execTotalCpus / (profileTaskCpus * 4)).toInt)
+        val runningProds = streamingCtx.producersByShuffle.valuesIterator.flatten
+          .foldLeft(0)((acc, pm) => acc + runningOnExecutor(pm, execId))
+        val remainingReserveSlots = math.max(1, targetProdSlots - runningProds)
+        val minProdReserve = profileTaskCpus * BigDecimal(remainingReserveSlots)
         availableCpus(i) >= taskCpus + minProdReserve
       }
       val maxPureProdPerExec = if (limitProducer) {
@@ -1646,7 +1651,15 @@ private[spark] class TaskSchedulerImpl(
         }
       waveCapable && hasUnlaunchedUpstreamProducers(r, producersByShuffleMap) && !drainPrioritized
     }.map(_.stageId).toSet
-    val scheduledTaskSets = if (activeWaitingReaders.isEmpty && blockerShuffleSet.isEmpty) {
+    val hasResidentProducers = offerPlan.taskSets.exists { m =>
+      !m.taskSet.pipelinedGroupAdmissionRequired &&
+        m.taskSet.shuffleId.exists(pendingResidentOutput)
+    }
+    val useStreamingOrderTiers = activeWaitingReaders.nonEmpty ||
+      blockerShuffleSet.nonEmpty ||
+      hasResidentProducers ||
+      (schedulingMode == SchedulingMode.FAIR && unreservedPlan.componentByStage.nonEmpty)
+    val scheduledTaskSets = if (!useStreamingOrderTiers) {
       offerPlan.taskSets
     } else {
       offerPlan.taskSets.filterNot { m =>
